@@ -153,38 +153,46 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate, CBPeripheralD
     }
   }
 
+  private func sendHelloNow() {
+    guard running else { return }
+    let pid = UInt32.random(in: 1...UInt32.max); _ = markSeen(pid)
+    floodPacket(buildPacket(type: 0x01, ttl: maxTTL, pid: pid, isGw: endpointName.hasPrefix("GW:"), sender: endpointName, ch: activeChannel, audio: Data()))
+  }
   func centralManagerDidUpdateState(_ central: CBCentralManager) {
-    if central.state == .poweredOn && shouldDiscover { central.scanForPeripherals(withServices: [serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]) }
+    if central.state == .poweredOn && running && shouldDiscover { central.scanForPeripherals(withServices: [serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]) }
   }
   func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String : Any], rssi RSSI: NSNumber) {
-    if discoveredPeripherals[peripheral.identifier] == nil { discoveredPeripherals[peripheral.identifier] = peripheral; peripheral.delegate = self; central.connect(peripheral, options: nil) }
+    let existing = discoveredPeripherals[peripheral.identifier]
+    if existing == nil || existing?.state == .disconnected { discoveredPeripherals[peripheral.identifier] = peripheral; peripheral.delegate = self; central.connect(peripheral, options: nil) }
   }
   func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) { peripheral.discoverServices([serviceUUID]) }
   func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
     discoveredPeripherals.removeValue(forKey: peripheral.identifier); peripheralChars.removeValue(forKey: peripheral.identifier)
-    if running && shouldDiscover { central.scanForPeripherals(withServices: [serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]) }
+    if running && shouldDiscover { central.scanForPeripherals(withServices: [serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]) }
   }
   func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
     for s in (peripheral.services ?? []) where s.uuid == serviceUUID { peripheral.discoverCharacteristics([charUUID], for: s) }
   }
   func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-    for c in (service.characteristics ?? []) where c.uuid == charUUID { peripheralChars[peripheral.identifier] = c; peripheral.setNotifyValue(true, for: c) }
+    for c in (service.characteristics ?? []) where c.uuid == charUUID { peripheralChars[peripheral.identifier] = c; peripheral.setNotifyValue(true, for: c); sendHelloNow() }
   }
-  func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-    if let data = characteristic.value { handleIncomingPacket(data, sourceId: peripheral.identifier) }
-  }
+  func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) { if characteristic.isNotifying { sendHelloNow() } }
+  func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) { if let data = characteristic.value { handleIncomingPacket(data, sourceId: peripheral.identifier) } }
   func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
-    if peripheral.state == .poweredOn {
+    if peripheral.state == .poweredOn && running {
+      peripheral.removeAllServices()
       let char = CBMutableCharacteristic(type: charUUID, properties: [.writeWithoutResponse, .notify], value: nil, permissions: [.writeable])
       let svc = CBMutableService(type: serviceUUID, primary: true); svc.characteristics = [char]; localChar = char
       peripheral.add(svc)
-      if shouldAdvertise { peripheral.startAdvertising([CBAdvertisementDataServiceUUIDsKey: [serviceUUID]]) }
     }
+  }
+  func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
+    if error == nil && running && shouldAdvertise { peripheral.startAdvertising([CBAdvertisementDataServiceUUIDsKey: [serviceUUID], CBAdvertisementDataLocalNameKey: "WorkBand"]) }
   }
   func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
     if !subscribedCentrals.contains(where: { $0.identifier == central.identifier }) { subscribedCentrals.append(central) }
-  }
-  func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
+    sendHelloNow()
+  }  func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
     subscribedCentrals.removeAll { $0.identifier == central.identifier }
   }
   func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
