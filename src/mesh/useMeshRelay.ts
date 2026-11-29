@@ -62,14 +62,20 @@ export function useMeshRelay(
       MeshNearbyModule.stopMeshNode?.().catch((e: Error) => meshLogger.err("MeshRelay", `stop err: ${e.message}`));
       return;
     }
-    const endpointName = gatewayEnabled && stableReachable ? `GW:${username || "Host"}` : `P2P:${username || "Node"}`;
+    const isGw = manualOverride === "gateway" || (manualOverride === "auto" && stableReachable); const endpointName = isGw ? `GW:${username || "Host"}` : `P2P:${username || "Node"}`;
     if (endpointName === activeNodeNameRef.current) return;
     activeNodeNameRef.current = endpointName;
     meshLogger.info("MeshRelay", `Starting node ${endpointName}`);
-    MeshNearbyModule.stopMeshNode?.().catch(() => {});
-    MeshNearbyModule.startMeshNode?.(endpointName, true, true)
-      .then(() => meshLogger.info("MeshRelay", `Node ${endpointName} started`))
-      .catch((e: Error) => { activeNodeNameRef.current = ""; meshLogger.err("MeshRelay", `start err: ${e.message}`); });
+    (async () => {
+      try {
+        await MeshNearbyModule.stopMeshNode?.();
+        await MeshNearbyModule.startMeshNode?.(endpointName, true, true);
+        meshLogger.info("MeshRelay", `Node ${endpointName} started`);
+      } catch (e: any) {
+        activeNodeNameRef.current = "";
+        meshLogger.err("MeshRelay", `start err: ${e?.message || String(e)}`);
+      }
+    })();
   }, [manualOverride, gatewayEnabled, offlineP2pEnabled, stableReachable, username]);
 
   useEffect(() => {

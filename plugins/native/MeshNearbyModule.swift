@@ -1,4 +1,4 @@
-﻿import Foundation
+import Foundation
 import CoreBluetooth
 import AVFoundation
 import React
@@ -74,6 +74,7 @@ class MeshNearbyModule: RCTEventEmitter,
     return decPred
   }
 
+  private let bleQueue = DispatchQueue(label: "com.workband.ble", qos: .userInteractive)
   private var central: CBCentralManager?
   private var peripheralMgr: CBPeripheralManager?
   private var localChar: CBMutableCharacteristic?
@@ -186,7 +187,7 @@ class MeshNearbyModule: RCTEventEmitter,
 
   func centralManagerDidUpdateState(_ central: CBCentralManager) {
     if central.state == .poweredOn && running && shouldDiscover {
-      central.scanForPeripherals(withServices: [serviceUUID],
+      self.emitPeers(); central.scanForPeripherals(withServices: [serviceUUID],
                                  options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
     }
   }
@@ -206,7 +207,7 @@ class MeshNearbyModule: RCTEventEmitter,
     discoveredPeripherals.removeValue(forKey: peripheral.identifier)
     peripheralChars.removeValue(forKey: peripheral.identifier)
     if running && shouldDiscover {
-      central.scanForPeripherals(withServices: [serviceUUID],
+      self.emitPeers(); central.scanForPeripherals(withServices: [serviceUUID],
                                  options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
     }
   }
@@ -246,7 +247,7 @@ class MeshNearbyModule: RCTEventEmitter,
   func peripheralManager(_ peripheral: CBPeripheralManager,
                          didAdd service: CBService, error: Error?) {
     if error == nil && running && shouldAdvertise {
-      peripheral.startAdvertising([CBAdvertisementDataServiceUUIDsKey: [serviceUUID],
+      self.emitPeers(); peripheral.startAdvertising([CBAdvertisementDataServiceUUIDsKey: [serviceUUID],
                                    CBAdvertisementDataLocalNameKey: "WorkBand"])
     }
   }
@@ -296,12 +297,12 @@ class MeshNearbyModule: RCTEventEmitter,
     try? session.setCategory(.playAndRecord, mode: .voiceChat,
                               options: [.defaultToSpeaker, .allowBluetooth])
     try? session.setActive(true)
-    central       = CBCentralManager(delegate: self, queue: .global(qos: .userInteractive))
-    peripheralMgr = CBPeripheralManager(delegate: self, queue: .global(qos: .userInteractive))
+    central       = CBCentralManager(delegate: self, queue: bleQueue)
+    peripheralMgr = CBPeripheralManager(delegate: self, queue: bleQueue)
     let eng = AVAudioEngine(); let player = AVAudioPlayerNode()
     eng.attach(player); eng.connect(player, to: eng.mainMixerNode, format: pcmFormat)
     let input = eng.inputNode; let hwFormat = input.outputFormat(forBus: 0)
-    if let converter = AVAudioConverter(from: hwFormat, to: pcmFormat) {
+    if hwFormat.sampleRate > 0, hwFormat.channelCount > 0, let converter = AVAudioConverter(from: hwFormat, to: pcmFormat) {
       input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
         guard let self = self, self.running,
               (self.micLive || self.loopbackActive),
