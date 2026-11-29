@@ -72,8 +72,8 @@ export const HomeScreen: React.FC = () => {
     isMeshListening
   );
 
-  const gwAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'gateway';
-  const p2pAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'offline_p2p';
+  const gwAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'gateway' && meshState.peers.length > 0;
+  const p2pAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'offline_p2p' && meshState.peers.length > 0;
   const heartbeatScale = useRef(new Animated.Value(1)).current;
   useEffect(() => {
     if (!gwAutoActive && !p2pAutoActive) { heartbeatScale.setValue(1); return; }

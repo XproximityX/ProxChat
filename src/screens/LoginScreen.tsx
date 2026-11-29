@@ -157,6 +157,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLog
           const parsed: SavedCredentials = JSON.parse(rawCreds);
           setSavedCreds(parsed);
           setServerIp(parsed.serverIp);
+          setUsername(parsed.username || '');
           if (parsed.lastUnlockedDate === getTodayKey() && parsed.authenticated !== false) {
             await performServerLogin(parsed, false);
           } else if (canBio && parsed.authenticated !== false) {
@@ -198,7 +199,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLog
       </AnimatedWorkBandBg>
     );
   }
-  if (savedCreds && savedCreds.authenticated !== false) {
+  if (savedCreds && (savedCreds.quickPin || savedCreds.authenticated !== false)) {
     return (
       <AnimatedWorkBandBg scrimOpacity={0.38} source={workbandSplash}>
         <SafeAreaView style={{ flex: 1, backgroundColor: 'transparent' }}>
