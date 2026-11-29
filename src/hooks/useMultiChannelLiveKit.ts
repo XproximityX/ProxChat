@@ -161,7 +161,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
         });
         const data = await res.json();
         if (!res.ok || !data.token) {
-          Alert.alert('Channel Notice', data.error || 'Unable to connect to channel');
+          if (require('react-native').AppState.currentState === 'active') Alert.alert('Channel Notice', data.error || 'Unable to connect to channel');
           return false;
         }
 

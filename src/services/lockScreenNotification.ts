@@ -87,6 +87,7 @@ export async function initLockScreenComms(onAction: (action: LockActionId) => vo
 export async function syncLockScreenNotification(state: LockNotificationState): Promise<void> {
   const mod = getNotifee();
   if (!mod?.default) return;
+  if (Platform.OS === 'ios' && AppState.currentState !== 'active') return;
   const notifee = mod.default;
   const { AndroidVisibility } = mod;
 
