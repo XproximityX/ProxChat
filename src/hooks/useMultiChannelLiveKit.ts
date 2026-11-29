@@ -1,4 +1,4 @@
-﻿import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { Alert, NativeModules, PermissionsAndroid, Platform } from 'react-native';
 import { AudioSession } from '@livekit/react-native';
 import { Room, RoomEvent, Track, createLocalAudioTrack, LocalAudioTrack } from 'livekit-client';

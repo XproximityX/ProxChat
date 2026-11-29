@@ -1,4 +1,4 @@
-﻿import React from 'react';
+import React from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet } from 'react-native';
 import { ChannelState } from '../types/channel';
 import { VoiceLogo } from './VoiceLogo';

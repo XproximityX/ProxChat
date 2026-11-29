@@ -1,4 +1,4 @@
-﻿import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { NativeEventEmitter, NativeModules } from 'react-native';
 import {
   checkServerReachability,

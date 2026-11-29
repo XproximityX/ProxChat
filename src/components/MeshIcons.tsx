@@ -1,4 +1,4 @@
-﻿import React from 'react';
+import React from 'react';
 import { View } from 'react-native';
 
 export const WifiGatewayIcon: React.FC<{ active: boolean; color?: string }> = ({ active, color }) => {

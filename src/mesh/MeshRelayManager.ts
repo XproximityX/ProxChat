@@ -1,4 +1,4 @@
-﻿import { PermissionsAndroid, Platform } from 'react-native';
+import { PermissionsAndroid, Platform } from 'react-native';
 
 export type MeshMode = 'idle' | 'gateway' | 'relay_client' | 'offline_p2p';
 

@@ -1,4 +1,4 @@
-﻿package com.xproximity.client
+package com.xproximity.client
 
 import android.media.*
 import com.facebook.react.bridge.*

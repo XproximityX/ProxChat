@@ -1,5 +1,5 @@
-﻿import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
-ï»¿import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, ImageBackground } from 'react-native';
