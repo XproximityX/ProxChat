@@ -210,7 +210,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
 
     @ReactMethod    fun startMeshNode(name: String, advertise: Boolean, discover: Boolean, promise: Promise) {
         endpointName = name
-        if (running) { try { val ad = (reactCtx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter; if (advertise && advertiser == null) { advertiser = ad?.bluetoothLeAdvertiser; advertiser?.startAdvertising(AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY).setTxPowerLevel(AdvertiseSettings.TX_POWER_HIGH).setConnectable(true).build(), AdvertiseData.Builder().setIncludeDeviceName(false).addServiceUuid(ParcelUuid(SERVICE_UUID)).build(), advCb) }; if (discover && scanner == null) { scanner = ad?.bluetoothLeScanner; scanner?.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()), ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES).setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE).build(), scanCb) } } catch (_: Exception) {}; promise.resolve(true); return }
+        if (running) { try { val ad = (reactCtx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter; if (advertise && advertiser == null) { advertiser = ad?.bluetoothLeAdvertiser; advertiser?.startAdvertising(AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY).setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH).setConnectable(true).build(), AdvertiseData.Builder().setIncludeDeviceName(false).addServiceUuid(ParcelUuid(SERVICE_UUID)).build(), advCb) }; if (discover && scanner == null) { scanner = ad?.bluetoothLeScanner; scanner?.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()), ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES).setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE).build(), scanCb) } } catch (_: Exception) {}; promise.resolve(true); return }
         running = true; peers.clear(); seenIds.clear(); seenQueue.clear()
         try {
             btManager = reactCtx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
@@ -223,7 +223,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             if (advertise) {
                 advertiser = adapter?.bluetoothLeAdvertiser
                 advertiser?.startAdvertising(
-                    AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY).setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH).setConnectable(true).build(),
+                    AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY).setTxPowerLevel(AdvertiseSettings.ADVERTISE_ADVERTISE_TX_POWER_HIGH).setConnectable(true).build(),
                     AdvertiseData.Builder().setIncludeDeviceName(false).addServiceUuid(ParcelUuid(SERVICE_UUID)).build(), advCb
                 )
             }
