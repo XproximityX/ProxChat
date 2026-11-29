@@ -11,6 +11,8 @@ export interface MeshPeer {
 }
 
 export interface MeshState {
+  manualOverride: 'auto' | 'gateway' | 'offline_p2p' | 'off';
+  statusVisible: boolean;
   gatewayEnabled: boolean;
   offlineP2pEnabled: boolean;
   isServerReachable: boolean;
