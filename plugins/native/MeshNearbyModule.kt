@@ -1,178 +1,241 @@
 package com.xproximity.client
 
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.AudioTrack
-import android.media.MediaRecorder
-import com.facebook.react.bridge.Arguments
-import com.facebook.react.bridge.ReactApplicationContext
-import com.facebook.react.bridge.ReactContextBaseJavaModule
-import com.facebook.react.bridge.ReactMethod
+import android.annotation.SuppressLint
+import android.bluetooth.*
+import android.bluetooth.le.*
+import android.content.Context
+import android.media.*
+import android.os.Build
+import android.os.ParcelUuid
+import com.facebook.react.bridge.*
 import com.facebook.react.modules.core.DeviceEventManagerModule
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetAddress
-import java.net.NetworkInterface
+import java.nio.ByteBuffer
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import kotlin.random.Random
 
+@SuppressLint("MissingPermission")
 class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactContextBaseJavaModule(reactCtx) {
     override fun getName(): String = "MeshNearbyModule"
-
-    private val port = 41234
+    companion object {
+        val SERVICE_UUID: UUID = UUID.fromString("7B4A0001-574F-524B-4241-4E44-000000000001")
+        val CHAR_UUID: UUID = UUID.fromString("7B4A0002-574F-524B-4241-4E44-000000000002")
+        val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+        const val MAX_TTL: Byte = 5
+        private val IDX_TBL = intArrayOf(-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8)
+        private val STP_TBL = intArrayOf(7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767)
+    }
+    private var encPred = 0; private var encIdx = 0; private var decPred = 0; private var decIdx = 0
+    private fun encodeAdpcm(pcm: ShortArray, count: Int): ByteArray {
+        val out = ByteArray(count / 2)
+        for (i in 0 until count step 2) {
+            val n1 = encSample(pcm[i].toInt())
+            val n2 = if (i + 1 < count) encSample(pcm[i + 1].toInt()) else 0
+            out[i / 2] = ((n2 shl 4) or (n1 and 0x0F)).toByte()
+        }
+        return out
+    }
+    private fun encSample(s: Int): Int {
+        var diff = s - encPred; var sign = 0
+        if (diff < 0) { sign = 8; diff = -diff }
+        var step = STP_TBL[encIdx]; var nib = 0
+        if (diff >= step) { nib = nib or 4; diff -= step }; step = step shr 1
+        if (diff >= step) { nib = nib or 2; diff -= step }; step = step shr 1
+        if (diff >= step) { nib = nib or 1 }
+        var vp = STP_TBL[encIdx] shr 3
+        if ((nib and 4) != 0) vp += STP_TBL[encIdx]
+        if ((nib and 2) != 0) vp += STP_TBL[encIdx] shr 1
+        if ((nib and 1) != 0) vp += STP_TBL[encIdx] shr 2
+        encPred = (if (sign != 0) encPred - vp else encPred + vp).coerceIn(-32768, 32767)
+        encIdx = (encIdx + IDX_TBL[nib or sign]).coerceIn(0, 88)
+        return nib or sign
+    }
+    private fun decodeAdpcm(adpcm: ByteArray, off: Int, len: Int): ShortArray {
+        val out = ShortArray(len * 2)
+        for (i in 0 until len) {
+            val b = adpcm[off + i].toInt() and 0xFF
+            out[i * 2] = decNibble(b and 0x0F).toShort()
+            out[i * 2 + 1] = decNibble((b shr 4) and 0x0F).toShort()
+        }
+        return out
+    }
+    private fun decNibble(c: Int): Int {
+        val step = STP_TBL[decIdx]; var vp = step shr 3
+        if ((c and 4) != 0) vp += step
+        if ((c and 2) != 0) vp += step shr 1
+        if ((c and 1) != 0) vp += step shr 2
+        decPred = (if ((c and 8) != 0) decPred - vp else decPred + vp).coerceIn(-32768, 32767)
+        decIdx = (decIdx + IDX_TBL[c]).coerceIn(0, 88)
+        return decPred
+    }
     @Volatile private var running = false
     @Volatile private var micLive = false
+    @Volatile private var loopbackActive = false
     @Volatile private var endpointName = ""
     @Volatile private var activeChannel = ""
-    private var socket: DatagramSocket? = null
-    private val peers = ConcurrentHashMap<String, Pair<String, Long>>()
+    private var btManager: BluetoothManager? = null
+    private var gattServer: BluetoothGattServer? = null
+    private var meshChar: BluetoothGattCharacteristic? = null
+    private var advertiser: BluetoothLeAdvertiser? = null
+    private var scanner: BluetoothLeScanner? = null
+    private val connectedCentrals = ConcurrentHashMap<String, BluetoothDevice>()
+    private val connectedGatts = ConcurrentHashMap<String, BluetoothGatt>()
+    private val clientChars = ConcurrentHashMap<String, BluetoothGattCharacteristic>()
+    private val connectingAddrs = ConcurrentHashMap<String, Long>()
+    private val peers = ConcurrentHashMap<String, Triple<String, String, Long>>()
+    private val seenIds = ConcurrentHashMap<Int, Boolean>()
+    private val seenQueue = ConcurrentLinkedQueue<Int>()
+    private var audioTrack: AudioTrack? = null
+
+    private fun markSeen(pid: Int): Boolean {
+        if (seenIds.putIfAbsent(pid, true) != null) return false
+        seenQueue.add(pid)
+        while (seenQueue.size > 256) { seenQueue.poll()?.let { seenIds.remove(it) } }
+        return true
+    }
 
     private fun emitPeers() {
         try {
             val arr = Arguments.createArray()
             val now = System.currentTimeMillis()
-            for ((ip, entry) in peers) {
-                if (now - entry.second < 10000L) {
-                    val map = Arguments.createMap()
-                    map.putString("id", ip)
-                    map.putString("name", entry.first)
-                    map.putString("ip", ip)
-                    arr.pushMap(map)
+            for ((id, info) in peers) {
+                if (now - info.third < 12000L) {
+                    val m = Arguments.createMap()
+                    m.putString("id", id); m.putString("name", info.first); m.putString("role", info.second)
+                    arr.pushMap(m)
                 }
             }
-            reactCtx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
-                .emit("onMeshPeersChanged", arr)
+            val payload = Arguments.createMap(); payload.putArray("peers", arr)
+            reactCtx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java).emit("MeshPeersChanged", payload)
         } catch (_: Exception) {}
     }
 
-    private fun broadcastBytes(data: ByteArray) {
-        val sock = socket ?: return
-        try {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return
-            for (intf in interfaces) {
-                if (!intf.isUp || intf.isLoopback) continue
-                for (addr in intf.interfaceAddresses) {
-                    val bcast = addr.broadcast ?: continue
-                    try { sock.send(DatagramPacket(data, data.size, bcast, port)) } catch (_: Exception) {}
-                }
-            }
-            sock.send(DatagramPacket(data, data.size, InetAddress.getByName("255.255.255.255"), port))
-        } catch (_: Exception) {}
+    private fun buildPacket(type: Byte, ttl: Byte, pid: Int, isGw: Boolean, sender: String, ch: String, audio: ByteArray): ByteArray {
+        val sb = sender.toByteArray(Charsets.UTF_8).take(24).toByteArray()
+        val cb = ch.toByteArray(Charsets.UTF_8).take(24).toByteArray()
+        return ByteBuffer.allocate(9 + sb.size + cb.size + audio.size)
+            .put(type).put(ttl).putInt(pid).put(if (isGw) 1.toByte() else 0.toByte())
+            .put(sb.size.toByte()).put(sb).put(cb.size.toByte()).put(cb).put(audio).array()
     }
-
-    @ReactMethod
-    fun startMesh(name: String, channel: String) {
-        endpointName = name
-        activeChannel = channel
-        if (running) return
-        running = true
-        peers.clear()
-        try {
-            socket = DatagramSocket(port).apply { broadcast = true; reuseAddress = true }
-        } catch (_: Exception) {
-            running = false
-            return
-        }
-
-        Thread {
-            val sampleRate = 16000
-            val minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(sampleRate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                .setBufferSizeInBytes(maxOf(minBuf, 2048))
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
-            try { track.play() } catch (_: Exception) {}
-
-            val buf = ByteArray(2048)
-            while (running) {
+    private fun floodPacket(pkt: ByteArray, excludeAddr: String? = null) {
+        val char = meshChar
+        if (char != null && gattServer != null) {
+            char.value = pkt
+            for ((addr, dev) in connectedCentrals) {
+                if (addr == excludeAddr) continue
                 try {
-                    val pkt = DatagramPacket(buf, buf.size)
-                    socket?.receive(pkt) ?: break
-                    val senderIp = pkt.address?.hostAddress ?: continue
-                    val header = String(pkt.data, 0, minOf(pkt.length, 64), Charsets.UTF_8)
-                    if (header.startsWith("WB_HELLO|")) {
-                        val parts = String(pkt.data, 0, pkt.length, Charsets.UTF_8).split("|")
-                        val peerUser = parts.getOrNull(1) ?: ""
-                        if (peerUser.isNotEmpty() && peerUser != endpointName) {
-                            peers[senderIp] = Pair(peerUser, System.currentTimeMillis())
-                            emitPeers()
-                        }
-                    } else if (header.startsWith("WB_AUDIO|")) {
-                        val fullStr = String(pkt.data, 0, minOf(pkt.length, 128), Charsets.UTF_8)
-                        val s1 = fullStr.indexOf('|')
-                        val s2 = fullStr.indexOf('|', s1 + 1)
-                        val s3 = fullStr.indexOf('|', s2 + 1)
-                        if (s3 > 0) {
-                            val sender = fullStr.substring(s1 + 1, s2)
-                            val ch = fullStr.substring(s2 + 1, s3)
-                            val off = fullStr.substring(0, s3 + 1).toByteArray(Charsets.UTF_8).size
-                            if (sender != endpointName && activeChannel.equals(ch, ignoreCase = true) && pkt.length > off) {
-                                track.write(pkt.data, off, pkt.length - off)
-                            }
-                        }
-                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) gattServer?.notifyCharacteristicChanged(dev, char, false, pkt)
+                    else { @Suppress("DEPRECATION") gattServer?.notifyCharacteristicChanged(dev, char, false) }
                 } catch (_: Exception) {}
             }
-            try { track.stop(); track.release() } catch (_: Exception) {}
-        }.start()
+        }
+        for ((addr, gatt) in connectedGatts) {
+            if (addr == excludeAddr) continue
+            val c = clientChars[addr] ?: continue
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) gatt.writeCharacteristic(c, pkt, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                else { @Suppress("DEPRECATION") c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE; @Suppress("DEPRECATION") c.value = pkt; @Suppress("DEPRECATION") gatt.writeCharacteristic(c) }
+            } catch (_: Exception) {}
+        }
+    }
 
-        Thread {
-            while (running) {
-                val hello = "WB_HELLO|$endpointName|$activeChannel".toByteArray(Charsets.UTF_8)
-                broadcastBytes(hello)
-                emitPeers()
-                try { Thread.sleep(2000) } catch (_: Exception) {}
+    private fun handlePacket(data: ByteArray, srcAddr: String) {
+        if (data.size < 9) return
+        val buf = ByteBuffer.wrap(data)
+        val type = buf.get(); val ttl = buf.get().toInt(); val pid = buf.int; val flags = buf.get().toInt()
+        val sLen = buf.get().toInt() and 0xFF
+        if (data.size < 9 + sLen) return
+        val sb = ByteArray(sLen); buf.get(sb); val sender = String(sb, Charsets.UTF_8)
+        val cLen = buf.get().toInt() and 0xFF
+        val hdr = 9 + sLen + cLen
+        if (data.size < hdr) return
+        val cb = ByteArray(cLen); buf.get(cb); val ch = String(cb, Charsets.UTF_8)
+        if (!markSeen(pid)) return
+        if (sender.isNotEmpty() && sender != endpointName) {
+            val role = if ((flags and 1) != 0 || sender.startsWith("GW:")) "gateway" else "peer"
+            peers[sender] = Triple(sender, role, System.currentTimeMillis())
+            emitPeers()
+        }
+        if (type == 0x02.toByte() && sender != endpointName && activeChannel.equals(ch, ignoreCase = true) && data.size > hdr) {
+            val pcm = decodeAdpcm(data, hdr, data.size - hdr)
+            audioTrack?.write(pcm, 0, pcm.size)
+        }
+        if (ttl > 1) {
+            val rel = data.copyOf(); rel = (ttl - 1).toByte()
+            floodPacket(rel, srcAddr)
+        }
+    }
+
+    @ReactMethod
+    fun startMeshNode(name: String, advertise: Boolean, discover: Boolean, promise: Promise) {
+        endpointName = name
+        if (running) { promise.resolve(true); return }
+        running = true; peers.clear(); seenIds.clear(); seenQueue.clear()
+        try {
+            btManager = reactCtx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = btManager?.adapter
+            gattServer = btManager?.openGattServer(reactCtx, gattServerCb)
+            val svc = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+            val ch = BluetoothGattCharacteristic(CHAR_UUID, BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or BluetoothGattCharacteristic.PROPERTY_NOTIFY, BluetoothGattCharacteristic.PERMISSION_WRITE)
+            ch.addDescriptor(BluetoothGattDescriptor(CCCD_UUID, BluetoothGattDescriptor.PERMISSION_WRITE or BluetoothGattDescriptor.PERMISSION_READ))
+            svc.addCharacteristic(ch); gattServer?.addService(svc); meshChar = ch
+            if (advertise) {
+                advertiser = adapter?.bluetoothLeAdvertiser
+                advertiser?.startAdvertising(
+                    AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY).setTxPowerLevel(AdvertiseSettings.TX_POWER_HIGH).setConnectable(true).build(),
+                    AdvertiseData.Builder().setIncludeDeviceName(false).addServiceUuid(ParcelUuid(SERVICE_UUID)).build(), advCb
+                )
             }
-        }.start()
-
-        Thread {
-            val sampleRate = 16000
-            val recBufSize = maxOf(AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), 1280)
-            var recorder: AudioRecord? = null
-            val pcm = ByteArray(640)
-            while (running) {
-                if (micLive && activeChannel.isNotEmpty()) {
-                    if (recorder == null) {
-                        try {
-                            recorder = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recBufSize)
-                            recorder.startRecording()
-                        } catch (_: Exception) { recorder = null }
-                    }
-                    val read = try { recorder?.read(pcm, 0, pcm.size) ?: -1 } catch (_: Exception) { -1 }
-                    if (read > 0) {
-                        val prefix = "WB_AUDIO|$endpointName|$activeChannel|".toByteArray(Charsets.UTF_8)
-                        val packet = ByteArray(prefix.size + read)
-                        System.arraycopy(prefix, 0, packet, 0, prefix.size)
-                        System.arraycopy(pcm, 0, packet, prefix.size, read)
-                        broadcastBytes(packet)
-                    }
-                } else {
-                    if (recorder != null) {
-                        try { recorder.stop(); recorder.release() } catch (_: Exception) {}
-                        recorder = null
-                    }
-                    try { Thread.sleep(100) } catch (_: Exception) {}
+            if (discover) {
+                scanner = adapter?.bluetoothLeScanner
+                scanner?.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()), ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scanCb)
+            }
+            val sr = 16000
+            val minBuf = AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            audioTrack = AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(sr).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                .setBufferSizeInBytes(maxOf(minBuf, 2048)).setTransferMode(AudioTrack.MODE_STREAM).build()
+            audioTrack?.play()
+            Thread {
+                while (running) {
+                    val pid = Random.nextInt(); markSeen(pid)
+                    floodPacket(buildPacket(0x01, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, ByteArray(0)))
+                    emitPeers()
+                    try { Thread.sleep(2500) } catch (_: Exception) {}
                 }
-            }
-            try { recorder?.stop(); recorder?.release() } catch (_: Exception) {}
-        }.start()
+            }.start()
+            Thread {
+                val recBuf = maxOf(AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), 1280)
+                var rec: AudioRecord? = null; val pcm = ShortArray(160)
+                while (running) {
+                    if ((micLive || loopbackActive) && (activeChannel.isNotEmpty() || loopbackActive)) {
+                        if (rec == null) {
+                            try { rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recBuf); rec.startRecording() } catch (_: Exception) { rec = null }
+                        }
+                        val read = try { rec?.read(pcm, 0, pcm.size) ?: -1 } catch (_: Exception) { -1 }
+                        if (read > 0) {
+                            if (loopbackActive) audioTrack?.write(pcm, 0, read)
+                            else { val pid = Random.nextInt(); markSeen(pid); floodPacket(buildPacket(0x02, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, encodeAdpcm(pcm, read))) }
+                        }
+                    } else { if (rec != null) { try { rec.stop(); rec.release() } catch (_: Exception) {}; rec = null }; try { Thread.sleep(80) } catch (_: Exception) {} }
+                }
+                try { rec?.stop(); rec?.release() } catch (_: Exception) {}
+            }.start()
+            promise.resolve(true)
+        } catch (e: Exception) { running = false; promise.reject("BLE_ERR", e.message) }
     }
-
-    @ReactMethod
-    fun updateMeshState(channel: String, isMicLive: Boolean) {
-        activeChannel = channel
-        micLive = isMicLive
-    }
-
-    @ReactMethod
-    fun stopMesh() {
-        running = false
-        micLive = false
-        peers.clear()
-        try { socket?.close() } catch (_: Exception) {}
-        socket = null
-        emitPeers()
+    @ReactMethod fun setActiveMeshChannel(ch: String, tx: Boolean, p: Promise) { activeChannel = ch; micLive = tx; p.resolve(true) }
+    @ReactMethod fun startLoopbackTest(en: Boolean, p: Promise) { loopbackActive = en; p.resolve(true) }
+    @ReactMethod fun stopMeshNode(p: Promise) {
+        running = false; micLive = false; loopbackActive = false
+        try { advertiser?.stopAdvertising(advCb) } catch (_: Exception) {}
+        try { scanner?.stopScan(scanCb) } catch (_: Exception) {}
+        for ((_, g) in connectedGatts) { try { g.close() } catch (_: Exception) {} }
+        connectedGatts.clear(); clientChars.clear(); connectedCentrals.clear()
+        try { gattServer?.close() } catch (_: Exception) {}; gattServer = null
+        try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) {}; audioTrack = null
+        peers.clear(); emitPeers(); p.resolve(true)
     }
 }
