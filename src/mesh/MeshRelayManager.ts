@@ -24,7 +24,7 @@ export interface MeshState {
 export async function requestMeshPermissions(): Promise<boolean> {
   if (Platform.OS !== 'android') return true;
   try {
-    const permissions: any[] = [
+    const permissions: string[] = [
       PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
       PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
     ];
@@ -32,15 +32,24 @@ export async function requestMeshPermissions(): Promise<boolean> {
       permissions.push(
         PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
         PermissionsAndroid.PERMISSIONS.BLUETOOTH_ADVERTISE,
-        PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT
+        PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
       );
     }
-    if (Number(Platform.Version) >= 33 && (PermissionsAndroid.PERMISSIONS as any).NEARBY_WIFI_DEVICES) {
-      permissions.push((PermissionsAndroid.PERMISSIONS as any).NEARBY_WIFI_DEVICES);
+    if (
+      Number(Platform.Version) >= 33 &&
+      (PermissionsAndroid.PERMISSIONS as Record<string, string>).NEARBY_WIFI_DEVICES
+    ) {
+      permissions.push(
+        (PermissionsAndroid.PERMISSIONS as Record<string, string>).NEARBY_WIFI_DEVICES,
+      );
     }
-    const granted = await PermissionsAndroid.requestMultiple(permissions);
+    const granted = await PermissionsAndroid.requestMultiple(
+      permissions as Parameters<typeof PermissionsAndroid.requestMultiple>[0],
+    );
     return Object.values(granted).every(
-      (res) => res === PermissionsAndroid.RESULTS.GRANTED || res === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN
+      (res) =>
+        res === PermissionsAndroid.RESULTS.GRANTED ||
+        res === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN,
     );
   } catch {
     return false;
