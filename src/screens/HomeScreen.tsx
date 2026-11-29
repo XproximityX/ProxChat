@@ -1,5 +1,7 @@
-import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
-﻿import React, { useState, useEffect, useCallback, useRef } from 'react';
+﻿import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
+ï»¿import React, { useState, useEffect, useCallback, useRef } from 'react';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as SecureStore from 'expo-secure-store';
 import { View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, ImageBackground } from 'react-native';
 const workbandBg = require('../assets/workband_bg.png');
 import { useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
@@ -35,7 +37,6 @@ export const HomeScreen: React.FC = () => {
   const [isMiniMode, setIsMiniMode] = useState(false);
   const [serverRooms, setServerRooms] = useState<ServerRoom[]>([]);
   const isFetchingRef = useRef(false);
-  const { meshState, toggleGateway, toggleOfflineP2p, toggleLoopback } = useMeshRelay(session?.serverIp ?? '', session?.username ?? '');
 
   const {
     channels,
@@ -59,6 +60,17 @@ export const HomeScreen: React.FC = () => {
       noiseCancellation,
     },
   });
+
+  const activeMeshChannel = channels.find((c) => !c.isMuted)?.name ?? channels?.name ?? '';
+  const isMeshMicLive = channels.some((c) => !c.isMuted);
+  const isMeshListening = channels.some((c) => c.isListening);
+  const { meshState, toggleGateway, toggleOfflineP2p, toggleLoopback } = useMeshRelay(
+    session?.serverIp ?? '',
+    session?.username ?? '',
+    activeMeshChannel,
+    isMeshMicLive,
+    isMeshListening
+  );
 
   const actionsRef = useRef({
     toggleAllBroadcasting: () => {},
@@ -102,13 +114,31 @@ export const HomeScreen: React.FC = () => {
       });
       const data = await res.json();
       if (res.ok && Array.isArray(data.rooms)) {
-        setServerRooms(
-          data.rooms.map((r: { name?: string; numParticipants?: number; hasPin?: boolean }) => ({
-            name: String(r.name ?? ''),
-            numParticipants: Number(r.numParticipants ?? 0),
-            hasPin: Boolean(r.hasPin),
-          }))
-        );
+        const mapped = data.rooms.map((r: { name?: string; numParticipants?: number; hasPin?: boolean }) => ({
+          name: String(r.name ?? ''),
+          numParticipants: Number(r.numParticipants ?? 0),
+          hasPin: Boolean(r.hasPin),
+        }));
+        setServerRooms(mapped);
+        await AsyncStorage.setItem('voice_cached_rooms_v1', JSON.stringify(mapped)).catch(() => {});
+        if (session.authToken === 'offline-authenticated') {
+          const raw = await SecureStore.getItemAsync('voice_saved_credentials_v1').catch(() => null);
+          if (raw) {
+            const creds = JSON.parse(raw);
+            const lr = await fetch(`http://${session.serverIp}:3001/login`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ username: creds.username, password: creds.password }),
+            });
+            const ld = await lr.json();
+            if (lr.ok && ld.authToken) {
+              setSession({ serverIp: session.serverIp, username: ld.username || session.username, authToken: ld.authToken });
+            } else if (lr.status === 401 || lr.status === 403) {
+              await SecureStore.setItemAsync('voice_saved_credentials_v1', JSON.stringify({ ...creds, authenticated: false })).catch(() => {});
+              setSession(null);
+            }
+          }
+        }
       }
     } catch {
     } finally {
@@ -119,6 +149,7 @@ export const HomeScreen: React.FC = () => {
 
   useEffect(() => {
     if (!session) return;
+    AsyncStorage.getItem('voice_cached_rooms_v1').then((raw) => { if (raw) setServerRooms(JSON.parse(raw)); }).catch(() => {});
     let active = true;
     const loop = async () => {
       while (active) {
@@ -312,7 +343,7 @@ export const HomeScreen: React.FC = () => {
                 gap: 6,
               }}
             >
-              <Text style={{ fontSize: 14 }}>🎙️</Text>
+              <Text style={{ fontSize: 14 }}>ðŸŽ™ï¸</Text>
               <View
                 style={{
                   width: 7,
@@ -528,6 +559,8 @@ export const HomeScreen: React.FC = () => {
     </AnimatedWorkBandBg>
   );
 };
+
+
 
 
 

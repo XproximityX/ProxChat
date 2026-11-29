@@ -6,6 +6,7 @@ export interface MeshPeer {
   id: string;
   name: string;
   role: 'gateway' | 'peer';
+  channel?: string;
   rssi?: number;
 }
 
@@ -47,9 +48,9 @@ export async function requestMeshPermissions(): Promise<boolean> {
 export async function checkServerReachability(serverIp: string): Promise<boolean> {
   if (!serverIp) return false;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3500);
+  const timer = setTimeout(() => controller.abort(), 3000);
   try {
-    const cleanHost = serverIp.replace(/^https?:\/\//, '').split(':');
+    const cleanHost = serverIp.replace(/^https?:\/\//, '').split(':')[0];
     const res = await fetch(`http://${cleanHost}:3001/rooms?t=${Date.now()}`, {
       method: 'GET',
       signal: controller.signal,

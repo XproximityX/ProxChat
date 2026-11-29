@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+﻿import { useCallback, useEffect, useState } from 'react';
 import { NativeEventEmitter, NativeModules } from 'react-native';
 import {
   checkServerReachability,
@@ -10,14 +10,19 @@ import {
 
 const { MeshNearbyModule } = NativeModules;
 
-export function useMeshRelay(serverIp: string, username: string) {
+export function useMeshRelay(
+  serverIp: string,
+  username: string,
+  activeChannel: string = '',
+  isMicLive: boolean = false,
+  isListening: boolean = true
+) {
   const [gatewayEnabled, setGatewayEnabled] = useState(false);
   const [offlineP2pEnabled, setOfflineP2pEnabled] = useState(false);
   const [isServerReachable, setIsServerReachable] = useState(true);
   const [peers, setPeers] = useState<MeshPeer[]>([]);
   const [loopback, setLoopback] = useState(false);
 
-  // Listen to native Nearby Connections peer updates
   useEffect(() => {
     if (!MeshNearbyModule) return;
     const emitter = new NativeEventEmitter(MeshNearbyModule);
@@ -27,7 +32,6 @@ export function useMeshRelay(serverIp: string, username: string) {
     return () => sub.remove();
   }, []);
 
-  // Probe server reachability while Gateway or Offline P2P is active
   useEffect(() => {
     if (!gatewayEnabled && !offlineP2pEnabled) {
       setIsServerReachable(true);
@@ -39,26 +43,29 @@ export function useMeshRelay(serverIp: string, username: string) {
       if (!cancelled) setIsServerReachable(ok);
     };
     probe();
-    const interval = setInterval(probe, 8000);
+    const interval = setInterval(probe, 6000);
     return () => { cancelled = true; clearInterval(interval); };
   }, [gatewayEnabled, offlineP2pEnabled, serverIp]);
 
-  // Drive native Wi-Fi Direct + BLE advertising/discovery based on toggles & connectivity
   useEffect(() => {
     if (!MeshNearbyModule) return;
     const isOnlineGateway = gatewayEnabled && isServerReachable;
-    const isOfflineSearching = (offlineP2pEnabled && !isServerReachable) || (gatewayEnabled && !isServerReachable && offlineP2pEnabled);
+    const isOfflineSearching = offlineP2pEnabled;
 
     if (!isOnlineGateway && !isOfflineSearching) {
+      setPeers([]);
       MeshNearbyModule.stopMeshNode?.().catch(() => {});
       return;
     }
 
     const endpointName = isOnlineGateway ? `GW:${username || 'Host'}` : `P2P:${username || 'Node'}`;
-    const advertise = isOnlineGateway || isOfflineSearching;
-    const discover = isOfflineSearching;
-    MeshNearbyModule.startMeshNode?.(endpointName, advertise, discover).catch(() => {});
+    MeshNearbyModule.startMeshNode?.(endpointName, true, true).catch(() => {});
   }, [gatewayEnabled, offlineP2pEnabled, isServerReachable, username]);
+
+  useEffect(() => {
+    if (!MeshNearbyModule) return;
+    MeshNearbyModule.setActiveMeshChannel?.(activeChannel, isMicLive && isListening).catch(() => {});
+  }, [activeChannel, isMicLive, isListening]);
 
   const toggleGateway = useCallback(async () => {
     if (!gatewayEnabled) {
@@ -89,13 +96,13 @@ export function useMeshRelay(serverIp: string, username: string) {
     statusText = `Gateway Broadcasting (${username})${peerSuffix || ' • Ready for offline nodes'}`;
   } else if (offlineP2pEnabled && !isServerReachable) {
     activeMode = 'offline_p2p';
-    statusText = `Offline Mesh Active${peerSuffix || ' • Scanning Wi-Fi Direct / BLE'}`;
+    statusText = `Offline P2P Active${peerSuffix || ' • Listening UDP 41234'}`;
   } else if (offlineP2pEnabled && isServerReachable) {
     activeMode = 'offline_p2p';
-    statusText = 'Offline P2P Armed • Standby (Saving Battery)';
+    statusText = `Offline P2P Armed${peerSuffix || ' • Standby + LAN Mesh Ready'}`;
   } else if (gatewayEnabled && !isServerReachable) {
     activeMode = 'relay_client';
-    statusText = 'Gateway Paused • Waiting for GSM / Server';
+    statusText = 'Gateway Paused • Waiting for Server';
   }
 
   const state: MeshState = { gatewayEnabled, offlineP2pEnabled, isServerReachable, activeMode, peers, statusText };
@@ -106,5 +113,6 @@ export function useMeshRelay(serverIp: string, username: string) {
     setLoopback(next);
     MeshNearbyModule?.startLoopbackTest?.(next).catch(() => {});
   }, [loopback]);
+
   return { meshState: state, toggleGateway, toggleOfflineP2p, toggleLoopback, loopback };
 }

@@ -1,5 +1,5 @@
 ﻿import { useState, useCallback, useEffect, useRef } from 'react';
-import { Alert, PermissionsAndroid, Platform } from 'react-native';
+import { Alert, NativeModules, PermissionsAndroid, Platform } from 'react-native';
 import { AudioSession } from '@livekit/react-native';
 import { Room, RoomEvent, Track, createLocalAudioTrack, LocalAudioTrack } from 'livekit-client';
 import { ChannelState } from '../types/channel';
@@ -25,6 +25,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   const [speakingUsers, setSpeakingUsers] = useState<Record<string, string[]>>({});
   const [audioRoute, setAudioRoute] = useState<AudioRoute>('speaker');
   const rooms = useRef<Map<string, Room>>(new Map());
+  const offlineRooms = useRef<Set<string>>(new Set());
   const sharedMicTrackRef = useRef<LocalAudioTrack | null>(null);
   const remoteSpeakers = useRef<Map<string, Set<string>>>(new Map());
   const holdUntil = useRef<number>(0);
@@ -118,9 +119,12 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   const leaveChannel = useCallback(
     async (name: string) => {
       const room = rooms.current.get(name);
-      if (room) {
-        await room.disconnect();
-        rooms.current.delete(name);
+      const wasOffline = offlineRooms.current.delete(name);
+      if (room || wasOffline) {
+        if (room) {
+          await room.disconnect();
+          rooms.current.delete(name);
+        }
         remoteSpeakers.current.delete(name);
         setChannels(prev => prev.filter(c => c.name !== name));
         setSpeakingUsers(prev => {
@@ -128,9 +132,10 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
           delete next[name];
           return next;
         });
-        if (rooms.current.size === 0) {
+        if (rooms.current.size === 0 && offlineRooms.current.size === 0) {
           stopSharedMicTrack();
           await AudioSession.stopAudioSession();
+          audioSessionStartedRef.current = false;
         }
       }
     },
@@ -143,7 +148,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       const pin = rawPin.trim();
       const user = config.username.trim();
       const ip = config.serverIp.trim();
-      if (!name || !user || !ip || !config.authToken || rooms.current.has(name)) return false;
+      if (!name || !user || !ip || !config.authToken || rooms.current.has(name) || offlineRooms.current.has(name)) return false;
 
       try {
         const res = await fetch(`http://${ip}:3001/token`, {
@@ -219,9 +224,32 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
               ]
         );
         return true;
-      } catch (error) {
-        Alert.alert('Connection Error', (error as Error).message);
-        return false;
+      } catch {
+        await applyAudioRoute(audioRoute);
+        if (!audioSessionStartedRef.current) {
+          await AudioSession.startAudioSession();
+          audioSessionStartedRef.current = true;
+        }
+        offlineRooms.current.add(name);
+        remoteSpeakers.current.set(name, new Set());
+        setChannels(prev =>
+          prev.some(c => c.name === name)
+            ? prev
+            : [
+                ...prev,
+                {
+                  id: name,
+                  name,
+                  createdAt: new Date(),
+                  memberCount: 1,
+                  isMuted: true,
+                  isListening: true,
+                  activeSpeakers: [user],
+                  showParticipants: false,
+                },
+              ]
+        );
+        return true;
       }
     },
     [config, audioRoute, applyAudioRoute]
@@ -298,8 +326,9 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   const toggleBroadcast = useCallback(
     async (name: string) => {
       const room = rooms.current.get(name);
+      const isOffline = offlineRooms.current.has(name);
       const current = channelsRef.current.find(c => c.name === name);
-      if (!room || !current) return;
+      if ((!room && !isOffline) || !current) return;
       const nextMuted = !current.isMuted;
       if (!nextMuted) {
         if (Platform.OS === 'android') {
@@ -311,8 +340,14 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
           await AudioSession.startAudioSession();
           audioSessionStartedRef.current = true;
         }
+        if (isOffline) await ensureSharedMicTrack();
       }
-      await setRoomMicLive(room, !nextMuted);
+      if (room) {
+        await setRoomMicLive(room, !nextMuted);
+      } else if (sharedMicTrackRef.current) {
+        sharedMicTrackRef.current.mediaStreamTrack.enabled = !nextMuted;
+      }
+      NativeModules.MeshNearbyModule?.setActiveMeshChannel?.(name, !nextMuted).catch(() => {});
       setChannels(prev =>
         prev.map(c => (c.name === name ? { ...c, isMuted: nextMuted } : c))
       );
@@ -443,5 +478,6 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     toggleAudioRoute,
   };
 };
+
 
 
