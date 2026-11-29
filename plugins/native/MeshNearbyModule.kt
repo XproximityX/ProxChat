@@ -223,7 +223,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             if (advertise) {
                 advertiser = adapter?.bluetoothLeAdvertiser
                 advertiser?.startAdvertising(
-                    AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY).setTxPowerLevel(AdvertiseSettings.ADVERTISE_ADVERTISE_TX_POWER_HIGH).setConnectable(true).build(),
+                    AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY).setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH).setConnectable(true).build(),
                     AdvertiseData.Builder().setIncludeDeviceName(false).addServiceUuid(ParcelUuid(SERVICE_UUID)).build(), advCb
                 )
             }
