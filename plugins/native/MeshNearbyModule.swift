@@ -1,186 +1,169 @@
 import Foundation
+import Network
 import AVFoundation
 import React
 
 @objc(MeshNearbyModule)
 class MeshNearbyModule: RCTEventEmitter {
-  private var running = false
-  private var loopbackActive = false
-  private var endpointName = "P2P:iOS"
-  private var activeChannel = ""
-  private var micLive = false
-  private var sockFd: Int32 = -1
-  private var peers: [String: (name: String, ts: TimeInterval)] = [:]
-  private let lock = NSLock()
-  private var audioEngine: AVAudioEngine?
+  private let port: UInt16 = 41234
+  private var listener: NWListener?
+  private var sendConn: NWConnection?
+  private var engine: AVAudioEngine?
   private var playerNode: AVAudioPlayerNode?
+  private var running = false
+  private var micLive = false
+  private var endpointName = ""
+  private var activeChannel = ""
+  private var peers: [String: (name: String, ts: TimeInterval)] = [:]
+  private var helloTimer: Timer?
   private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
 
   override static func requiresMainQueueSetup() -> Bool { return false }
-  override func supportedEvents() -> [String]! { return ["MeshPeersChanged"] }
+  override func supportedEvents() -> [String]! { return ["onMeshPeersChanged"] }
 
   private func emitPeers() {
     let now = Date().timeIntervalSince1970
-    lock.lock()
-    peers = peers.filter { now - $0.value.ts <= 7.0 }
-    let list: [[String: Any]] = peers.map { (ip, info) in
-      let isGw = info.name.hasPrefix("GW:")
-      let clean = info.name.replacingOccurrences(of: "GW:", with: "").replacingOccurrences(of: "P2P:", with: "")
-      return ["id": ip, "name": clean, "role": isGw ? "gateway" : "peer", "rssi": -45]
+    var list: [[String: String]] = []
+    for (ip, info) in peers where (now - info.ts) < 10.0 {
+      list.append(["id": ip, "name": info.name, "ip": ip])
     }
-    lock.unlock()
-    sendEvent(withName: "MeshPeersChanged", body: ["peers": list])
+    sendEvent(withName: "onMeshPeersChanged", body: list)
   }
 
-  private func setupPlayback() {
-    if audioEngine != nil { return }
-    let engine = AVAudioEngine()
-    let player = AVAudioPlayerNode()
-    engine.attach(player)
-    engine.connect(player, to: engine.mainMixerNode, format: pcmFormat)
-    try? engine.start()
-    player.play()
-    audioEngine = engine
-    playerNode = player
+  private func sendBroadcast(_ data: Data) {
+    sendConn?.send(content: data, completion: .contentProcessed({ _ in }))
   }
 
-  private func playPcm(_ data: Data) {
-    setupPlayback()
-    let frameCount = UInt32(data.count / 2)
-    guard frameCount > 0, let buf = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: frameCount) else { return }
-    buf.frameLength = frameCount
-    data.withUnsafeBytes { raw in
-      if let src = raw.baseAddress, let dst = buf.int16ChannelData?[0] { memcpy(dst, src, Int(frameCount * 2)) }
-    }
-    playerNode?.scheduleBuffer(buf, completionHandler: nil)
-  }
-  @objc func startMeshNode(_ name: String, advertise: Bool, discover: Bool, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) {
+  @objc func startMesh(_ name: String, channel: String) {
     endpointName = name
-    if running { resolve(true); return }
-    let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-    guard fd >= 0 else { reject("MESH_ERR", "Socket failed", nil); return }
-    var yes: Int32 = 1
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
-    var addr = sockaddr_in()
-    addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_port = in_port_t(41234).bigEndian
-    addr.sin_addr.s_addr = INADDR_ANY.bigEndian
-    let bound = withUnsafePointer(to: &addr) {
-      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
-    }
-    guard bound == 0 else { close(fd); reject("MESH_ERR", "Bind 41234 failed", nil); return }
-    sockFd = fd
+    activeChannel = channel
+    if running { return }
     running = true
-    setupPlayback()
+    peers.removeAll()
 
-    DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-      var buf = [UInt8](repeating: 0, count: 2048)
-      var srcAddr = sockaddr_in()
-      var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-      while let self = self, self.running {
-        let n = withUnsafeMutablePointer(to: &srcAddr) {
-          $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &buf, buf.count, 0, $0, &addrLen) }
+    let session = AVAudioSession.sharedInstance()
+    try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+    try? session.setActive(true)
+
+    let params = NWParameters.udp
+    params.allowLocalEndpointReuse = true
+    if let nwPort = NWEndpoint.Port(rawValue: port) {
+      sendConn = NWConnection(host: "255.255.255.255", port: nwPort, using: params)
+      sendConn?.start(queue: .global(qos: .userInteractive))
+
+      if let l = try? NWListener(using: params, on: nwPort) {
+        listener = l
+        l.newConnectionHandler = { [weak self] conn in
+          conn.start(queue: .global(qos: .userInteractive))
+          self?.receiveLoop(on: conn)
         }
-        guard n > 0 else { continue }
-        let ip = String(cString: inet_ntoa(srcAddr.sin_addr))
-        let pkt = Data(bytes: buf, count: n)
-        if let str = String(data: pkt, encoding: .utf8), str.hasPrefix("WB_HELLO|") {
-          let parts = str.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-          if parts.count >= 2 && parts != self.endpointName {
-            self.lock.lock(); self.peers[ip] = (parts, Date().timeIntervalSince1970); self.lock.unlock()
-            self.emitPeers()
-          }
-        } else if let prefixStr = String(data: pkt.prefix(96), encoding: .utf8), prefixStr.hasPrefix("WB_AUDIO|") {
-          let parts = prefixStr.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
-          if parts.count >= 4 && parts != self.endpointName && parts.caseInsensitiveCompare(self.activeChannel) == .orderedSame {
-            let hdrLen = "\(parts)|\(parts)|\(parts)|".utf8.count
-            if pkt.count > hdrLen { self.playPcm(pkt.subdata(in: hdrLen..<pkt.count)) }
+        l.start(queue: .global(qos: .userInteractive))
+      }
+    }
+
+    let eng = AVAudioEngine()
+    let player = AVAudioPlayerNode()
+    eng.attach(player)
+    eng.connect(player, to: eng.mainMixerNode, format: pcmFormat)
+
+    let input = eng.inputNode
+    let hwFormat = input.outputFormat(forBus: 0)
+    if let converter = AVAudioConverter(from: hwFormat, to: pcmFormat) {
+      input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+        guard let self = self, self.running, self.micLive, !self.activeChannel.isEmpty else { return }
+        let frameCap = AVAudioFrameCount(Double(buffer.frameLength) * (16000.0 / hwFormat.sampleRate)) + 1
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: self.pcmFormat, frameCapacity: frameCap) else { return }
+        var error: NSError?
+        converter.convert(to: outBuf, error: &error) { _, outStatus in
+          outStatus.pointee = .haveData
+          return buffer
+        }
+        if let chData = outBuf.int16ChannelData, outBuf.frameLength > 0 {
+          let byteCount = Int(outBuf.frameLength) * 2
+          let pcmBytes = Data(bytes: chData.pointee, count: byteCount)
+          if let prefix = "WB_AUDIO|\(self.endpointName)|\(self.activeChannel)|".data(using: .utf8) {
+            var pkt = Data()
+            pkt.append(prefix)
+            pkt.append(pcmBytes)
+            self.sendBroadcast(pkt)
           }
         }
       }
     }
 
-    DispatchQueue.global(qos: .utility).async { [weak self] in
-      var bcast = sockaddr_in()
-      bcast.sin_family = sa_family_t(AF_INET)
-      bcast.sin_port = in_port_t(41234).bigEndian
-      bcast.sin_addr.s_addr = inet_addr("255.255.255.255")
-      while let self = self, self.running {
-        let msg = "WB_HELLO|\(self.endpointName)|\(self.activeChannel)".data(using: .utf8)!
-        msg.withUnsafeBytes { raw in
-          if let ptr = raw.baseAddress {
-            withUnsafePointer(to: &bcast) {
-              $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { _ = sendto(fd, ptr, msg.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
-            }
-          }
+    try? eng.start()
+    player.play()
+    engine = eng
+    playerNode = player
+
+    DispatchQueue.main.async {
+      self.helloTimer?.invalidate()
+      self.helloTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        guard let self = self, self.running else { return }
+        if let d = "WB_HELLO|\(self.endpointName)|\(self.activeChannel)".data(using: .utf8) {
+          self.sendBroadcast(d)
         }
         self.emitPeers()
-        Thread.sleep(forTimeInterval: 1.5)
       }
     }
-    resolve(true)
   }
 
-  @objc func setActiveMeshChannel(_ channel: String, live: Bool, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) {
-    activeChannel = channel.trimmingCharacters(in: .whitespacesAndNewlines)
-    micLive = live
-    setupPlayback()
-    guard let engine = audioEngine else { resolve(true); return }
-    let input = engine.inputNode
-    input.removeTap(onBus: 0)
-    if live && !activeChannel.isEmpty && sockFd >= 0 {
-      let inFmt = input.outputFormat(forBus: 0)
-      let converter = AVAudioConverter(from: inFmt, to: pcmFormat)
-      input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { [weak self] buffer, _ in
-        guard let self = self, self.micLive, let conv = converter else { return }
-        let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * (16000.0 / inFmt.sampleRate))
-        guard outFrames > 0, let outBuf = AVAudioPCMBuffer(pcmFormat: self.pcmFormat, frameCapacity: outFrames) else { return }
-        var err: NSError?
-        conv.convert(to: outBuf, error: &err) { _, status in status.pointee = .haveData; return buffer }
-        let bytes = Int(outBuf.frameLength * 2)
-        guard bytes > 0, let chData = outBuf.int16ChannelData? else { return }
-        var pkt = "WB_AUDIO|\(self.endpointName)|\(self.activeChannel)|".data(using: .utf8)!
-        pkt.append(UnsafeBufferPointer(start: chData, count: Int(outBuf.frameLength)))
-        var bcast = sockaddr_in(); bcast.sin_family = sa_family_t(AF_INET); bcast.sin_port = in_port_t(41234).bigEndian; bcast.sin_addr.s_addr = inet_addr("255.255.255.255")
-        pkt.withUnsafeBytes { raw in
-          if let ptr = raw.baseAddress {
-            withUnsafePointer(to: &bcast) {
-              $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { _ = sendto(self.sockFd, ptr, pkt.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+  private func receiveLoop(on conn: NWConnection) {
+    conn.receiveMessage { [weak self] data, _, _, error in
+      guard let self = self, self.running else { return }
+      if let data = data, !data.isEmpty {
+        let ip: String
+        if case let .hostPort(host, _) = conn.endpoint { ip = "\(host)" } else { ip = "peer" }
+        let headerStr = String(data: data.prefix(128), encoding: .utf8) ?? ""
+        if headerStr.hasPrefix("WB_HELLO|"), let full = String(data: data, encoding: .utf8) {
+          let parts = full.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+          let peerUser = parts.dropFirst(1).first ?? ""
+          if !peerUser.isEmpty && peerUser != self.endpointName {
+            self.peers[ip] = (peerUser, Date().timeIntervalSince1970)
+            self.emitPeers()
+          }
+        } else if headerStr.hasPrefix("WB_AUDIO|") {
+          let parts = headerStr.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
+          let sender = parts.dropFirst(1).first ?? ""
+          let ch = parts.dropFirst(2).first ?? ""
+          if !sender.isEmpty && sender != self.endpointName && ch.caseInsensitiveCompare(self.activeChannel) == .orderedSame {
+            let prefixLen = "\(parts.first ?? "WB_AUDIO")|\(sender)|\(ch)|".utf8.count
+            if data.count > prefixLen {
+              let audioData = data.subdata(in: prefixLen..<data.count)
+              let frames = AVAudioFrameCount(audioData.count / 2)
+              if frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: self.pcmFormat, frameCapacity: frames), let dst = buf.int16ChannelData {
+                buf.frameLength = frames
+                audioData.copyBytes(to: UnsafeMutableBufferPointer(start: dst.pointee, count: Int(frames)))
+                self.playerNode?.scheduleBuffer(buf, completionHandler: nil)
+              }
             }
           }
         }
       }
+      if error == nil { self.receiveLoop(on: conn) }
     }
-    resolve(true)
   }
 
-  @objc func startLoopbackTest(_ enable: Bool, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) {
-    loopbackActive = enable
-    setupPlayback()
-    guard let engine = audioEngine else { resolve(true); return }
-    let input = engine.inputNode
-    input.removeTap(onBus: 0)
-    if enable {
-      let inFmt = input.outputFormat(forBus: 0)
-      let converter = AVAudioConverter(from: inFmt, to: pcmFormat)
-      input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { [weak self] buffer, _ in
-        guard let self = self, self.loopbackActive, let conv = converter else { return }
-        let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * (16000.0 / inFmt.sampleRate))
-        guard outFrames > 0, let outBuf = AVAudioPCMBuffer(pcmFormat: self.pcmFormat, frameCapacity: outFrames) else { return }
-        var err: NSError?
-        conv.convert(to: outBuf, error: &err) { _, status in status.pointee = .haveData; return buffer }
-        self.playerNode?.scheduleBuffer(outBuf, completionHandler: nil)
-      }
-    }
-    resolve(true)
+  @objc func updateMeshState(_ channel: String, isMicLive: Bool) {
+    activeChannel = channel
+    micLive = isMicLive
   }
 
-  @objc func stopMeshNode(_ resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) {
-    running = false; micLive = false
-    audioEngine?.inputNode.removeTap(onBus: 0)
-    if sockFd >= 0 { close(sockFd); sockFd = -1 }
-    lock.lock(); peers.removeAll(); lock.unlock()
-    resolve(true)
+  @objc func stopMesh() {
+    running = false
+    micLive = false
+    helloTimer?.invalidate()
+    helloTimer = nil
+    engine?.inputNode.removeTap(onBus: 0)
+    playerNode?.stop()
+    engine?.stop()
+    engine = nil
+    playerNode = nil
+    listener?.cancel()
+    listener = nil
+    sendConn?.cancel()
+    sendConn = nil
+    peers.removeAll()
+    emitPeers()
   }
 }
