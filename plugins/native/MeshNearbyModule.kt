@@ -162,7 +162,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             audioTrack?.write(pcm, 0, pcm.size)
         }
         if (ttl > 1) {
-            val rel = data.copyOf(); rel = (ttl - 1).toByte()
+            val rel = data.copyOf(); rel.set(1, (ttl - 1).toByte())
             floodPacket(rel, srcAddr)
         }
     }
