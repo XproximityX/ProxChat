@@ -1,4 +1,4 @@
-import { Platform, PermissionsAndroid } from 'react-native';
+import { AppState, Platform, PermissionsAndroid } from 'react-native';
 
 export type LockActionId = 'TOGGLE_MIC' | 'TOGGLE_LISTEN' | 'TOGGLE_ROUTE';
 
