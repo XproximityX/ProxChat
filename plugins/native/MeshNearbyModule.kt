@@ -167,8 +167,48 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         }
     }
 
-    @ReactMethod
-    fun startMeshNode(name: String, advertise: Boolean, discover: Boolean, promise: Promise) {
+    private val gattServerCb = object : BluetoothGattServerCallback() {
+        override fun onConnectionStateChange(d: BluetoothDevice, s: Int, ns: Int) {
+            if (ns == BluetoothProfile.STATE_CONNECTED) connectedCentrals.put(d.address, d)
+            else if (ns == BluetoothProfile.STATE_DISCONNECTED) connectedCentrals.remove(d.address)
+        }
+        override fun onCharacteristicWriteRequest(d: BluetoothDevice, reqId: Int, c: BluetoothGattCharacteristic, pw: Boolean, rn: Boolean, off: Int, v: ByteArray?) {
+            if (rn) gattServer?.sendResponse(d, reqId, BluetoothGatt.GATT_SUCCESS, 0, null)
+            if (v != null) handlePacket(v, d.address)
+        }
+        override fun onDescriptorWriteRequest(d: BluetoothDevice, reqId: Int, desc: BluetoothGattDescriptor, pw: Boolean, rn: Boolean, off: Int, v: ByteArray?) {
+            if (rn) gattServer?.sendResponse(d, reqId, BluetoothGatt.GATT_SUCCESS, 0, null)
+        }
+    }
+
+    private val scanCb = object : ScanCallback() {
+        override fun onScanResult(cbType: Int, res: ScanResult) {
+            val dev = res.device ?: return; val addr = dev.address ?: return
+            if (connectedGatts.containsKey(addr)) return
+            val now = System.currentTimeMillis()
+            if (now - (connectingAddrs.get(addr) ?: 0L) < 5000L) return
+            connectingAddrs.put(addr, now)
+            dev.connectGatt(reactCtx, false, object : BluetoothGattCallback() {
+                override fun onConnectionStateChange(g: BluetoothGatt, s: Int, ns: Int) {
+                    if (ns == BluetoothProfile.STATE_CONNECTED) { connectedGatts.put(addr, g); g.requestMtu(247) }
+                    else if (ns == BluetoothProfile.STATE_DISCONNECTED) { connectedGatts.remove(addr); clientChars.remove(addr); try { g.close() } catch (_: Exception) {} }
+                }
+                override fun onMtuChanged(g: BluetoothGatt, mtu: Int, s: Int) { g.discoverServices() }
+                override fun onServicesDiscovered(g: BluetoothGatt, s: Int) {
+                    val ch = g.getService(SERVICE_UUID)?.getCharacteristic(CHAR_UUID) ?: return
+                    clientChars.put(addr, ch); g.setCharacteristicNotification(ch, true)
+                    val cccd = ch.getDescriptor(CCCD_UUID) ?: return
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                    else { @Suppress("DEPRECATION") cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE; @Suppress("DEPRECATION") g.writeDescriptor(cccd) }
+                }
+                override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, v: ByteArray) { handlePacket(v, addr) }
+                @Deprecated("Deprecated") override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) { c.value?.let { handlePacket(it, addr) } }
+            }, BluetoothDevice.TRANSPORT_LE)
+        }
+    }
+    private val advCb = object : AdvertiseCallback() {}
+
+    @ReactMethod    fun startMeshNode(name: String, advertise: Boolean, discover: Boolean, promise: Promise) {
         endpointName = name
         if (running) { promise.resolve(true); return }
         running = true; peers.clear(); seenIds.clear(); seenQueue.clear()
@@ -183,7 +223,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             if (advertise) {
                 advertiser = adapter?.bluetoothLeAdvertiser
                 advertiser?.startAdvertising(
-                    AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY).setTxPowerLevel(AdvertiseSettings.TX_POWER_HIGH).setConnectable(true).build(),
+                    AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY).setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH).setConnectable(true).build(),
                     AdvertiseData.Builder().setIncludeDeviceName(false).addServiceUuid(ParcelUuid(SERVICE_UUID)).build(), advCb
                 )
             }
