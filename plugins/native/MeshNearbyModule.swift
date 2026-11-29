@@ -285,8 +285,8 @@ class MeshNearbyModule: RCTEventEmitter,
 
   // FIX-BUG-10: role flip while running restarts the full BLE stack
   @objc func startMeshNode(_ name: String, advertise: Bool, discover: Bool,
-                           resolver: RCTPromiseResolveBlock,
-                           rejecter: RCTPromiseRejectBlock) {
+                           resolve resolver: RCTPromiseResolveBlock,
+                           reject rejecter: RCTPromiseRejectBlock) {
     if running {
       if name == endpointName { resolver(true); return }
       running = false; tearDown()
@@ -346,19 +346,19 @@ class MeshNearbyModule: RCTEventEmitter,
 
   // FIX-BUG-11: label must match MeshNearbyModule.m RCT_EXTERN_METHOD ("live:")
   @objc func setActiveMeshChannel(_ channel: String, live canTransmit: Bool,
-                                  resolver: RCTPromiseResolveBlock,
-                                  rejecter: RCTPromiseRejectBlock) {
+                                  resolve resolver: RCTPromiseResolveBlock,
+                                  reject rejecter: RCTPromiseRejectBlock) {
     activeChannel = channel; micLive = canTransmit; resolver(true)
   }
 
   @objc func startLoopbackTest(_ enabled: Bool,
-                               resolver: RCTPromiseResolveBlock,
-                               rejecter: RCTPromiseRejectBlock) {
+                               resolve resolver: RCTPromiseResolveBlock,
+                               reject rejecter: RCTPromiseRejectBlock) {
     loopbackActive = enabled; resolver(true)
   }
 
   @objc func stopMeshNode(_ resolver: RCTPromiseResolveBlock,
-                          rejecter: RCTPromiseRejectBlock) {
+                          reject rejecter: RCTPromiseRejectBlock) {
     running = false; micLive = false; loopbackActive = false
     tearDown(); peers.removeAll(); emitPeers(); resolver(true)
   }
