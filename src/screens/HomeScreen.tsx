@@ -61,7 +61,7 @@ export const HomeScreen: React.FC = () => {
     },
   });
 
-  const activeMeshChannel = channels.find((c) => !c.isMuted)?.name ?? channels?.name ?? '';
+  const activeMeshChannel = channels.find((c) => !c.isMuted)?.name ?? channels.at(0)?.name ?? '';
   const isMeshMicLive = channels.some((c) => !c.isMuted);
   const isMeshListening = channels.some((c) => c.isListening);
   const { meshState, toggleGateway, toggleOfflineP2p, toggleLoopback } = useMeshRelay(
