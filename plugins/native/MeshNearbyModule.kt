@@ -19,8 +19,8 @@ import kotlin.random.Random
 class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactContextBaseJavaModule(reactCtx) {
     override fun getName(): String = "MeshNearbyModule"
     companion object {
-        val SERVICE_UUID: UUID = UUID.fromString("7B4A0001-574F-524B-4241-4E44-000000000001")
-        val CHAR_UUID: UUID = UUID.fromString("7B4A0002-574F-524B-4241-4E44-000000000002")
+        val SERVICE_UUID: UUID = UUID.fromString("7B4A0001-574F-524B-4241-4E4400000001")
+        val CHAR_UUID: UUID = UUID.fromString("7B4A0002-574F-524B-4241-4E4400000002")
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         const val MAX_TTL: Byte = 5
         private val IDX_TBL = intArrayOf(-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8)
