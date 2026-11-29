@@ -134,7 +134,7 @@ export async function syncLockScreenNotification(state: LockNotificationState): 
         categoryId: CATEGORY_ID,
         interruptionLevel: 'timeSensitive',
         foregroundPresentationOptions: {
-          banner: true,
+          banner: false,
           list: true,
           sound: false,
         },
@@ -144,3 +144,4 @@ export async function syncLockScreenNotification(state: LockNotificationState): 
     // prevent native notification errors from ever crashing voice connect
   }
 }
+
