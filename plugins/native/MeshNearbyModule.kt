@@ -198,11 +198,11 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                     val ch = g.getService(SERVICE_UUID)?.getCharacteristic(CHAR_UUID) ?: return
                     clientChars.put(addr, ch); g.setCharacteristicNotification(ch, true)
                     val cccd = ch.getDescriptor(CCCD_UUID) ?: return
-                    val pid = Random.nextInt(); markSeen(pid); val hello = buildPacket(0x01, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, ByteArray(0)); if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) { g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE); g.writeCharacteristic(ch, hello, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) }
-                    else { @Suppress("DEPRECATION") cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE; @Suppress("DEPRECATION") g.writeDescriptor(cccd); @Suppress("DEPRECATION") ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE; @Suppress("DEPRECATION") ch.value = hello; @Suppress("DEPRECATION") g.writeCharacteristic(ch) }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                    else { @Suppress("DEPRECATION") cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE; @Suppress("DEPRECATION") g.writeDescriptor(cccd) }
                 }
                 override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, v: ByteArray) { handlePacket(v, addr) }
-                @Deprecated("Deprecated") override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) { c.value?.let { handlePacket(it, addr) } }
+                @Deprecated("Deprecated") override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) { c.value?.let { handlePacket(it, addr) } }; override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, s: Int) { val ch = clientChars[addr] ?: return; val pid = Random.nextInt(); markSeen(pid); val hello = buildPacket(0x01, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, ByteArray(0)); if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) g.writeCharacteristic(ch, hello, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) else { @Suppress("DEPRECATION") ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE; @Suppress("DEPRECATION") ch.value = hello; @Suppress("DEPRECATION") g.writeCharacteristic(ch) } }
             }, BluetoothDevice.TRANSPORT_LE)
         }
     }
