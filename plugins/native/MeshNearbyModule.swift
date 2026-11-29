@@ -119,7 +119,11 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate, CBPeripheralD
     let bytes = [UInt8](data)
     let type = bytes.first ?? 0; let ttl = bytes.dropFirst(1).first ?? 0
     let pb = Array(bytes.dropFirst(2).prefix(4))
-    let pid = (UInt32(pb.first ?? 0) << 24) | (UInt32(pb.dropFirst(1).first ?? 0) << 16) | (UInt32(pb.dropFirst(2).first ?? 0) << 8) | UInt32(pb.dropFirst(3).first ?? 0)
+    let p0 = UInt32(pb.first ?? 0) << 24
+    let p1 = UInt32(pb.dropFirst(1).first ?? 0) << 16
+    let p2 = UInt32(pb.dropFirst(2).first ?? 0) << 8
+    let p3 = UInt32(pb.dropFirst(3).first ?? 0)
+    let pid: UInt32 = p0 | p1 | p2 | p3
     let flags = bytes.dropFirst(6).first ?? 0
     let sLen = Int(bytes.dropFirst(7).first ?? 0)
     if data.count < 9 + sLen { return }
