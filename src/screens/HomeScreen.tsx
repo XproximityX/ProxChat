@@ -2,7 +2,7 @@ import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
-import { View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, ImageBackground } from 'react-native';
+import { Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, ImageBackground } from 'react-native';
 const workbandBg = require('../assets/workband_bg.png');
 import { useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
 import { VadControls } from '../components/VadControls';
@@ -64,7 +64,7 @@ export const HomeScreen: React.FC = () => {
   const activeMeshChannel = channels.find((c) => !c.isMuted)?.name ?? channels.at(0)?.name ?? '';
   const isMeshMicLive = channels.some((c) => !c.isMuted);
   const isMeshListening = channels.some((c) => c.isListening);
-  const { meshState, toggleGateway, toggleOfflineP2p, toggleLoopback } = useMeshRelay(
+  const { meshState, toggleGateway, toggleOfflineP2p, forceMeshOff, toggleLoopback } = useMeshRelay(
     session?.serverIp ?? '',
     session?.username ?? '',
     activeMeshChannel,
@@ -72,6 +72,20 @@ export const HomeScreen: React.FC = () => {
     isMeshListening
   );
 
+  const gwAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'gateway';
+  const p2pAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'offline_p2p';
+  const heartbeatScale = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    if (!gwAutoActive && !p2pAutoActive) { heartbeatScale.setValue(1); return; }
+    const loop = Animated.loop(Animated.sequence([
+      Animated.timing(heartbeatScale, { toValue: 1.12, duration: 140, useNativeDriver: true }),
+      Animated.timing(heartbeatScale, { toValue: 1.0, duration: 120, useNativeDriver: true }),
+      Animated.timing(heartbeatScale, { toValue: 1.09, duration: 140, useNativeDriver: true }),
+      Animated.timing(heartbeatScale, { toValue: 1.0, duration: 750, useNativeDriver: true }),
+    ]));
+    loop.start();
+    return () => loop.stop();
+  }, [gwAutoActive, p2pAutoActive, heartbeatScale]);
   const actionsRef = useRef({
     toggleAllBroadcasting: () => {},
     toggleAllListening: () => {},
@@ -217,6 +231,7 @@ export const HomeScreen: React.FC = () => {
     for (const ch of channels) {
       await leaveChannel(ch.name);
     }
+    try { const raw = await SecureStore.getItemAsync('voice_saved_credentials_v1'); if (raw) { const p = JSON.parse(raw); await SecureStore.setItemAsync('voice_saved_credentials_v1', JSON.stringify({ ...p, authenticated: false })); } } catch {}
     setServerRooms([]);
     setSession(null);
   };
@@ -251,49 +266,39 @@ export const HomeScreen: React.FC = () => {
             </View>
 
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-  <TouchableOpacity
-    onPress={toggleGateway}
-    accessibilityLabel="Toggle Mesh Gateway Mode"
-    style={{
-      backgroundColor: meshState.gatewayEnabled ? '#064E3B' : '#1E2430',
-      borderWidth: 1,
-      borderColor: meshState.gatewayEnabled ? '#10B981' : '#323A4B',
-      paddingHorizontal: 9,
-      paddingVertical: 8,
-      borderRadius: 10,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 5,
-    }}
-  >
-    <WifiGatewayIcon active={meshState.gatewayEnabled} />
-    <Text style={{ color: meshState.gatewayEnabled ? '#6EE7B7' : '#9CA3AF', fontSize: 11, fontWeight: '700' }}>
-      GW
-    </Text>
-  </TouchableOpacity>
+    {(() => {
+    const isOff = meshState.manualOverride === 'off';
+    const isGold = meshState.manualOverride === 'gateway' || gwAutoActive;
+    const isGreen = !isOff && !isGold;
+    const bg = isGold ? '#451A03' : isGreen ? '#064E3B' : '#1E2430';
+    const bd = isGold ? '#F59E0B' : isGreen ? '#10B981' : '#323A4B';
+    const fg = isGold ? '#FCD34D' : isGreen ? '#6EE7B7' : '#6B7280';
+    return (
+      <Animated.View style={{ transform: [{ scale: gwAutoActive ? heartbeatScale : 1 }] }}>
+        <TouchableOpacity onPress={toggleGateway} onLongPress={forceMeshOff} accessibilityLabel="Toggle Mesh Gateway Mode" style={{ backgroundColor: bg, borderWidth: 1, borderColor: bd, paddingHorizontal: 9, paddingVertical: 8, borderRadius: 10, flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+          <WifiGatewayIcon active={!isOff} color={fg} />
+          <Text style={{ color: fg, fontSize: 11, fontWeight: '700' }}>GW</Text>
+        </TouchableOpacity>
+      </Animated.View>
+    );
+  })()}
 
-  <TouchableOpacity
-    onPress={toggleOfflineP2p}
-                onLongPress={toggleLoopback}
-    accessibilityLabel="Toggle Offline P2P Battery Saver"
-    style={{
-      backgroundColor: meshState.offlineP2pEnabled ? '#451A03' : '#1E2430',
-      borderWidth: 1,
-      borderColor: meshState.offlineP2pEnabled ? '#F59E0B' : '#323A4B',
-      paddingHorizontal: 9,
-      paddingVertical: 8,
-      borderRadius: 10,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 5,
-    }}
-  >
-    <OfflineP2pIcon active={meshState.offlineP2pEnabled} />
-    <Text style={{ color: meshState.offlineP2pEnabled ? '#FCD34D' : '#9CA3AF', fontSize: 11, fontWeight: '700' }}>
-      P2P
-    </Text>
-  </TouchableOpacity>
-
+  {(() => {
+    const isOff = meshState.manualOverride === 'off';
+    const isGold = meshState.manualOverride === 'offline_p2p' || p2pAutoActive;
+    const isGreen = !isOff && !isGold;
+    const bg = isGold ? '#451A03' : isGreen ? '#064E3B' : '#1E2430';
+    const bd = isGold ? '#F59E0B' : isGreen ? '#10B981' : '#323A4B';
+    const fg = isGold ? '#FCD34D' : isGreen ? '#6EE7B7' : '#6B7280';
+    return (
+      <Animated.View style={{ transform: [{ scale: p2pAutoActive ? heartbeatScale : 1 }] }}>
+        <TouchableOpacity onPress={toggleOfflineP2p} onLongPress={forceMeshOff} accessibilityLabel="Toggle Offline P2P Mode" style={{ backgroundColor: bg, borderWidth: 1, borderColor: bd, paddingHorizontal: 9, paddingVertical: 8, borderRadius: 10, flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+          <OfflineP2pIcon active={!isOff} color={fg} />
+          <Text style={{ color: fg, fontSize: 11, fontWeight: '700' }}>P2P</Text>
+        </TouchableOpacity>
+      </Animated.View>
+    );
+  })()}
   <TouchableOpacity
     onPress={handleLogout}
     style={{
@@ -343,7 +348,7 @@ export const HomeScreen: React.FC = () => {
                 gap: 6,
               }}
             >
-              <Text style={{ fontSize: 14 }}>ðŸŽ™ï¸</Text>
+              <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '700' }}>VOD</Text>
               <View
                 style={{
                   width: 7,
@@ -374,7 +379,7 @@ export const HomeScreen: React.FC = () => {
             )}
           </View>
 
-          {meshState.activeMode !== 'idle' && (
+          {meshState.statusVisible && Boolean(meshState.statusText) && (
   <View
     style={{
       backgroundColor: meshState.gatewayEnabled && meshState.isServerReachable ? '#064E3B' : '#292524',
