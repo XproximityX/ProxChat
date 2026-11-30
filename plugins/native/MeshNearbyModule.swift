@@ -394,7 +394,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     central?.stopScan(); for (_, p) in discoveredPeripherals { central?.cancelPeripheralConnection(p) }
     discoveredPeripherals.removeAll(); peripheralChars.removeAll(); inFlightUntil.removeAll()
     peripheralMgr?.stopAdvertising(); peripheralMgr?.removeAllServices(); subscribedCentrals.removeAll()
-    engine?.inputNode.removeTap(onBus: 0); playerNode?.stop(); engine?.stop(); engine = nil; playerNode = nil
+    engine?.inputNode.removeTap(onBus: 0); playerNode?.stop(); engine?.stop(); engine = nil; playerNode = nil; tapLogged = false
     audioLock.lock(); rxQueue.removeAll(); inFlightBuffers = 0; audioLock.unlock()
   }
 
