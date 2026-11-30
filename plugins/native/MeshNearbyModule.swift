@@ -116,22 +116,30 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   override func startObserving() { hasListeners = true }
   override func stopObserving() { hasListeners = false }
 
+  private var tapLogged = false
   private func ensureAudioEngineRunning() {
     if !Thread.isMainThread {
       DispatchQueue.main.async { [weak self] in self?.ensureAudioEngineRunning() }
       return
     }
     guard running else { return }
-    try? AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth])
-    try? AVAudioSession.sharedInstance().setActive(true)
+    do {
+      try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth])
+      try AVAudioSession.sharedInstance().setActive(true)
+    } catch {
+      emitLog("ERR", "Audio", "session err: \(error.localizedDescription)")
+    }
     if engine == nil {
       let eng = AVAudioEngine(); let player = AVAudioPlayerNode()
       eng.attach(player); eng.connect(player, to: eng.mainMixerNode, format: pcmFormat)
       let input = eng.inputNode
       var hwFormat = input.inputFormat(forBus: 0)
       if hwFormat.sampleRate <= 0 || hwFormat.channelCount == 0 { hwFormat = input.outputFormat(forBus: 0) }
+      emitLog("BLE", "Audio", "init hwRate=\(hwFormat.sampleRate) ch=\(hwFormat.channelCount)")
       if hwFormat.sampleRate > 0, hwFormat.channelCount > 0, let converter = AVAudioConverter(from: hwFormat, to: pcmFormat) {
         input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+          guard let self = self, self.running else { return }
+          if !self.tapLogged { self.tapLogged = true; self.emitLog("BLE", "Audio", "tap active frames=\(buffer.frameLength)") }
           guard let self = self, self.running else { return }
           let hasBle = !self.subscribedCentrals.isEmpty || !self.peripheralChars.isEmpty
           let shouldCapture = self.loopbackActive || (self.micLive && !self.activeChannel.isEmpty && (!self.endpointName.hasPrefix("GW:") || hasBle))
@@ -163,7 +171,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       }
       engine = eng; playerNode = player
     }
-    if let eng = engine, !eng.isRunning { try? eng.start() }
+    if let eng = engine, !eng.isRunning { do { try eng.start(); emitLog("BLE", "Audio", "engine started") } catch { emitLog("ERR", "Audio", "start err: \(error.localizedDescription)") } }
     playerNode?.play()
     pumpPlaybackQueue()
   }
