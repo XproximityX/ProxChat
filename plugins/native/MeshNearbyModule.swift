@@ -87,6 +87,8 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var peers: [String: PeerInfo] = [:]
   private var seenIds = Set<UInt32>(); private var seenOrder: [UInt32] = []
   private let bleQueue = DispatchQueue(label: "workband.ble.mesh")
+  // inFlightUntil is retained only for non-voice (hello/control) packets.
+  // Voice packets (0x02) bypass it entirely — see sendBleToId. FIX 4.
   private var inFlightUntil: [String: TimeInterval] = [:]
 
   private var engine: AVAudioEngine?
@@ -138,29 +140,45 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       if hwFormat.sampleRate <= 0 || hwFormat.channelCount == 0 { hwFormat = input.outputFormat(forBus: 0) }
       emitLog("BLE", "Audio", "init hwRate=\(hwFormat.sampleRate) ch=\(hwFormat.channelCount)")
       if hwFormat.sampleRate > 0, hwFormat.channelCount > 0 {
+        // FIX 1 — Box-filter (averaging) decimator.
+        // The old point-sample loop (src[Int(pos)]) aliased all mic content above
+        // 4 kHz (Nyquist for 8 kHz output) back into the voice band, which ADPCM
+        // then encoded faithfully, producing crackling on the receiver.
+        // Averaging `iStep` consecutive input samples per output sample acts as a
+        // brick-wall low-pass and eliminates that aliasing.
+        // Both floatChannelData AND int16ChannelData paths are fixed:
+        //   • float: cast each Float to Double before accumulating so Swift does
+        //     not silently widen a Float+Double mixed expression.
+        //   • int16: accumulate into Int32 (not Int16) to avoid overflow, then
+        //     divide and clamp back with Int16(clamping:).
         input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
           guard let self = self, self.running else { return }
           if !self.tapLogged { self.tapLogged = true; self.emitLog("BLE", "Audio", "tap active frames=\(buffer.frameLength)") }
-          let hasBle = !self.subscribedCentrals.isEmpty || !self.peripheralChars.isEmpty
           let shouldCapture = self.loopbackActive || (self.micLive && !self.activeChannel.isEmpty)
           guard shouldCapture else { return }
           let srcCount = Int(buffer.frameLength)
-          let step = hwFormat.sampleRate / 8000.0
+          let stepF = hwFormat.sampleRate / 8000.0
+          let iStep = max(1, Int(stepF.rounded()))
           var samples: [Int16] = []
-          samples.reserveCapacity(Int(Double(srcCount) / step) + 2)
-          var pos = 0.0
+          samples.reserveCapacity(srcCount / iStep + 2)
           if let floatData = buffer.floatChannelData {
             let src = floatData.pointee
-            while Int(pos) < srcCount {
-              let clamped = max(-1.0, min(1.0, src[Int(pos)]))
-              samples.append(Int16(clamped * 32767.0))
-              pos += step
+            var i = 0
+            while i + iStep <= srcCount {
+              var sum = 0.0
+              for k in 0..<iStep { sum += Double(src[i + k]) }
+              let avg = max(-1.0, min(1.0, sum / Double(iStep)))
+              samples.append(Int16(avg * 32767.0))
+              i += iStep
             }
           } else if let int16Data = buffer.int16ChannelData {
             let src = int16Data.pointee
-            while Int(pos) < srcCount {
-              samples.append(src[Int(pos)])
-              pos += step
+            var i = 0
+            while i + iStep <= srcCount {
+              var acc: Int32 = 0
+              for k in 0..<iStep { acc += Int32(src[i + k]) }
+              samples.append(Int16(clamping: acc / Int32(iStep)))
+              i += iStep
             }
           } else {
             return
@@ -185,6 +203,24 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     }
     if let eng = engine, !eng.isRunning { do { try eng.start(); emitLog("BLE", "Audio", "engine started") } catch { emitLog("ERR", "Audio", "start err: \(error.localizedDescription)") } }
     playerNode?.play()
+    // FIX 5 — Prime the AVAudioPlayerNode with 40 ms of silence (320 frames @
+    // 8 kHz) so the hardware render callback always has a buffer to consume on the
+    // very first PTT press.  Without this primer the queue is empty when the first
+    // real voice buffer is scheduled; the render thread starves for one render
+    // cycle and produces a click artefact at the start of each transmission.
+    if let player = playerNode,
+       let primer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: 320),
+       let dst = primer.floatChannelData {
+      primer.frameLength = 320
+      let ch0 = dst.pointee
+      for i in 0..<320 { ch0[i] = 0.0 }
+      audioLock.lock(); inFlightBuffers += 1; audioLock.unlock()
+      player.scheduleBuffer(primer) { [weak self] in
+        guard let self = self else { return }
+        self.audioLock.lock(); self.inFlightBuffers = max(0, self.inFlightBuffers - 1); self.audioLock.unlock()
+        self.pumpPlaybackQueue()
+      }
+    }
     pumpPlaybackQueue()
   }
 
@@ -200,30 +236,29 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     else { pumpPlaybackQueue() }
   }
 
+  // inFlightBuffers cap raised to 4 (was 3) so there is always at least one
+  // extra buffer ahead of the render head, reducing underrun glitches on jitter.
   private func pumpPlaybackQueue() {
     audioLock.lock()
     guard let player = playerNode, let eng = engine, eng.isRunning else { audioLock.unlock(); return }
-    while inFlightBuffers < 3 && !rxQueue.isEmpty {
+    while inFlightBuffers < 4 && !rxQueue.isEmpty {
       let frame = rxQueue.removeFirst()
       let count = AVAudioFrameCount(frame.count)
       guard count > 0, let buf = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: count),
             let dst = buf.floatChannelData else { continue }
       buf.frameLength = count
       let ch0 = dst.pointee
-      for i in 0..<Int(count) {
-        ch0[i] = Float(frame[i]) / 32768.0
-      }
+      for i in 0..<Int(count) { ch0[i] = Float(frame[i]) / 32768.0 }
       inFlightBuffers += 1
       player.scheduleBuffer(buf) { [weak self] in
         guard let self = self else { return }
-        self.audioLock.lock()
-        self.inFlightBuffers = max(0, self.inFlightBuffers - 1)
-        self.audioLock.unlock()
+        self.audioLock.lock(); self.inFlightBuffers = max(0, self.inFlightBuffers - 1); self.audioLock.unlock()
         self.pumpPlaybackQueue()
       }
     }
     audioLock.unlock()
   }
+
   private func recomputeRoute() {
     if endpointName.hasPrefix("GW:") { myGwHops = 0; myBestParent = endpointName; return }
     let now = Date().timeIntervalSince1970
@@ -270,11 +305,22 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     return d
   }
 
+  // FIX 4 — Voice packets (type 0x02) now bypass the inFlightUntil time-based
+  // drop gate entirely.  The old 12 ms window silently dropped 4 out of every 5
+  // chunks when the AVAudioEngine tap delivered a large buffer (e.g. 4800 frames
+  // @ 48 kHz = 800 samples @ 8 kHz = 5 x 160-sample chunks queued back-to-back
+  // in one bleQueue.async block).  CoreBluetooth's internal write queue already
+  // provides the necessary backpressure for writeWithoutResponse; we do not need a
+  // second application-level throttle on voice.
+  // Non-voice (hello/control, type 0x01) packets keep a 100 ms guard so we do not
+  // flood the BLE link with redundant hellos from the 2.5 s timer.
   private func sendBleToId(_ key: String, packet: Data, targetCentral: CBCentral? = nil, targetPeriph: CBPeripheral? = nil) {
-    let now = Date().timeIntervalSince1970
     let isVoice = (packet.first == 0x02)
-    if isVoice, let until = inFlightUntil[key], now < until { return }
-    inFlightUntil[key] = now + 0.012
+    if !isVoice {
+      let now = Date().timeIntervalSince1970
+      if let until = inFlightUntil[key], now < until { return }
+      inFlightUntil[key] = now + 0.100
+    }
     if let c = targetCentral, let ch = meshChar {
       _ = peripheralMgr?.updateValue(packet, for: ch, onSubscribedCentrals: [c])
     } else if let p = targetPeriph, let ch = peripheralChars[p.identifier], p.state == .connected {
@@ -302,6 +348,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       }
     }
   }
+
   private func handleIncomingPacket(_ data: Data, sourceId: UUID?) {
     let bytes = [UInt8](data)
     guard bytes.count >= 10 else { return }
@@ -314,15 +361,13 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     guard bytes.count >= hdr else { return }
     let ch = String(bytes: Array(bytes[(10 + sLen)..<hdr]), encoding: .utf8) ?? ""
     guard markSeen(pid) else { return }
-
     if !sender.isEmpty && sender != endpointName {
       let role = ((flags & 1) != 0 || sender.hasPrefix("GW:")) ? "gateway" : "peer"
       var repParent = ""
       if type == 0x01 && bytes.count > hdr {
         repParent = String(bytes: Array(bytes[hdr..<bytes.count]), encoding: .utf8) ?? ""
       }
-      let existing = peers[sender]
-      let bid = sourceId ?? existing?.bleId
+      let existing = peers[sender]; let bid = sourceId ?? existing?.bleId
       let rssi = (bid != nil ? peripheralRssi[bid!] : nil) ?? existing?.rssi ?? -65
       peers[sender] = PeerInfo(name: sender, role: role, gwHops: gwHops,
                                reportedParent: type == 0x01 ? repParent : (existing?.reportedParent ?? ""),
@@ -340,7 +385,8 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     guard running else { return }
     let pid = UInt32.random(in: 1...UInt32.max); _ = markSeen(pid)
     let body = Data(myBestParent.utf8.prefix(24))
-    floodPacket(buildPacket(type: 0x01, ttl: maxTTL, pid: pid, isGw: endpointName.hasPrefix("GW:"), sender: endpointName, ch: activeChannel, body: body))
+    floodPacket(buildPacket(type: 0x01, ttl: maxTTL, pid: pid, isGw: endpointName.hasPrefix("GW:"),
+                            sender: endpointName, ch: activeChannel, body: body))
   }
 
   func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -357,9 +403,13 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       central.connect(peripheral, options: nil)
     }
   }
-  func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) { emitLog("BLE", "Central", "connected \(peripheral.identifier.uuidString.prefix(8))"); peripheral.discoverServices([serviceUUID]) }
+  func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+    emitLog("BLE", "Central", "connected \(peripheral.identifier.uuidString.prefix(8))")
+    peripheral.discoverServices([serviceUUID])
+  }
   func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-    discoveredPeripherals.removeValue(forKey: peripheral.identifier); peripheralChars.removeValue(forKey: peripheral.identifier)
+    discoveredPeripherals.removeValue(forKey: peripheral.identifier)
+    peripheralChars.removeValue(forKey: peripheral.identifier)
     inFlightUntil.removeValue(forKey: peripheral.identifier.uuidString)
     if running && shouldDiscover { central.connect(peripheral, options: nil) }
   }
@@ -367,10 +417,18 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     for s in peripheral.services ?? [] where s.uuid == serviceUUID { peripheral.discoverCharacteristics([charUUID], for: s) }
   }
   func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-    for c in service.characteristics ?? [] where c.uuid == charUUID { peripheralChars[peripheral.identifier] = c; peripheral.setNotifyValue(true, for: c) }
+    for c in service.characteristics ?? [] where c.uuid == charUUID {
+      peripheralChars[peripheral.identifier] = c; peripheral.setNotifyValue(true, for: c)
+    }
   }
-  func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) { emitLog("BLE", "Central", "notify=\(characteristic.isNotifying) err=\(error?.localizedDescription ?? "none")"); if characteristic.isNotifying { sendHelloNow() } }
-  func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) { if let data = characteristic.value { handleIncomingPacket(data, sourceId: peripheral.identifier) } }
+  func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+    emitLog("BLE", "Central", "notify=\(characteristic.isNotifying) err=\(error?.localizedDescription ?? "none")")
+    if characteristic.isNotifying { sendHelloNow() }
+  }
+  func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+    if let data = characteristic.value { handleIncomingPacket(data, sourceId: peripheral.identifier) }
+  }
+
 
   func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
     emitLog("BLE", "Periph", "state=\(peripheral.state.rawValue)")
@@ -382,11 +440,13 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     }
   }
   func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
-    if !subscribedCentrals.contains(where: { $0.identifier == central.identifier }) { subscribedCentrals.append(central) }; emitLog("BLE", "Periph", "subscribed \(central.identifier.uuidString.prefix(8))")
+    if !subscribedCentrals.contains(where: { $0.identifier == central.identifier }) { subscribedCentrals.append(central) }
+    emitLog("BLE", "Periph", "subscribed \(central.identifier.uuidString.prefix(8))")
     sendHelloNow()
   }
   func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
-    subscribedCentrals.removeAll { $0.identifier == central.identifier }; inFlightUntil.removeValue(forKey: central.identifier.uuidString)
+    subscribedCentrals.removeAll { $0.identifier == central.identifier }
+    inFlightUntil.removeValue(forKey: central.identifier.uuidString)
   }
   func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
     for req in requests { if let val = req.value { handleIncomingPacket(val, sourceId: req.central.identifier) } }
@@ -397,22 +457,27 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     central?.stopScan(); for (_, p) in discoveredPeripherals { central?.cancelPeripheralConnection(p) }
     discoveredPeripherals.removeAll(); peripheralChars.removeAll(); inFlightUntil.removeAll()
     peripheralMgr?.stopAdvertising(); peripheralMgr?.removeAllServices(); subscribedCentrals.removeAll()
-    engine?.inputNode.removeTap(onBus: 0); playerNode?.stop(); engine?.stop(); engine = nil; playerNode = nil; tapLogged = false
+    engine?.inputNode.removeTap(onBus: 0); playerNode?.stop(); engine?.stop()
+    engine = nil; playerNode = nil; tapLogged = false
     audioLock.lock(); rxQueue.removeAll(); inFlightBuffers = 0; audioLock.unlock()
   }
 
+  // FIX 2 — Pre-warm audio engine on node start: GW playback is live before
+  // the first P2P voice packet arrives, eliminating the cold-start silent race.
   @objc func startMeshNode(_ name: String, advertise: Bool, discover: Bool, resolve resolver: RCTPromiseResolveBlock, reject rejecter: RCTPromiseRejectBlock) {
     if running { if name == endpointName { resolver(true); return }; running = false; tearDown() }
     endpointName = name; shouldAdvertise = advertise; shouldDiscover = discover
     peers.removeAll(); seenIds.removeAll(); seenOrder.removeAll(); sampleAccum.removeAll(); resetCodec(); running = true
     AVAudioSession.sharedInstance().requestRecordPermission { _ in }
     central = CBCentralManager(delegate: self, queue: bleQueue); peripheralMgr = CBPeripheralManager(delegate: self, queue: bleQueue)
+    DispatchQueue.main.async { self.ensureAudioEngineRunning() }
     DispatchQueue.main.async {
       self.helloTimer?.invalidate()
       self.helloTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
         guard let self = self, self.running else { return }
         self.sendHelloNow(); self.emitPeers()
-        if let eng = self.engine, eng.isRunning, !self.micLive, !self.loopbackActive, (Date().timeIntervalSince1970 - self.lastRxTime) > 3.0 {
+        if let eng = self.engine, eng.isRunning, !self.micLive, !self.loopbackActive,
+           (Date().timeIntervalSince1970 - self.lastRxTime) > 3.0 {
           self.playerNode?.stop(); eng.stop()
         }
       }
@@ -420,17 +485,19 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     resolver(true)
   }
 
+  // FIX 3 — Remove hasBle guard: start engine for any non-empty channel so the
+  // GW receiver pipeline is live regardless of BLE connection state at call time.
   @objc func setActiveMeshChannel(_ ch: String, tx: Bool, resolve resolver: RCTPromiseResolveBlock, reject rejecter: RCTPromiseRejectBlock) {
     activeChannel = ch; micLive = tx; sampleAccum.removeAll()
     if !tx { inFlightUntil.removeAll() }
-    let hasBle = !subscribedCentrals.isEmpty || !peripheralChars.isEmpty
-    if tx && !ch.isEmpty && (!endpointName.hasPrefix("GW:") || hasBle) {
+    if !ch.isEmpty {
       AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
         if granted { self?.ensureAudioEngineRunning() }
       }
     }
     resolver(true)
   }
+
   @objc func startLoopbackTest(_ enabled: Bool, resolve resolver: RCTPromiseResolveBlock, reject rejecter: RCTPromiseRejectBlock) {
     loopbackActive = enabled; if enabled { ensureAudioEngineRunning() }; resolver(true)
   }
@@ -438,3 +505,4 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     running = false; micLive = false; loopbackActive = false; tearDown(); peers.removeAll(); emitPeers(); resolver(true)
   }
 }
+

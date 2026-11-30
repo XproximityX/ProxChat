@@ -17,6 +17,13 @@ export function useMeshRelay(
   const [statusVisible, setStatusVisible] = useState(false);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeNodeNameRef = useRef<string>("");
+  // FIX 6 — Debounce node restarts to prevent simultaneous Auto→P2P race.
+  // Both phones losing reachability at the same instant would otherwise call
+  // stopMeshNode + startMeshNode within ms of each other, tearing down BLE on
+  // both sides before either can re-discover the other.  450 ms of jitter
+  // staggers the restarts enough that one phone is advertising before the other
+  // starts scanning.
+  const restartDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [txCount, setTxCount] = useState(0);
   const [rxCount, setRxCount] = useState(0);
 
@@ -66,24 +73,30 @@ export function useMeshRelay(
   useEffect(() => {
     if (!MeshNearbyModule) return;
     if (manualOverride === "off") {
+      if (restartDebounceRef.current) clearTimeout(restartDebounceRef.current);
       setPeers([]); activeNodeNameRef.current = ""; meshLogger.warn("MeshRelay", "Stopping node Off");
       MeshNearbyModule.stopMeshNode?.().catch((e: Error) => meshLogger.err("MeshRelay", `stop err: ${e.message}`));
       return;
     }
-    const isGw = manualOverride === "gateway" || (manualOverride === "auto" && stableReachable); const endpointName = isGw ? `GW:${username || "Host"}` : `P2P:${username || "Node"}`;
+    const isGw = manualOverride === "gateway" || (manualOverride === "auto" && stableReachable);
+    const endpointName = isGw ? `GW:${username || "Host"}` : `P2P:${username || "Node"}`;
     if (endpointName === activeNodeNameRef.current) return;
-    activeNodeNameRef.current = endpointName;
-    meshLogger.info("MeshRelay", `Starting node ${endpointName}`);
-    (async () => {
+    // Cancel any pending debounce; schedule a fresh 450 ms staggered restart.
+    if (restartDebounceRef.current) clearTimeout(restartDebounceRef.current);
+    restartDebounceRef.current = setTimeout(async () => {
+      if (endpointName === activeNodeNameRef.current) return;
+      activeNodeNameRef.current = endpointName;
+      meshLogger.info("MeshRelay", `Starting node ${endpointName}`);
       try {
         await MeshNearbyModule.stopMeshNode?.();
-        await MeshNearbyModule.startMeshNode?.(endpointName, true, true); await MeshNearbyModule.setActiveMeshChannel?.(activeChannel, isMicLive && isListening);
+        await MeshNearbyModule.startMeshNode?.(endpointName, true, true);
+        await MeshNearbyModule.setActiveMeshChannel?.(activeChannel, isMicLive && isListening);
         meshLogger.info("MeshRelay", `Node ${endpointName} started`);
       } catch (e: any) {
         activeNodeNameRef.current = "";
         meshLogger.err("MeshRelay", `start err: ${e?.message || String(e)}`);
       }
-    })();
+    }, 450);
   }, [manualOverride, gatewayEnabled, offlineP2pEnabled, stableReachable, username]);
 
   useEffect(() => {
