@@ -14,7 +14,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private let maxTTL: UInt8 = 5
 
   private let indexTable = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8]
-  private let stepTable  =
+  private let stepTable = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767]
 
   struct PeerInfo {
     var name: String; var role: String; var gwHops: Int; var reportedParent: String
@@ -62,9 +62,9 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private func decodeFramedAdpcm(_ data: Data) -> [Int16] {
     if data.count <= 3 { return [] }
     let bytes = [UInt8](data)
-    var pred = (Int(bytes) << 8) | Int(bytes)
+    var pred = (Int(bytes.first ?? 0) << 8) | Int(bytes.dropFirst().first ?? 0)
     if pred >= 32768 { pred -= 65536 }
-    var idx = max(0, min(88, Int(bytes)))
+    var idx = max(0, min(88, Int(bytes.dropFirst(2).first ?? 0)))
     var out: [Int16] = []; out.reserveCapacity((bytes.count - 3) * 2)
     for i in 3..<bytes.count {
       let b = bytes[i]
@@ -111,7 +111,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
 
   private func getLocalLanIpv4Bytes() -> [UInt8] {
     var ifaddr: UnsafeMutablePointer<ifaddrs>?
-    guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return }
+    guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [0,0,0,0] }
     defer { freeifaddrs(ifaddr) }
     var ptr: UnsafeMutablePointer<ifaddrs>? = first
     while let cur = ptr {
@@ -127,7 +127,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       }
       ptr = cur.pointee.ifa_next
     }
-    return
+    return [0,0,0,0]
   }
 
   private func recomputeRoute() {
@@ -203,7 +203,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
 
   private func floodPacket(_ packet: Data, excludeId: UUID? = nil) {
     let bytes = [UInt8](packet); let now = Date().timeIntervalSince1970
-    let isUpstreamVoice = (!bytes.isEmpty && bytes == 0x02) && !endpointName.hasPrefix("GW:") && !myBestParent.isEmpty
+    let isUpstreamVoice = (bytes.first == 0x02) && !endpointName.hasPrefix("GW:") && !myBestParent.isEmpty
     var sentBleIds = Set<UUID>(); var sentOverUdp = false
     for (name, p) in peers where (now - p.ts) < 12.0 {
       if let bid = p.bleId, bid == excludeId { continue }
@@ -269,10 +269,9 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private func handleIncomingPacket(_ data: Data, sourceId: UUID?) {
     if data.count < 10 { return }
     let bytes = [UInt8](data)
-    let type = bytes; let ttl = bytes
-    let pid: UInt32 = UInt32(bytes) << 24 | UInt32(bytes) << 16 |
-                      UInt32(bytes) << 8  | UInt32(bytes)
-    let flags = bytes; let gwHops = Int(bytes); let sLen = Int(bytes)
+    let type = bytes.first ?? 0; let ttl = bytes.dropFirst(1).first ?? 0
+    let pid: UInt32 = UInt32(bytes.dropFirst(2).first ?? 0) << 24 | UInt32(bytes.dropFirst(3).first ?? 0) << 16 | UInt32(bytes.dropFirst(4).first ?? 0) << 8 | UInt32(bytes.dropFirst(5).first ?? 0)
+    let flags = bytes.dropFirst(6).first ?? 0; let gwHops = Int(bytes.dropFirst(7).first ?? 255); let sLen = Int(bytes.dropFirst(8).first ?? 0)
     if data.count < 10 + sLen { return }
     let sender = String(bytes: Array(bytes[9..<(9 + sLen)]), encoding: .utf8) ?? ""
     let cLen = Int(bytes[9 + sLen]); let hdr = 10 + sLen + cLen
@@ -316,7 +315,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
         if jitterCount >= 2 && !(playerNode?.isPlaying ?? false) { playerNode?.play() }
       }
     }
-    if ttl > 1 { var rel = bytes; rel = ttl - 1; floodPacket(Data(rel), excludeId: sourceId) }
+    if ttl > 1 { var rel = Data(bytes); rel.replaceSubrange(1..<2, with: [ttl - 1]); floodPacket(rel, excludeId: sourceId) }
   }
   private func sendHelloNow() {
     guard running else { return }

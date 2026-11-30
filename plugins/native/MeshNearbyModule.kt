@@ -275,7 +275,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             val pcm = decodeFramedAdpcm(data, hdr, data.size - hdr)
             if (pcm.isNotEmpty()) audioTrack?.write(pcm, 0, pcm.size)
         }
-        if (ttl > 1) { val rel = data.copyOf(); rel = (ttl - 1).toByte(); floodPacket(rel, srcAddr) }
+        if (ttl > 1) { val rel = data.copyOf(); rel.set(1, (ttl - 1).toByte()); floodPacket(rel, srcAddr) }
     }
 
     private val gattServerCb = object : BluetoothGattServerCallback() {
@@ -383,7 +383,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             }
             val minOut = maxOf(AudioTrack.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT), 1920)
             audioTrack = AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioContentType.CONTENT_TYPE_SPEECH).build())
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(SAMPLE_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
                 .setBufferSizeInBytes(minOut).setTransferMode(AudioTrack.MODE_STREAM).build()
             audioTrack?.play()
