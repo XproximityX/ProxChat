@@ -144,7 +144,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
           let shouldCapture = self.loopbackActive || (self.micLive && !self.activeChannel.isEmpty && (!self.endpointName.hasPrefix("GW:") || hasBle))
           guard shouldCapture else { return }
           guard let floatData = buffer.floatChannelData else { return }
-          let src = floatData
+          let src = floatData.pointee
           let srcCount = Int(buffer.frameLength)
           let step = hwFormat.sampleRate / 8000.0
           var samples: [Int16] = []
