@@ -1,4 +1,4 @@
-﻿#import <React/RCTBridgeModule.h>
+#import <React/RCTBridgeModule.h>
 #import <React/RCTEventEmitter.h>
 
 @interface RCT_EXTERN_MODULE(MeshNearbyModule, RCTEventEmitter)
@@ -8,7 +8,7 @@ RCT_EXTERN_METHOD(startMeshNode:(NSString *)name
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
 RCT_EXTERN_METHOD(setActiveMeshChannel:(NSString *)channel
-                  live:(BOOL)live
+                  tx:(BOOL)tx
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
 RCT_EXTERN_METHOD(startLoopbackTest:(BOOL)enable
