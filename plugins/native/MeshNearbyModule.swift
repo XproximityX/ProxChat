@@ -140,7 +140,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
         input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
           guard let self = self, self.running else { return }
           if !self.tapLogged { self.tapLogged = true; self.emitLog("BLE", "Audio", "tap active frames=\(buffer.frameLength)") }
-          guard let self = self, self.running else { return }
           let hasBle = !self.subscribedCentrals.isEmpty || !self.peripheralChars.isEmpty
           let shouldCapture = self.loopbackActive || (self.micLive && !self.activeChannel.isEmpty && (!self.endpointName.hasPrefix("GW:") || hasBle))
           guard shouldCapture else { return }
