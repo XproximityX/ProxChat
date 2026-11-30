@@ -15,7 +15,7 @@
                                            },
                              "bundleIdentifier":  "com.xproximity.client",
                              "entitlements":  {
-                                                  "com.apple.developer.networking.HotspotConfiguration":  true
+
                                               }
                          },
                  "android":  {

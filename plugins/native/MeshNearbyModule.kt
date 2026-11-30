@@ -5,13 +5,9 @@ import android.bluetooth.*
 import android.bluetooth.le.*
 import android.content.Context
 import android.media.*
-import android.net.*
-import android.net.wifi.*
-import android.net.wifi.p2p.*
 import android.os.*
 import com.facebook.react.bridge.*
 import com.facebook.react.modules.core.DeviceEventManagerModule
-import java.net.*
 import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -26,9 +22,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         val SERVICE_UUID: UUID = UUID.fromString("7B4A0001-574F-524B-4241-4E4400000001")
         val CHAR_UUID: UUID    = UUID.fromString("7B4A0002-574F-524B-4241-4E4400000002")
         val CCCD_UUID: UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-        const val UDP_PORT      = 45123
         const val SAMPLE_RATE   = 8000
-        const val FRAME_SAMPLES = 320
+        const val FRAME_SAMPLES = 320 // 40ms frame -> 163 bytes ADPCM
         const val MAX_TTL: Byte = 5
         private val IDX_TBL = intArrayOf(-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8)
         private val STP_TBL = intArrayOf(7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,
@@ -40,7 +35,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
 
     data class PeerInfo(
         val name: String, val role: String, var gwHops: Int, var reportedParent: String,
-        var rssi: Int, var udpAddr: InetAddress?, var udpPort: Int, var bleAddr: String?, var lastSeen: Long
+        var rssi: Int, var bleAddr: String?, var lastSeen: Long
     )
 
     private var encPred = 0; private var encIdx = 0
@@ -104,134 +99,21 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     @Volatile private var activeChannel = ""
     @Volatile private var myGwHops = 255; @Volatile private var myBestParent = ""
 
-    // Autonomous Wi-Fi Direct Group & Client state
-    private var p2pManager: WifiP2pManager? = null
-    private var p2pChannel: WifiP2pManager.Channel? = null
-    @Volatile private var p2pGroupSsid = ""
-    @Volatile private var p2pGroupPass = ""
-    @Volatile private var p2pGroupActive = false
-    @Volatile private var p2pCreating = false
-    @Volatile private var joinedPeerSsid = ""
-    private var p2pNetCallback: ConnectivityManager.NetworkCallback? = null
-    @Volatile private var boundP2pNetwork: Network? = null
-
     private var btManager: BluetoothManager? = null
     private var gattServer: BluetoothGattServer? = null
     private var meshChar: BluetoothGattCharacteristic? = null
     private var advertiser: BluetoothLeAdvertiser? = null
     private var scanner: BluetoothLeScanner? = null
-    private var udpSocket: DatagramSocket? = null
     private val connectedCentrals = ConcurrentHashMap<String, BluetoothDevice>()
     private val connectedGatts    = ConcurrentHashMap<String, BluetoothGatt>()
     private val clientChars       = ConcurrentHashMap<String, BluetoothGattCharacteristic>()
     private val connectingAddrs   = ConcurrentHashMap<String, Long>()
-    private val bleBusyUntil      = ConcurrentHashMap<String, Long>()
+    private val inFlightUntil     = ConcurrentHashMap<String, Long>()
     private val addrRssi          = ConcurrentHashMap<String, Int>()
     private val peers             = ConcurrentHashMap<String, PeerInfo>()
     private val seenIds           = ConcurrentHashMap<Int, Boolean>()
     private val seenQueue         = ConcurrentLinkedQueue<Int>()
     private var audioTrack: AudioTrack? = null
-    private fun getLocalLanIpv4(): ByteArray {
-        try {
-            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return ByteArray(4)
-            var fallback = ByteArray(4)
-            for (ni in ifaces) {
-                if (!ni.isUp || ni.isLoopback) continue
-                val n = ni.name.lowercase()
-                val isP2p = n.startsWith("p2p")
-                val isLan = n.startsWith("wlan") || n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("eth")
-                if (!isP2p && !isLan) continue
-                for (addr in ni.inetAddresses) {
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        if (isP2p) return addr.address
-                        fallback = addr.address
-                    }
-                }
-            }
-            return fallback
-        } catch (_: Exception) {}
-        return ByteArray(4)
-    }
-
-    private fun ensureAutonomousWifiDirectGroup() {
-        if (!running || p2pGroupActive || p2pCreating || joinedPeerSsid.isNotEmpty()) return
-        val now = System.currentTimeMillis()
-        val activePeers = peers.values.filter { now - it.lastSeen < 12000L }
-        if (activePeers.isEmpty()) return
-        if (activePeers.any { it.udpAddr != null }) return
-
-        // Deterministic election: Gateway wins, else lexicographically smallest endpointName creates the Wi-Fi Direct group
-        val iAmLeader = endpointName.startsWith("GW:") ||
-            (!activePeers.any { it.name.startsWith("GW:") } && activePeers.all { endpointName < it.name })
-        if (!iAmLeader) return
-
-        val mgr = p2pManager ?: return; val ch = p2pChannel ?: return
-        p2pCreating = true
-        try {
-            mgr.createGroup(ch, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() {
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        mgr.requestGroupInfo(ch) { group ->
-                            p2pCreating = false
-                            if (group != null && !group.networkName.isNullOrEmpty() && !group.passphrase.isNullOrEmpty()) {
-                                p2pGroupSsid = group.networkName
-                                p2pGroupPass = group.passphrase
-                                p2pGroupActive = true
-                            }
-                        }
-                    }, 600L)
-                }
-                override fun onFailure(reason: Int) { p2pCreating = false }
-            })
-        } catch (_: Exception) { p2pCreating = false }
-    }
-
-    private fun joinPeerWifiDirectGroup(ssid: String, pass: String) {
-        if (!running || p2pGroupActive || ssid.isEmpty() || pass.isEmpty() || joinedPeerSsid == ssid) return
-        joinedPeerSsid = ssid
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val spec = WifiNetworkSpecifier.Builder()
-                    .setSsid(ssid)
-                    .setWpa2Passphrase(pass)
-                    .build()
-                val req = NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .setNetworkSpecifier(spec)
-                    .build()
-                val cm = reactCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-                p2pNetCallback?.let { try { cm.unregisterNetworkCallback(it) } catch (_: Exception) {} }
-                val cb = object : ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: Network) {
-                        boundP2pNetwork = network
-                        try { udpSocket?.let { network.bindSocket(it) } } catch (_: Exception) {}
-                    }
-                    override fun onLost(network: Network) {
-                        if (boundP2pNetwork == network) boundP2pNetwork = null
-                        joinedPeerSsid = ""
-                    }
-                    override fun onUnavailable() { joinedPeerSsid = "" }
-                }
-                p2pNetCallback = cb
-                cm.requestNetwork(req, cb)
-            } else {
-                @Suppress("DEPRECATION")
-                val wm = reactCtx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
-                @Suppress("DEPRECATION")
-                val cfg = WifiConfiguration().apply {
-                    SSID = "\"$ssid\""
-                    preSharedKey = "\"$pass\""
-                }
-                @Suppress("DEPRECATION")
-                val netId = wm.addNetwork(cfg)
-                if (netId != -1) {
-                    @Suppress("DEPRECATION")
-                    wm.enableNetwork(netId, true)
-                }
-            }
-        } catch (_: Exception) { joinedPeerSsid = "" }
-    }
 
     private fun recomputeRoute() {
         if (endpointName.startsWith("GW:")) { myGwHops = 0; myBestParent = endpointName; return }
@@ -240,7 +122,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         for ((name, p) in peers) {
             if (now - p.lastSeen > 12000L || p.reportedParent == endpointName || p.gwHops >= 254) continue
             val candHop = p.gwHops + 1
-            val score = (if (p.udpAddr != null) 1000 else 0) + p.rssi + (if (name == myBestParent) 15 else 0)
+            val score = p.rssi + (if (name == myBestParent) 15 else 0)
             if (candHop < bestHop || (candHop == bestHop && score > bestScore)) {
                 bestHop = candHop; bestScore = score; chosen = name
             }
@@ -258,15 +140,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private fun emitPeers() {
         try {
             recomputeRoute()
-            ensureAutonomousWifiDirectGroup()
             val arr = Arguments.createArray()
             val now = System.currentTimeMillis()
             for ((id, info) in peers) {
                 if (now - info.lastSeen < 12000L) {
                     val m = Arguments.createMap()
                     m.putString("id", id); m.putString("name", info.name); m.putString("role", info.role)
-                    m.putInt("gwHops", info.gwHops)
-                    m.putString("transport", if (info.udpAddr != null) "udp" else "ble")
+                    m.putInt("gwHops", info.gwHops); m.putString("transport", "ble")
                     arr.pushMap(m)
                 }
             }
@@ -276,22 +156,12 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         } catch (_: Exception) {}
     }
 
-    private fun buildHelloPayload(): ByteArray {
-        val ip = getLocalLanIpv4()
-        val meta = if (p2pGroupActive && p2pGroupSsid.isNotEmpty() && p2pGroupPass.isNotEmpty())
-            "${myBestParent.take(24)}\nWIFI:$p2pGroupSsid\t$p2pGroupPass"
-        else myBestParent.take(24)
-        val pb = meta.toByteArray(Charsets.UTF_8)
-        return ByteBuffer.allocate(6 + pb.size).put(ip).putShort(UDP_PORT.toShort()).put(pb).array()
-    }
-
     private fun buildPacket(type: Byte, ttl: Byte, pid: Int, isGw: Boolean,
                             sender: String, ch: String, body: ByteArray): ByteArray {
         recomputeRoute()
         val sb = sender.toByteArray(Charsets.UTF_8).take(24).toByteArray()
         val cb = ch.toByteArray(Charsets.UTF_8).take(24).toByteArray()
-        val ip = getLocalLanIpv4()
-        val flags = ((if (isGw) 1 else 0) or (if (ip.any { it != 0.toByte() }) 2 else 0)).toByte()
+        val flags = (if (isGw) 1 else 0).toByte()
         return ByteBuffer.allocate(10 + sb.size + cb.size + body.size)
             .put(type).put(ttl).putInt(pid).put(flags).put(myGwHops.coerceIn(0, 255).toByte())
             .put(sb.size.toByte()).put(sb).put(cb.size.toByte()).put(cb).put(body).array()
@@ -299,8 +169,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private fun sendBleToAddr(addr: String, snap: ByteArray) {
         val now = System.currentTimeMillis()
         val isVoice = (snap.get(0) == 0x02.toByte())
-        if (isVoice && now < (bleBusyUntil.get(addr) ?: 0L)) return
-        bleBusyUntil.put(addr, now + 55L)
+        if (isVoice && now < (inFlightUntil.get(addr) ?: 0L)) return
+        inFlightUntil.put(addr, now + 45L)
 
         val char = meshChar; val dev = connectedCentrals.get(addr)
         if (char != null && gattServer != null && dev != null) {
@@ -322,21 +192,17 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
 
     private fun floodPacket(pkt: ByteArray, excludeAddr: String? = null) {
         val snap = pkt.copyOf(); val now = System.currentTimeMillis()
-        val sentBleAddrs = HashSet<String>()
+        val sentAddrs = HashSet<String>()
         val isUpstreamVoice = (snap.get(0) == 0x02.toByte()) && !endpointName.startsWith("GW:") && myBestParent.isNotEmpty()
         for ((name, p) in peers) {
             if (now - p.lastSeen > 12000L) continue
             if (p.bleAddr != null && p.bleAddr == excludeAddr) continue
             if (isUpstreamVoice && name != myBestParent) continue
-            val uAddr = p.udpAddr; val sock = udpSocket
-            if (uAddr != null && sock != null && !sock.isClosed && p.udpPort > 0) {
-                try { sock.send(DatagramPacket(snap, snap.size, uAddr, p.udpPort)); continue } catch (_: Exception) {}
-            }
-            p.bleAddr?.let { addr -> sendBleToAddr(addr, snap); sentBleAddrs.add(addr) }
+            p.bleAddr?.let { addr -> sendBleToAddr(addr, snap); sentAddrs.add(addr) }
         }
         if (!isUpstreamVoice) {
-            for (addr in connectedCentrals.keys) if (addr != excludeAddr && !sentBleAddrs.contains(addr)) sendBleToAddr(addr, snap)
-            for (addr in connectedGatts.keys) if (addr != excludeAddr && !sentBleAddrs.contains(addr)) sendBleToAddr(addr, snap)
+            for (addr in connectedCentrals.keys) if (addr != excludeAddr && !sentAddrs.contains(addr)) sendBleToAddr(addr, snap)
+            for (addr in connectedGatts.keys) if (addr != excludeAddr && !sentAddrs.contains(addr)) sendBleToAddr(addr, snap)
         }
     }
 
@@ -355,24 +221,10 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
 
         if (sender.isNotEmpty() && sender != endpointName) {
             val role = if ((flags and 1) != 0 || sender.startsWith("GW:")) "gateway" else "peer"
-            var peerIp: InetAddress? = null; var peerPort = 0; var repParent = ""
-            if (type == 0x01.toByte() && data.size >= hdr + 6) {
-                val ipBytes = ByteArray(4); buf.get(ipBytes)
-                peerPort = buf.short.toInt() and 0xFFFF
-                if (ipBytes.any { it != 0.toByte() }) {
-                    try { peerIp = InetAddress.getByAddress(ipBytes) } catch (_: Exception) {}
-                }
-                if (data.size > hdr + 6) {
-                    val pb = ByteArray(data.size - hdr - 6); buf.get(pb)
-                    val meta = String(pb, Charsets.UTF_8)
-                    val lines = meta.split("\n")
-                    repParent = lines.firstOrNull() ?: ""
-                    val wifiLine = lines.firstOrNull { it.startsWith("WIFI:") }
-                    if (wifiLine != null) {
-                        val parts = wifiLine.removePrefix("WIFI:").split("\t")
-                        if (parts.size == 2) joinPeerWifiDirectGroup(parts.get(0), parts.get(1))
-                    }
-                }
+            var repParent = ""
+            if (type == 0x01.toByte() && data.size > hdr) {
+                val pb = ByteArray(data.size - hdr); buf.get(pb)
+                repParent = String(pb, Charsets.UTF_8)
             }
             val existing = peers.get(sender)
             val bleA = if (srcAddr.contains(":")) srcAddr else existing?.bleAddr
@@ -380,10 +232,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             peers.put(sender, PeerInfo(
                 name = sender, role = role, gwHops = gwHops,
                 reportedParent = if (type == 0x01.toByte()) repParent else (existing?.reportedParent ?: ""),
-                rssi = rssi,
-                udpAddr = if (type == 0x01.toByte()) peerIp else existing?.udpAddr,
-                udpPort = if (type == 0x01.toByte()) peerPort else (existing?.udpPort ?: 0),
-                bleAddr = bleA, lastSeen = System.currentTimeMillis()
+                rssi = rssi, bleAddr = bleA, lastSeen = System.currentTimeMillis()
             ))
             emitPeers()
         }
@@ -394,12 +243,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         }
         if (ttl > 1) { val rel = data.copyOf(); rel.set(1, (ttl - 1).toByte()); floodPacket(rel, srcAddr) }
     }
+
     private val gattServerCb = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(d: BluetoothDevice, s: Int, ns: Int) {
             if (ns == BluetoothProfile.STATE_CONNECTED) connectedCentrals.put(d.address, d)
-            else if (ns == BluetoothProfile.STATE_DISCONNECTED) { connectedCentrals.remove(d.address); bleBusyUntil.remove(d.address) }
+            else if (ns == BluetoothProfile.STATE_DISCONNECTED) { connectedCentrals.remove(d.address); inFlightUntil.remove(d.address) }
         }
-        override fun onNotificationSent(d: BluetoothDevice, status: Int) { bleBusyUntil.remove(d.address) }
+        override fun onNotificationSent(d: BluetoothDevice, status: Int) { inFlightUntil.remove(d.address) }
         override fun onCharacteristicWriteRequest(d: BluetoothDevice, reqId: Int,
             c: BluetoothGattCharacteristic, pw: Boolean, rn: Boolean, off: Int, v: ByteArray?) {
             if (rn) gattServer?.sendResponse(d, reqId, BluetoothGatt.GATT_SUCCESS, 0, null)
@@ -410,12 +260,11 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             if (rn) gattServer?.sendResponse(d, reqId, BluetoothGatt.GATT_SUCCESS, 0, null)
         }
     }
-
     private val scanCb = object : ScanCallback() {
         override fun onScanResult(cbType: Int, res: android.bluetooth.le.ScanResult) {
             val dev = res.device ?: return; val addr = dev.address ?: return
             addrRssi.put(addr, res.rssi)
-            if (connectedGatts.containsKey(addr)) return
+            if (connectedGatts.containsKey(addr) || connectedCentrals.containsKey(addr)) return
             val now = System.currentTimeMillis()
             if (now - (connectingAddrs.get(addr) ?: 0L) < 5000L) return
             connectingAddrs.put(addr, now)
@@ -427,7 +276,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                         g.requestMtu(247)
                     } else if (ns == BluetoothProfile.STATE_DISCONNECTED) {
                         connectedGatts.remove(addr); clientChars.remove(addr)
-                        connectingAddrs.remove(addr); bleBusyUntil.remove(addr)
+                        connectingAddrs.remove(addr); inFlightUntil.remove(addr)
                         try { g.close() } catch (_: Exception) {}
                     }
                 }
@@ -440,13 +289,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                         g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
                     else { @Suppress("DEPRECATION") cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE; @Suppress("DEPRECATION") g.writeDescriptor(cccd) }
                 }
-                override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, s: Int) { bleBusyUntil.remove(addr) }
+                override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, s: Int) { inFlightUntil.remove(addr) }
                 override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, v: ByteArray) { handlePacket(v, addr) }
                 @Deprecated("Deprecated in Java")
                 override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) { c.value?.let { handlePacket(it, addr) } }
                 override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, s: Int) {
                     val pid = Random.nextInt(Int.MAX_VALUE) + 1; markSeen(pid)
-                    sendBleToAddr(addr, buildPacket(0x01, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, buildHelloPayload()))
+                    sendBleToAddr(addr, buildPacket(0x01, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, myBestParent.take(24).toByteArray(Charsets.UTF_8)))
                 }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
@@ -454,30 +303,17 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             else dev.connectGatt(reactCtx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
         }
     }
+
     private val advCb = object : AdvertiseCallback() {}
 
-    private fun tearDownP2p() {
-        p2pNetCallback?.let {
-            try { (reactCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.unregisterNetworkCallback(it) } catch (_: Exception) {}
-        }
-        p2pNetCallback = null; boundP2pNetwork = null; joinedPeerSsid = ""
-        if (p2pGroupActive) {
-            try { p2pChannel?.let { ch -> p2pManager?.removeGroup(ch, null) } } catch (_: Exception) {}
-        }
-        p2pGroupActive = false; p2pCreating = false; p2pGroupSsid = ""; p2pGroupPass = ""
-    }
-
     private fun tearDownBle() {
-        tearDownP2p()
         try { advertiser?.stopAdvertising(advCb) } catch (_: Exception) {}; advertiser = null
         try { scanner?.stopScan(scanCb) } catch (_: Exception) {}; scanner = null
-        try { udpSocket?.close() } catch (_: Exception) {}; udpSocket = null
         for ((_, g) in connectedGatts) { try { g.close() } catch (_: Exception) {} }
         connectedGatts.clear(); clientChars.clear(); connectedCentrals.clear()
-        connectingAddrs.clear(); bleBusyUntil.clear(); addrRssi.clear()
+        connectingAddrs.clear(); inFlightUntil.clear(); addrRssi.clear()
         try { gattServer?.close() } catch (_: Exception) {}; gattServer = null; meshChar = null
     }
-
     @ReactMethod
     fun startMeshNode(name: String, advertise: Boolean, discover: Boolean, promise: Promise) {
         if (running) {
@@ -488,20 +324,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         endpointName = name; running = true
         peers.clear(); seenIds.clear(); seenQueue.clear(); resetCodec()
         try {
-            p2pManager = reactCtx.applicationContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
-            p2pChannel = p2pManager?.initialize(reactCtx.applicationContext, Looper.getMainLooper(), null)
-
-            try {
-                val sock = DatagramSocket(null).apply { reuseAddress = true; bind(InetSocketAddress(UDP_PORT)) }
-                udpSocket = sock
-                Thread {
-                    val rxBuf = ByteArray(1024); val pkt = DatagramPacket(rxBuf, rxBuf.size)
-                    while (running && !sock.isClosed) {
-                        try { sock.receive(pkt); handlePacket(rxBuf.copyOf(pkt.length), pkt.address?.hostAddress ?: "udp") } catch (_: Exception) {}
-                    }
-                }.start()
-            } catch (_: Exception) {}
-
             btManager = reactCtx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
             val adapter = btManager?.adapter
             gattServer = btManager?.openGattServer(reactCtx, gattServerCb)
@@ -520,16 +342,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             }
             if (discover) {
                 scanner = adapter?.bluetoothLeScanner
-                val scanBuilder = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    scanBuilder.setLegacy(false).setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
-                }
-                scanner?.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()),
-                    scanBuilder.build(), scanCb)
+                val sb = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) sb.setLegacy(false).setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
+                scanner?.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()), sb.build(), scanCb)
             }
             val minOut = maxOf(AudioTrack.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT), 1920)
             audioTrack = AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioFormat.CONTENT_TYPE_SPEECH).build())
                 .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(SAMPLE_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
                 .setBufferSizeInBytes(minOut).setTransferMode(AudioTrack.MODE_STREAM).build()
             audioTrack?.play()
@@ -539,7 +358,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                     try { Thread.sleep(2500) } catch (_: Exception) { break }
                     if (!running) break
                     val pid = Random.nextInt(Int.MAX_VALUE) + 1; markSeen(pid)
-                    floodPacket(buildPacket(0x01, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, buildHelloPayload()))
+                    floodPacket(buildPacket(0x01, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, myBestParent.take(24).toByteArray(Charsets.UTF_8)))
                     emitPeers()
                 }
             }.start()
@@ -548,7 +367,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 val recBuf = maxOf(AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), 1280)
                 var rec: AudioRecord? = null; val pcm = ShortArray(FRAME_SAMPLES)
                 while (running) {
-                    if ((micLive || loopbackActive) && (activeChannel.isNotEmpty() || loopbackActive)) {
+                    val hasBleLink = connectedCentrals.isNotEmpty() || connectedGatts.isNotEmpty()
+                    val shouldCapture = loopbackActive || (micLive && activeChannel.isNotEmpty() && (!endpointName.startsWith("GW:") || hasBleLink))
+                    if (shouldCapture) {
                         if (rec == null) {
                             try {
                                 resetCodec()
@@ -575,11 +396,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         } catch (e: Exception) { running = false; promise.reject("BLE_ERR", e.message) }
     }
 
-    @ReactMethod fun setActiveMeshChannel(ch: String, tx: Boolean, p: Promise) {
-        activeChannel = ch; micLive = tx
-        if (!tx) { bleBusyUntil.clear() }
-        p.resolve(true)
-    }
+    @ReactMethod fun setActiveMeshChannel(ch: String, tx: Boolean, p: Promise) { activeChannel = ch; micLive = tx; if (!tx) inFlightUntil.clear(); p.resolve(true) }
     @ReactMethod fun startLoopbackTest(en: Boolean, p: Promise) { loopbackActive = en; p.resolve(true) }
     @ReactMethod fun stopMeshNode(p: Promise) {
         running = false; micLive = false; loopbackActive = false; tearDownBle()

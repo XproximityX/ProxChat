@@ -5,19 +5,7 @@ const { withAndroidManifest, withMainApplication, withXcodeProject } = require('
 function withLockScreenComms(config) {
   config = withAndroidManifest(config, (mod) => {
     const manifest = mod.modResults.manifest;
-    manifest['uses-permission'] = manifest['uses-permission'] || [];
-    const addPerm = (name, extra = {}) => {
-      if (!manifest['uses-permission'].some((p) => p.$ && p.$['android:name'] === name)) {
-        manifest['uses-permission'].push({ $: { 'android:name': name, ...extra } });
-      }
-    };
-    addPerm('android.permission.ACCESS_WIFI_STATE');
-    addPerm('android.permission.CHANGE_WIFI_STATE');
-    addPerm('android.permission.ACCESS_NETWORK_STATE');
-    addPerm('android.permission.CHANGE_NETWORK_STATE');
-    addPerm('android.permission.NEARBY_WIFI_DEVICES', { 'android:usesPermissionFlags': 'neverForLocation' });
-
-    const app = manifest.application && manifest.application[0];
+    const app = manifest.application && manifest.application;
     if (app) {
       app.service = app.service || [];
       if (!app.service.some((s) => s.$ && s.$['android:name'] === 'app.notifee.core.ForegroundService')) {
@@ -64,7 +52,6 @@ function withLockScreenComms(config) {
         }
       }
     }
-    try { proj.addFramework('NetworkExtension.framework', { target: proj.getFirstTarget().uuid }); } catch (_) {}
     return mod;
   });
 
