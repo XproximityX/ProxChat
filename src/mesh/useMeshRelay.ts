@@ -69,7 +69,7 @@ export function useMeshRelay(
     (async () => {
       try {
         await MeshNearbyModule.stopMeshNode?.();
-        await MeshNearbyModule.startMeshNode?.(endpointName, true, true);
+        await MeshNearbyModule.startMeshNode?.(endpointName, true, true); await MeshNearbyModule.setActiveMeshChannel?.(activeChannel, isMicLive && isListening);
         meshLogger.info("MeshRelay", `Node ${endpointName} started`);
       } catch (e: any) {
         activeNodeNameRef.current = "";

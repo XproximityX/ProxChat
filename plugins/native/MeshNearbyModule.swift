@@ -326,9 +326,13 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
          let dst = buf.int16ChannelData {
         buf.frameLength = frames
         pcmSamples.withUnsafeBufferPointer { if let base = $0.baseAddress { dst.pointee.update(from: base, count: Int(frames)) } }
+        if let eng = engine, !eng.isRunning {
+          try? AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth])
+          try? AVAudioSession.sharedInstance().setActive(true)
+          try? eng.start()
+        }
         playerNode?.scheduleBuffer(buf, completionHandler: nil)
-        jitterCount += 1
-        if jitterCount >= 2 && !(playerNode?.isPlaying ?? false) { playerNode?.play() }
+        if !(playerNode?.isPlaying ?? false) { playerNode?.play() }
       }
     }
     if ttl > 1 { var rel = Data(bytes); rel.replaceSubrange(1..<2, with: [ttl - 1]); floodPacket(rel, excludeId: sourceId) }
@@ -432,6 +436,8 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
         }
       }
     }
+    try? AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth])
+    try? AVAudioSession.sharedInstance().setActive(true)
     try? eng.start(); player.play(); engine = eng; playerNode = player
     DispatchQueue.main.async {
       self.helloTimer?.invalidate()
