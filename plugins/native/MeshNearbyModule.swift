@@ -126,6 +126,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     do {
       try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth])
       try AVAudioSession.sharedInstance().setActive(true)
+      try AVAudioSession.sharedInstance().overrideOutputAudioPort(.speaker)
     } catch {
       emitLog("ERR", "Audio", "session err: \(error.localizedDescription)")
     }
