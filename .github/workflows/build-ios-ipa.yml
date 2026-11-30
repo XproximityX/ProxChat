@@ -1,8 +1,12 @@
-﻿name: Build Standalone iOS IPA
+name: Build Standalone iOS IPA
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, mesh-debug ]
   workflow_dispatch:
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-ipa:
