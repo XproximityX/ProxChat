@@ -243,7 +243,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let now = Date().timeIntervalSince1970
     let isVoice = (packet.first == 0x02)
     if isVoice, let until = inFlightUntil[key], now < until { return }
-    inFlightUntil[key] = now + 0.022
+    inFlightUntil[key] = now + 0.012
     if let c = targetCentral, let ch = meshChar {
       _ = peripheralMgr?.updateValue(packet, for: ch, onSubscribedCentrals: [c])
     } else if let p = targetPeriph, let ch = peripheralChars[p.identifier], p.state == .connected {
@@ -355,7 +355,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     subscribedCentrals.removeAll { $0.identifier == central.identifier }; inFlightUntil.removeValue(forKey: central.identifier.uuidString)
   }
   func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
-    for req in requests { if let val = req.value { handleIncomingPacket(val, sourceId: nil) } }
+    for req in requests { if let val = req.value { handleIncomingPacket(val, sourceId: req.central.identifier) } }
   }
 
   private func tearDown() {
