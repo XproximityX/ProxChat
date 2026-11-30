@@ -91,7 +91,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
 
   private var engine: AVAudioEngine?
   private var playerNode: AVAudioPlayerNode?
-  private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 8000, channels: 1, interleaved: true)!
+  private let pcmFormat = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!
   private var rxQueue: [[Int16]] = []
   private var inFlightBuffers: Int = 0
   private let audioLock = NSLock()
@@ -207,9 +207,12 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       let frame = rxQueue.removeFirst()
       let count = AVAudioFrameCount(frame.count)
       guard count > 0, let buf = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: count),
-            let dst = buf.int16ChannelData else { continue }
+            let dst = buf.floatChannelData else { continue }
       buf.frameLength = count
-      frame.withUnsafeBufferPointer { if let base = $0.baseAddress { dst.pointee.update(from: base, count: Int(count)) } }
+      let ch0 = dst.pointee
+      for i in 0..<Int(count) {
+        ch0[i] = Float(frame[i]) / 32768.0
+      }
       inFlightBuffers += 1
       player.scheduleBuffer(buf) { [weak self] in
         guard let self = self else { return }
