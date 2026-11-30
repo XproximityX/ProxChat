@@ -104,7 +104,15 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var sampleAccum: [Int16] = []; private var helloTimer: Timer?
   private var hasListeners = false
   override static func requiresMainQueueSetup() -> Bool { return false }
-  override func supportedEvents() -> [String]! { return ["MeshPeersChanged"] }
+  override func supportedEvents() -> [String]! { return ["MeshPeersChanged", "MeshDebugLog", "MeshPacketStat"] }
+  private func emitLog(_ level: String, _ tag: String, _ msg: String) {
+    guard hasListeners else { return }
+    DispatchQueue.main.async { self.sendEvent(withName: "MeshDebugLog", body: ["level": level, "tag": tag, "msg": msg]) }
+  }
+  private func emitStat(_ dir: String) {
+    guard hasListeners else { return }
+    DispatchQueue.main.async { self.sendEvent(withName: "MeshPacketStat", body: ["dir": dir]) }
+  }
   override func startObserving() { hasListeners = true }
   override func stopObserving() { hasListeners = false }
 
@@ -146,7 +154,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
               while self.sampleAccum.count >= 160 {
                 let chunk = Array(self.sampleAccum.prefix(160)); self.sampleAccum.removeFirst(160)
                 let pid = UInt32.random(in: 1...UInt32.max); _ = self.markSeen(pid)
-                self.floodPacket(self.buildPacket(type: 0x02, ttl: self.maxTTL, pid: pid, isGw: self.endpointName.hasPrefix("GW:"),
+                self.emitStat("tx"); self.floodPacket(self.buildPacket(type: 0x02, ttl: self.maxTTL, pid: pid, isGw: self.endpointName.hasPrefix("GW:"),
                                                   sender: self.endpointName, ch: self.activeChannel, body: self.encodeFramedAdpcm(chunk)))
               }
             }
@@ -299,7 +307,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       emitPeers()
     }
     if type == 0x02 && sender != endpointName && ch.caseInsensitiveCompare(activeChannel) == .orderedSame && data.count > hdr {
-      let pcm = decodeFramedAdpcm(data.subdata(in: hdr..<data.count))
+      emitStat("rx"); let pcm = decodeFramedAdpcm(data.subdata(in: hdr..<data.count))
       enqueuePlaybackSamples(pcm)
     }
     if ttl > 1 { var rel = Data(bytes); rel.replaceSubrange(1..<2, with: [ttl - 1]); floodPacket(rel, excludeId: sourceId) }
@@ -313,6 +321,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   }
 
   func centralManagerDidUpdateState(_ central: CBCentralManager) {
+    emitLog("BLE", "Central", "state=\(central.state.rawValue)")
     if central.state == .poweredOn && running && shouldDiscover {
       central.scanForPeripherals(withServices: [serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
     }
@@ -320,11 +329,12 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
     peripheralRssi[peripheral.identifier] = RSSI.intValue
     if discoveredPeripherals[peripheral.identifier] == nil {
+      emitLog("BLE", "Central", "discovered \(peripheral.identifier.uuidString.prefix(8)) rssi=\(RSSI)")
       discoveredPeripherals[peripheral.identifier] = peripheral; peripheral.delegate = self
       central.connect(peripheral, options: nil)
     }
   }
-  func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) { peripheral.discoverServices([serviceUUID]) }
+  func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) { emitLog("BLE", "Central", "connected \(peripheral.identifier.uuidString.prefix(8))"); peripheral.discoverServices([serviceUUID]) }
   func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
     discoveredPeripherals.removeValue(forKey: peripheral.identifier); peripheralChars.removeValue(forKey: peripheral.identifier)
     inFlightUntil.removeValue(forKey: peripheral.identifier.uuidString)
@@ -336,10 +346,11 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
     for c in service.characteristics ?? [] where c.uuid == charUUID { peripheralChars[peripheral.identifier] = c; peripheral.setNotifyValue(true, for: c) }
   }
-  func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) { if characteristic.isNotifying { sendHelloNow() } }
+  func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) { emitLog("BLE", "Central", "notify=\(characteristic.isNotifying) err=\(error?.localizedDescription ?? "none")"); if characteristic.isNotifying { sendHelloNow() } }
   func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) { if let data = characteristic.value { handleIncomingPacket(data, sourceId: peripheral.identifier) } }
 
   func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+    emitLog("BLE", "Periph", "state=\(peripheral.state.rawValue)")
     if peripheral.state == .poweredOn && running {
       let ch = CBMutableCharacteristic(type: charUUID, properties: [.read, .writeWithoutResponse, .notify], value: nil, permissions: [.readable, .writeable])
       let svc = CBMutableService(type: serviceUUID, primary: true); svc.characteristics = [ch]
@@ -348,7 +359,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     }
   }
   func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
-    if !subscribedCentrals.contains(where: { $0.identifier == central.identifier }) { subscribedCentrals.append(central) }
+    if !subscribedCentrals.contains(where: { $0.identifier == central.identifier }) { subscribedCentrals.append(central) }; emitLog("BLE", "Periph", "subscribed \(central.identifier.uuidString.prefix(8))")
     sendHelloNow()
   }
   func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {

@@ -35,7 +35,15 @@ export function useMeshRelay(
       const p = Array.isArray(evt?.peers) ? evt.peers : []; setPeers(p);
       meshLogger.info("Peers", `Count=${p.length} [${p.map((x) => x.name).join(", ")}]`);
     });
-    return () => { subPeers.remove(); };
+    const subLog = emitter.addListener("MeshDebugLog", (evt: { level?: string; tag?: string; msg?: string }) => {
+      const lvl = (evt?.level || "BLE") as any;
+      meshLogger.log(lvl, evt?.tag || "Native", evt?.msg || "");
+    });
+    const subStat = emitter.addListener("MeshPacketStat", (evt: { dir?: string }) => {
+      if (evt?.dir === "tx") setTxCount((c) => c + 1);
+      else if (evt?.dir === "rx") setRxCount((c) => c + 1);
+    });
+    return () => { subPeers.remove(); subLog.remove(); subStat.remove(); };
   }, []);
 
   useEffect(() => {
