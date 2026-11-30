@@ -47,13 +47,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private fun encodeFramedAdpcm(pcm: ShortArray, count: Int): ByteArray {
         val hdrPred = encPred; val hdrIdx = encIdx
         val out = ByteArray(3 + (count / 2))
-        out[0] = ((hdrPred shr 8) and 0xFF).toByte()
-        out[1] = (hdrPred and 0xFF).toByte()
-        out[2] = hdrIdx.toByte()
+        out.set(0, ((hdrPred shr 8) and 0xFF).toByte())
+        out.set(1, (hdrPred and 0xFF).toByte())
+        out.set(2, hdrIdx.toByte())
         for (i in 0 until count step 2) {
             val n1 = encSample(pcm[i].toInt())
             val n2 = if (i + 1 < count) encSample(pcm[i + 1].toInt()) else 0
-            out[3 + (i / 2)] = ((n2 shl 4) or (n1 and 0x0F)).toByte()
+            out.set(3 + (i / 2), ((n2 shl 4) or (n1 and 0x0F)).toByte())
         }
         return out
     }
@@ -76,13 +76,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
 
     private fun decodeFramedAdpcm(data: ByteArray, off: Int, len: Int): ShortArray {
         if (len <= 3) return ShortArray(0)
-        var pred = ((data[off].toInt() and 0xFF) shl 8) or (data[off + 1].toInt() and 0xFF)
+        var pred = ((data.get(off).toInt() and 0xFF) shl 8) or (data.get(off + 1).toInt() and 0xFF)
         if (pred >= 32768) pred -= 65536
-        var idx = (data[off + 2].toInt() and 0xFF).coerceIn(0, 88)
+        var idx = (data.get(off + 2).toInt() and 0xFF).coerceIn(0, 88)
         val bodyLen = len - 3
         val out = ShortArray(bodyLen * 2)
         for (i in 0 until bodyLen) {
-            val b = data[off + 3 + i].toInt() and 0xFF
+            val b = data.get(off + 3 + i).toInt() and 0xFF
             for (n in 0..1) {
                 val c = if (n == 0) (b and 0x0F) else ((b shr 4) and 0x0F)
                 val step = STP_TBL[idx]; var vp = step shr 3
@@ -91,7 +91,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 if ((c and 1) != 0) vp += step shr 2
                 pred = (if ((c and 8) != 0) pred - vp else pred + vp).coerceIn(-32768, 32767)
                 idx = (idx + IDX_TBL[c]).coerceIn(0, 88)
-                out[i * 2 + n] = pred.toShort()
+                out.set(i * 2 + n, pred.toShort())
             }
         }
         return out
@@ -112,6 +112,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private val connectedGatts    = ConcurrentHashMap<String, BluetoothGatt>()
     private val clientChars       = ConcurrentHashMap<String, BluetoothGattCharacteristic>()
     private val connectingAddrs   = ConcurrentHashMap<String, Long>()
+    private val bleBusyUntil      = ConcurrentHashMap<String, Long>()
     private val addrRssi          = ConcurrentHashMap<String, Int>()
     private val peers             = ConcurrentHashMap<String, PeerInfo>()
     private val seenIds           = ConcurrentHashMap<Int, Boolean>()
@@ -193,6 +194,11 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     }
 
     private fun sendBleToAddr(addr: String, snap: ByteArray) {
+        val now = System.currentTimeMillis()
+        val isVoice = (snap.get(0) == 0x02.toByte())
+        if (isVoice && now < (bleBusyUntil[addr] ?: 0L)) return
+        bleBusyUntil[addr] = now + 55L
+
         val char = meshChar; val dev = connectedCentrals[addr]
         if (char != null && gattServer != null && dev != null) {
             try {
@@ -214,7 +220,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private fun floodPacket(pkt: ByteArray, excludeAddr: String? = null) {
         val snap = pkt.copyOf(); val now = System.currentTimeMillis()
         val sentBleAddrs = HashSet<String>()
-        val isUpstreamVoice = (snap[0] == 0x02.toByte()) && !endpointName.startsWith("GW:") && myBestParent.isNotEmpty()
+        val isUpstreamVoice = (snap.get(0) == 0x02.toByte()) && !endpointName.startsWith("GW:") && myBestParent.isNotEmpty()
         for ((name, p) in peers) {
             if (now - p.lastSeen > 12000L) continue
             if (p.bleAddr != null && p.bleAddr == excludeAddr) continue
@@ -281,8 +287,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private val gattServerCb = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(d: BluetoothDevice, s: Int, ns: Int) {
             if (ns == BluetoothProfile.STATE_CONNECTED) connectedCentrals[d.address] = d
-            else if (ns == BluetoothProfile.STATE_DISCONNECTED) connectedCentrals.remove(d.address)
+            else if (ns == BluetoothProfile.STATE_DISCONNECTED) { connectedCentrals.remove(d.address); bleBusyUntil.remove(d.address) }
         }
+        override fun onNotificationSent(d: BluetoothDevice, status: Int) { bleBusyUntil.remove(d.address) }
         override fun onCharacteristicWriteRequest(d: BluetoothDevice, reqId: Int,
             c: BluetoothGattCharacteristic, pw: Boolean, rn: Boolean, off: Int, v: ByteArray?) {
             if (rn) gattServer?.sendResponse(d, reqId, BluetoothGatt.GATT_SUCCESS, 0, null)
@@ -293,6 +300,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             if (rn) gattServer?.sendResponse(d, reqId, BluetoothGatt.GATT_SUCCESS, 0, null)
         }
     }
+
     private val scanCb = object : ScanCallback() {
         override fun onScanResult(cbType: Int, res: ScanResult) {
             val dev = res.device ?: return; val addr = dev.address ?: return
@@ -301,11 +309,15 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             val now = System.currentTimeMillis()
             if (now - (connectingAddrs[addr] ?: 0L) < 5000L) return
             connectingAddrs[addr] = now
-            dev.connectGatt(reactCtx, false, object : BluetoothGattCallback() {
+            val gattCb = object : BluetoothGattCallback() {
                 override fun onConnectionStateChange(g: BluetoothGatt, s: Int, ns: Int) {
-                    if (ns == BluetoothProfile.STATE_CONNECTED) { connectedGatts[addr] = g; g.requestMtu(247) }
-                    else if (ns == BluetoothProfile.STATE_DISCONNECTED) {
-                        connectedGatts.remove(addr); clientChars.remove(addr); connectingAddrs.remove(addr)
+                    if (ns == BluetoothProfile.STATE_CONNECTED) {
+                        connectedGatts[addr] = g
+                        g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                        g.requestMtu(247)
+                    } else if (ns == BluetoothProfile.STATE_DISCONNECTED) {
+                        connectedGatts.remove(addr); clientChars.remove(addr)
+                        connectingAddrs.remove(addr); bleBusyUntil.remove(addr)
                         try { g.close() } catch (_: Exception) {}
                     }
                 }
@@ -318,6 +330,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                         g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
                     else { @Suppress("DEPRECATION") cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE; @Suppress("DEPRECATION") g.writeDescriptor(cccd) }
                 }
+                override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, s: Int) { bleBusyUntil.remove(addr) }
                 override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, v: ByteArray) { handlePacket(v, addr) }
                 @Deprecated("Deprecated in Java")
                 override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) { c.value?.let { handlePacket(it, addr) } }
@@ -325,17 +338,20 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                     val pid = Random.nextInt(Int.MAX_VALUE) + 1; markSeen(pid)
                     sendBleToAddr(addr, buildPacket(0x01, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, buildHelloPayload()))
                 }
-            }, BluetoothDevice.TRANSPORT_LE)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                dev.connectGatt(reactCtx, false, gattCb, BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK or BluetoothDevice.PHY_LE_CODED_MASK)
+            else dev.connectGatt(reactCtx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
         }
-    }
-    private val advCb = object : AdvertiseCallback() {}
+    }    private val advCb = object : AdvertiseCallback() {}
 
     private fun tearDownBle() {
         try { advertiser?.stopAdvertising(advCb) } catch (_: Exception) {}; advertiser = null
         try { scanner?.stopScan(scanCb) } catch (_: Exception) {}; scanner = null
         try { udpSocket?.close() } catch (_: Exception) {}; udpSocket = null
         for ((_, g) in connectedGatts) { try { g.close() } catch (_: Exception) {} }
-        connectedGatts.clear(); clientChars.clear(); connectedCentrals.clear(); connectingAddrs.clear(); addrRssi.clear()
+        connectedGatts.clear(); clientChars.clear(); connectedCentrals.clear()
+        connectingAddrs.clear(); bleBusyUntil.clear(); addrRssi.clear()
         try { gattServer?.close() } catch (_: Exception) {}; gattServer = null; meshChar = null
     }
 
@@ -378,8 +394,12 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             }
             if (discover) {
                 scanner = adapter?.bluetoothLeScanner
+                val scanBuilder = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    scanBuilder.setLegacy(false).setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
+                }
                 scanner?.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()),
-                    ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scanCb)
+                    scanBuilder.build(), scanCb)
             }
             val minOut = maxOf(AudioTrack.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT), 1920)
             audioTrack = AudioTrack.Builder()
@@ -404,7 +424,11 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 while (running) {
                     if ((micLive || loopbackActive) && (activeChannel.isNotEmpty() || loopbackActive)) {
                         if (rec == null) {
-                            try { rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recBuf); rec.startRecording() } catch (_: Exception) { rec = null }
+                            try {
+                                resetCodec()
+                                rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recBuf)
+                                rec.startRecording()
+                            } catch (_: Exception) { rec = null }
                         }
                         val read = try { rec?.read(pcm, 0, pcm.size) ?: -1 } catch (_: Exception) { -1 }
                         if (read > 0) {
@@ -425,7 +449,11 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         } catch (e: Exception) { running = false; promise.reject("BLE_ERR", e.message) }
     }
 
-    @ReactMethod fun setActiveMeshChannel(ch: String, tx: Boolean, p: Promise) { activeChannel = ch; micLive = tx; p.resolve(true) }
+    @ReactMethod fun setActiveMeshChannel(ch: String, tx: Boolean, p: Promise) {
+        activeChannel = ch; micLive = tx
+        if (!tx) { bleBusyUntil.clear() }
+        p.resolve(true)
+    }
     @ReactMethod fun startLoopbackTest(en: Boolean, p: Promise) { loopbackActive = en; p.resolve(true) }
     @ReactMethod fun stopMeshNode(p: Promise) {
         running = false; micLive = false; loopbackActive = false; tearDownBle()
