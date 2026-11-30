@@ -142,7 +142,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
           guard let self = self, self.running else { return }
           if !self.tapLogged { self.tapLogged = true; self.emitLog("BLE", "Audio", "tap active frames=\(buffer.frameLength)") }
           let hasBle = !self.subscribedCentrals.isEmpty || !self.peripheralChars.isEmpty
-          let shouldCapture = self.loopbackActive || (self.micLive && !self.activeChannel.isEmpty && (!self.endpointName.hasPrefix("GW:") || hasBle))
+          let shouldCapture = self.loopbackActive || (self.micLive && !self.activeChannel.isEmpty)
           guard shouldCapture else { return }
           let srcCount = Int(buffer.frameLength)
           let step = hwFormat.sampleRate / 8000.0
