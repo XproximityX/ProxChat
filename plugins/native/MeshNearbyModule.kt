@@ -412,7 +412,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     }
 
     private val scanCb = object : ScanCallback() {
-        override fun onScanResult(cbType: Int, res: ScanResult) {
+        override fun onScanResult(cbType: Int, res: android.bluetooth.le.ScanResult) {
             val dev = res.device ?: return; val addr = dev.address ?: return
             addrRssi.put(addr, res.rssi)
             if (connectedGatts.containsKey(addr)) return
