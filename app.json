@@ -13,7 +13,10 @@
                                                "NSBluetoothAlwaysUsageDescription":  "WorkBand uses Bluetooth Low Energy to discover nearby mesh gateways and relay voice channels.",
                                                "NSBluetoothPeripheralUsageDescription":  "WorkBand uses Bluetooth Low Energy to advertise mesh gateway and peer presence."
                                            },
-                             "bundleIdentifier":  "com.xproximity.client"
+                             "bundleIdentifier":  "com.xproximity.client",
+                             "entitlements":  {
+                                                  "com.apple.developer.networking.HotspotConfiguration":  true
+                                              }
                          },
                  "android":  {
                                  "permissions":  [

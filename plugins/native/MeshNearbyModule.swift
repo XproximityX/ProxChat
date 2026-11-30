@@ -3,11 +3,13 @@ import CoreBluetooth
 import AVFoundation
 import Darwin
 import React
+import NetworkExtension
 
 @objc(MeshNearbyModule)
 class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
                         CBPeripheralManagerDelegate, CBPeripheralDelegate {
 
+  private var joinedWifiSsid: String = ""
   private let serviceUUID = CBUUID(string: "7B4A0001-574F-524B-4241-4E4400000001")
   private let charUUID    = CBUUID(string: "7B4A0002-574F-524B-4241-4E4400000002")
   private let udpPort: UInt16 = 45123
@@ -287,7 +289,21 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
         peerPort = (UInt16(bytes[hdr + 4]) << 8) | UInt16(bytes[hdr + 5])
         if b0 != 0 || b1 != 0 || b2 != 0 || b3 != 0 { peerIp = "\(b0).\(b1).\(b2).\(b3)" }
         if data.count > hdr + 6 {
-          repParent = String(bytes: Array(bytes[(hdr + 6)..<data.count]), encoding: .utf8) ?? ""
+          let meta = String(bytes: Array(bytes[(hdr + 6)..<data.count]), encoding: .utf8) ?? ""
+          let lines = meta.components(separatedBy: "\n")
+          repParent = lines.first ?? ""
+          if let wifiLine = lines.first(where: { $0.hasPrefix("WIFI:") }) {
+            let parts = wifiLine.dropFirst(5).components(separatedBy: "\t")
+            if parts.count == 2 && !parts[0].isEmpty && parts[0] != self.joinedWifiSsid {
+              let ssid = parts[0]; let pass = parts[1]
+              self.joinedWifiSsid = ssid
+              let cfg = NEHotspotConfiguration(ssid: ssid, passphrase: pass, isWEP: false)
+              cfg.joinOnce = true
+              NEHotspotConfigurationManager.shared.apply(cfg) { err in
+                if err != nil { self.joinedWifiSsid = "" }
+              }
+            }
+          }
         }
       }
       let existing = peers[sender]
