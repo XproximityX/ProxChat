@@ -136,23 +136,26 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       var hwFormat = input.inputFormat(forBus: 0)
       if hwFormat.sampleRate <= 0 || hwFormat.channelCount == 0 { hwFormat = input.outputFormat(forBus: 0) }
       emitLog("BLE", "Audio", "init hwRate=\(hwFormat.sampleRate) ch=\(hwFormat.channelCount)")
-      if hwFormat.sampleRate > 0, hwFormat.channelCount > 0, let converter = AVAudioConverter(from: hwFormat, to: pcmFormat) {
+      if hwFormat.sampleRate > 0, hwFormat.channelCount > 0 {
         input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
           guard let self = self, self.running else { return }
           if !self.tapLogged { self.tapLogged = true; self.emitLog("BLE", "Audio", "tap active frames=\(buffer.frameLength)") }
           let hasBle = !self.subscribedCentrals.isEmpty || !self.peripheralChars.isEmpty
           let shouldCapture = self.loopbackActive || (self.micLive && !self.activeChannel.isEmpty && (!self.endpointName.hasPrefix("GW:") || hasBle))
           guard shouldCapture else { return }
-          let ratio = 8000.0 / hwFormat.sampleRate
-          let cap = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-          guard let outBuf = AVAudioPCMBuffer(pcmFormat: self.pcmFormat, frameCapacity: cap) else { return }
-          var err: NSError?; var done = false
-          converter.convert(to: outBuf, error: &err) { _, outStatus in
-            if done { outStatus.pointee = .noDataNow; return nil }
-            done = true; outStatus.pointee = .haveData; return buffer
+          guard let floatData = buffer.floatChannelData else { return }
+          let src = floatData
+          let srcCount = Int(buffer.frameLength)
+          let step = hwFormat.sampleRate / 8000.0
+          var samples: [Int16] = []
+          samples.reserveCapacity(Int(Double(srcCount) / step) + 2)
+          var pos = 0.0
+          while Int(pos) < srcCount {
+            let clamped = max(-1.0, min(1.0, src[Int(pos)]))
+            samples.append(Int16(clamped * 32767.0))
+            pos += step
           }
-          guard let chData = outBuf.int16ChannelData, outBuf.frameLength > 0 else { return }
-          let samples = Array(UnsafeBufferPointer(start: chData.pointee, count: Int(outBuf.frameLength)))
+          guard !samples.isEmpty else { return }
           if self.loopbackActive {
             self.enqueuePlaybackSamples(samples)
           } else {
@@ -389,6 +392,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     if running { if name == endpointName { resolver(true); return }; running = false; tearDown() }
     endpointName = name; shouldAdvertise = advertise; shouldDiscover = discover
     peers.removeAll(); seenIds.removeAll(); seenOrder.removeAll(); sampleAccum.removeAll(); resetCodec(); running = true
+    AVAudioSession.sharedInstance().requestRecordPermission { _ in }
     central = CBCentralManager(delegate: self, queue: bleQueue); peripheralMgr = CBPeripheralManager(delegate: self, queue: bleQueue)
     DispatchQueue.main.async {
       self.helloTimer?.invalidate()
@@ -407,7 +411,11 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     activeChannel = ch; micLive = tx; sampleAccum.removeAll()
     if !tx { inFlightUntil.removeAll() }
     let hasBle = !subscribedCentrals.isEmpty || !peripheralChars.isEmpty
-    if tx && !ch.isEmpty && (!endpointName.hasPrefix("GW:") || hasBle) { ensureAudioEngineRunning() }
+    if tx && !ch.isEmpty && (!endpointName.hasPrefix("GW:") || hasBle) {
+      AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+        if granted { self?.ensureAudioEngineRunning() }
+      }
+    }
     resolver(true)
   }
   @objc func startLoopbackTest(_ enabled: Bool, resolve resolver: RCTPromiseResolveBlock, reject rejecter: RCTPromiseRejectBlock) {
