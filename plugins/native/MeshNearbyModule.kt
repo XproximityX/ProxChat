@@ -343,7 +343,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 dev.connectGatt(reactCtx, false, gattCb, BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK or BluetoothDevice.PHY_LE_CODED_MASK)
             else dev.connectGatt(reactCtx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
         }
-    }    private val advCb = object : AdvertiseCallback() {}
+    }
+    private val advCb = object : AdvertiseCallback() {}
 
     private fun tearDownBle() {
         try { advertiser?.stopAdvertising(advCb) } catch (_: Exception) {}; advertiser = null
