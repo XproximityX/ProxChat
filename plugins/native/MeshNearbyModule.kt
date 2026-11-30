@@ -23,7 +23,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         val CHAR_UUID: UUID    = UUID.fromString("7B4A0002-574F-524B-4241-4E4400000002")
         val CCCD_UUID: UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         const val SAMPLE_RATE   = 8000
-        const val FRAME_SAMPLES = 320 // 40ms frame -> 163 bytes ADPCM
+        const val FRAME_SAMPLES = 160 // 20ms frame -> 83 bytes ADPCM
         const val MAX_TTL: Byte = 5
         private val IDX_TBL = intArrayOf(-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8)
         private val STP_TBL = intArrayOf(7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,

@@ -109,12 +109,21 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   override func stopObserving() { hasListeners = false }
 
   private func ensureAudioEngineRunning() {
+    if !Thread.isMainThread {
+      DispatchQueue.main.async { [weak self] in self?.ensureAudioEngineRunning() }
+      return
+    }
+    guard running else { return }
+    try? AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth])
+    try? AVAudioSession.sharedInstance().setActive(true)
     if engine == nil {
       let eng = AVAudioEngine(); let player = AVAudioPlayerNode()
       eng.attach(player); eng.connect(player, to: eng.mainMixerNode, format: pcmFormat)
-      let input = eng.inputNode; let hwFormat = input.outputFormat(forBus: 0)
+      let input = eng.inputNode
+      var hwFormat = input.inputFormat(forBus: 0)
+      if hwFormat.sampleRate <= 0 || hwFormat.channelCount == 0 { hwFormat = input.outputFormat(forBus: 0) }
       if hwFormat.sampleRate > 0, hwFormat.channelCount > 0, let converter = AVAudioConverter(from: hwFormat, to: pcmFormat) {
-        input.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, _ in
+        input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
           guard let self = self, self.running else { return }
           let hasBle = !self.subscribedCentrals.isEmpty || !self.peripheralChars.isEmpty
           let shouldCapture = self.loopbackActive || (self.micLive && !self.activeChannel.isEmpty && (!self.endpointName.hasPrefix("GW:") || hasBle))
@@ -128,16 +137,15 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
             done = true; outStatus.pointee = .haveData; return buffer
           }
           guard let chData = outBuf.int16ChannelData, outBuf.frameLength > 0 else { return }
+          let samples = Array(UnsafeBufferPointer(start: chData.pointee, count: Int(outBuf.frameLength)))
           if self.loopbackActive {
-            let ptr = UnsafeBufferPointer(start: chData.pointee, count: Int(outBuf.frameLength))
-            self.enqueuePlaybackSamples(Array(ptr))
+            self.enqueuePlaybackSamples(samples)
           } else {
-            let ptr = UnsafeBufferPointer(start: chData.pointee, count: Int(outBuf.frameLength))
-            self.sampleAccum.append(contentsOf: ptr)
-            while self.sampleAccum.count >= 320 {
-              let chunk = Array(self.sampleAccum.prefix(320)); self.sampleAccum.removeFirst(320)
-              let pid = UInt32.random(in: 1...UInt32.max); _ = self.markSeen(pid)
-              self.bleQueue.async {
+            self.bleQueue.async {
+              self.sampleAccum.append(contentsOf: samples)
+              while self.sampleAccum.count >= 160 {
+                let chunk = Array(self.sampleAccum.prefix(160)); self.sampleAccum.removeFirst(160)
+                let pid = UInt32.random(in: 1...UInt32.max); _ = self.markSeen(pid)
                 self.floodPacket(self.buildPacket(type: 0x02, ttl: self.maxTTL, pid: pid, isGw: self.endpointName.hasPrefix("GW:"),
                                                   sender: self.endpointName, ch: self.activeChannel, body: self.encodeFramedAdpcm(chunk)))
               }
@@ -147,27 +155,26 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       }
       engine = eng; playerNode = player
     }
-    if let eng = engine, !eng.isRunning {
-      try? AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth])
-      try? AVAudioSession.sharedInstance().setActive(true)
-      try? eng.start()
-    }
-    if !(playerNode?.isPlaying ?? false) { playerNode?.play() }
+    if let eng = engine, !eng.isRunning { try? eng.start() }
+    playerNode?.play()
+    pumpPlaybackQueue()
   }
 
   private func enqueuePlaybackSamples(_ samples: [Int16]) {
     guard !samples.isEmpty else { return }
-    ensureAudioEngineRunning()
     audioLock.lock()
     lastRxTime = Date().timeIntervalSince1970
-    if rxQueue.count >= 4 { rxQueue.removeFirst(rxQueue.count - 3) }
+    if rxQueue.count >= 5 { rxQueue.removeFirst(rxQueue.count - 4) }
     rxQueue.append(samples)
+    let needsStart = (engine == nil || !(engine?.isRunning ?? false))
     audioLock.unlock()
-    pumpPlaybackQueue()
+    if needsStart { ensureAudioEngineRunning() }
+    else { pumpPlaybackQueue() }
   }
 
   private func pumpPlaybackQueue() {
     audioLock.lock()
+    guard let player = playerNode, let eng = engine, eng.isRunning else { audioLock.unlock(); return }
     while inFlightBuffers < 3 && !rxQueue.isEmpty {
       let frame = rxQueue.removeFirst()
       let count = AVAudioFrameCount(frame.count)
@@ -176,7 +183,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       buf.frameLength = count
       frame.withUnsafeBufferPointer { if let base = $0.baseAddress { dst.pointee.update(from: base, count: Int(count)) } }
       inFlightBuffers += 1
-      playerNode?.scheduleBuffer(buf) { [weak self] in
+      player.scheduleBuffer(buf) { [weak self] in
         guard let self = self else { return }
         self.audioLock.lock()
         self.inFlightBuffers = max(0, self.inFlightBuffers - 1)
@@ -236,7 +243,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let now = Date().timeIntervalSince1970
     let isVoice = (packet.first == 0x02)
     if isVoice, let until = inFlightUntil[key], now < until { return }
-    inFlightUntil[key] = now + 0.045
+    inFlightUntil[key] = now + 0.022
     if let c = targetCentral, let ch = meshChar {
       _ = peripheralMgr?.updateValue(packet, for: ch, onSubscribedCentrals: [c])
     } else if let p = targetPeriph, let ch = peripheralChars[p.identifier], p.state == .connected {
