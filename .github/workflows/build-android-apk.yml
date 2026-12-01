@@ -1,7 +1,7 @@
 name: Build Standalone Android APK
 on:
   push:
-    branches: [ main, master, mesh-debug, extended-range ]
+    branches: [ main, master, mesh-debug ]
   workflow_dispatch:
 
 concurrency:
