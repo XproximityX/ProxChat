@@ -1,7 +1,5 @@
 name: Build Standalone iOS IPA
 on:
-  push:
-    branches: [ main, master, mesh-debug ]
   workflow_dispatch:
 
 concurrency:

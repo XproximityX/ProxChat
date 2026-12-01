@@ -2,7 +2,7 @@ import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
-import { Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, ImageBackground, Modal, FlatList, Platform, Share } from 'react-native';
+import { Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, ImageBackground, Modal, FlatList, Platform, Share, StatusBar } from 'react-native';
 import { meshLogger, LogEntry } from '../mesh/meshDebugLogger';
 const workbandBg = require('../assets/workband_bg.png');
 import { useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
@@ -591,7 +591,7 @@ export const HomeScreen: React.FC = () => {
       onRequestClose={() => setShowDiagnostics(false)}
     >
       <SafeAreaView style={{ flex: 1, backgroundColor: '#0d1117' }}>
-        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: '#21262d' }}>
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 14, paddingTop: (Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) : 0) + 12, paddingBottom: 10, borderBottomWidth: 1, borderBottomColor: '#21262d' }}>
           <Text style={{ color: '#58a6ff', fontWeight: '700', fontSize: 14 }}>
             Mesh Diagnostics
           </Text>
