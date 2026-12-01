@@ -49,6 +49,10 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         const val CONNECT_TIMEOUT_MS = 10_000L
         const val RX_QUEUE_MAX   = 5            // same jitter cap as iOS rxQueue
         const val REQ_MTU        = 247
+        /** Manufacturer ID 0xFFFF (reserved for testing) carries a 4-byte per-session node tag in both
+         *  the legacy 1M and the extended Coded advertisement, so a scanner that sees one Android node
+         *  under two advertising-set addresses connects to it only once. iOS ignores this field. */
+        const val MFG_ID         = 0xFFFF
         private const val STATUS_SUCCESS = 0    // BluetoothStatusCodes.SUCCESS
 
         private val IDX_TBL = intArrayOf(-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8)
@@ -172,6 +176,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         var device: BluetoothDevice? = null
         var createdAt = SystemClock.uptimeMillis()
         var mtuLogged = false
+        var tag: Int? = null                 // client: node tag from the advert we connected through
         val key get() = (if (isClient) "C:" else "S:") + addr
     }
 
@@ -191,6 +196,11 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private var scanner: BluetoothLeScanner? = null
     private var shouldAdvertise = true
     private var codedPhy = false
+    /** Current Coded PHY coding preference: S8 for pure relays (max range), S2 when on a channel (headroom). */
+    private var codedOption = 0
+    private var nodeTag = 0
+    private val tagToAddr = HashMap<Int, String>()
+    private var extAdvStarted = false
     private val clientLinks = HashMap<String, Link>()
     private val serverLinks = HashMap<String, Link>()
     private val ctrlUntil   = HashMap<String, Long>()
@@ -434,15 +444,36 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         }
     } catch (e: Exception) { Tx.FAIL }
 
-    // ───────────────────────────── Coded PHY upgrade ─────────────────────────────
+    // ───────────────────────────── Coded PHY upgrade (adaptive S8 / S2) ─────────────────────────────
+    /**
+     * Pure relay (no channel): S8 (125 kbps) — maximum link budget for long single hops.
+     * Active channel user:      S2 (250 kbps) — throughput headroom for own voice + relaying.
+     * A 141 B voice frame @ 50 pkt/s already fills ~half an S8 link, so active users prefer S2.
+     */
+    private fun desiredCodedOption(): Int =
+        if (activeChannel.isEmpty()) BluetoothDevice.PHY_OPTION_S8 else BluetoothDevice.PHY_OPTION_S2
+    private fun optName(o: Int) = when (o) { BluetoothDevice.PHY_OPTION_S8 -> "S8"; BluetoothDevice.PHY_OPTION_S2 -> "S2"; else -> "any" }
+
     private fun requestCodedPhy(g: BluetoothGatt?, d: BluetoothDevice?) {
         if (!codedPhy || Build.VERSION.SDK_INT < 26) return
         try {
-            // Masks, not PHY ids: preference is LE Coded S2. A peer without Coded support (e.g. iOS)
-            // rejects / ignores the request and the link stays on LE 1M.
-            if (g != null) g.setPreferredPhy(BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_OPTION_S2)
-            else if (d != null) gattServer?.setPreferredPhy(d, BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_OPTION_S2)
+            // Masks, not PHY ids. A peer without Coded support (e.g. iOS) rejects / ignores the
+            // request and the link stays on LE 1M.
+            if (g != null) g.setPreferredPhy(BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_LE_CODED_MASK, codedOption)
+            else if (d != null) gattServer?.setPreferredPhy(d, BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_LE_CODED_MASK, codedOption)
         } catch (e: Exception) { emitLog("WARN", "PHY", "setPreferredPhy err: ${e.message}") }
+    }
+
+    /** bleHandler: re-evaluate S8/S2 and re-apply to every live link if it changed. */
+    private fun updateCodedOption(reason: String) {
+        if (!running || !codedPhy) return
+        val want = desiredCodedOption()
+        if (want == codedOption) return
+        codedOption = want
+        var n = 0
+        for (l in clientLinks.values) l.gatt?.let { requestCodedPhy(it, null); n++ }
+        for (l in serverLinks.values) l.device?.let { requestCodedPhy(null, it); n++ }
+        emitLog("BLE", "PHY", "coded option -> ${optName(want)} ($reason) re-applied to $n links")
     }
     private fun phyName(p: Int) = when (p) { 1 -> "1M"; 2 -> "2M"; 3 -> "Coded"; else -> "?$p" }
 
@@ -457,8 +488,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             if (ns == BluetoothProfile.STATE_CONNECTED) {
                 if (!running) return@onBle
                 val l = Link(addr, false); l.device = d; serverLinks[addr] = l
-                emitLog("BLE", "Periph", "central connected ${addr.takeLast(5)}")
+                emitLog("BLE", "Periph", "central connected ${addr.takeLast(5)}${if (codedPhy) " req Coded ${optName(codedOption)}" else ""}")
                 requestCodedPhy(null, d)
+                if (Build.VERSION.SDK_INT >= 26) try { gattServer?.readPhy(d) } catch (_: Exception) {}
             } else if (ns == BluetoothProfile.STATE_DISCONNECTED) {
                 serverLinks.remove(addr); subscribedAddrs.remove(addr); ctrlUntil.remove("S:$addr")
                 emitLog("BLE", "Periph", "central disconnected ${addr.takeLast(5)} status=$status")
@@ -470,6 +502,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         }
         override fun onPhyUpdate(d: BluetoothDevice, txPhy: Int, rxPhy: Int, status: Int) = onBle {
             emitLog("BLE", "PHY", "srv ${d.address.takeLast(5)} tx=${phyName(txPhy)} rx=${phyName(rxPhy)} st=$status")
+        }
+        override fun onPhyRead(d: BluetoothDevice, txPhy: Int, rxPhy: Int, status: Int) = onBle {
+            emitLog("BLE", "PHY", "srv read ${d.address.takeLast(5)} tx=${phyName(txPhy)} rx=${phyName(rxPhy)} st=$status")
         }
         override fun onNotificationSent(d: BluetoothDevice, status: Int) = onBle { onLinkSent(serverLinks[d.address]) }
         override fun onCharacteristicReadRequest(d: BluetoothDevice, reqId: Int, off: Int, c: BluetoothGattCharacteristic) {
@@ -502,28 +537,70 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     }
 
     private val advCb = object : AdvertiseCallback() {
-        override fun onStartSuccess(settingsInEffect: AdvertiseSettings) { emitLog("BLE", "Periph", "advertising (LE 1M legacy)") }
+        override fun onStartSuccess(settingsInEffect: AdvertiseSettings) { emitLog("BLE", "Periph", "advertising (LE 1M legacy) tag=${tagHex(nodeTag)}") }
         override fun onStartFailure(errorCode: Int) { emitLog("ERR", "Periph", "advertise failed code=$errorCode") }
     }
+
+    /** Secondary connectable extended advertisement on LE Coded (primary + secondary PHY). API 26+. */
+    private val extAdvCb: Any? = if (Build.VERSION.SDK_INT >= 26) object : AdvertisingSetCallback() {
+        override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
+            if (status == ADVERTISE_SUCCESS) emitLog("BLE", "Periph", "advertising (LE Coded extended) txPower=${txPower}dBm")
+            else emitLog("WARN", "Periph", "Coded ext adv failed status=$status (1M legacy still active)")
+        }
+        override fun onAdvertisingSetStopped(set: AdvertisingSet?) { emitLog("BLE", "Periph", "Coded ext adv stopped") }
+    } else null
+
+    private fun tagHex(t: Int) = String.format("%08x", t)
+    private fun tagBytes(): ByteArray = byteArrayOf((nodeTag ushr 24).toByte(), (nodeTag ushr 16).toByte(), (nodeTag ushr 8).toByte(), nodeTag.toByte())
 
     private fun startAdvertising() {
         val adv = btAdapter?.bluetoothLeAdvertiser ?: run { emitLog("ERR", "Periph", "no advertiser"); return }
         advertiser = adv
+        // flags(3) + UUID128(18) + mfg(2+2+4) = 29 B <= 31 B legacy limit.
+        val data = AdvertiseData.Builder().setIncludeDeviceName(false).setIncludeTxPowerLevel(false)
+            .addServiceUuid(ParcelUuid(SERVICE_UUID)).addManufacturerData(MFG_ID, tagBytes()).build()
         try {
             // Legacy advertising is always LE 1M: discoverable by iOS and every Android device.
             adv.startAdvertising(
                 AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
                     .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH).setConnectable(true).setTimeout(0).build(),
-                AdvertiseData.Builder().setIncludeDeviceName(false).setIncludeTxPowerLevel(false)
-                    .addServiceUuid(ParcelUuid(SERVICE_UUID)).build(), advCb)
+                data, advCb)
         } catch (e: Exception) { emitLog("ERR", "Periph", "advertise err: ${e.message}") }
+        startCodedAdvertising(adv, data)
+    }
+
+    private fun startCodedAdvertising(adv: BluetoothLeAdvertiser, data: AdvertiseData) {
+        if (Build.VERSION.SDK_INT < 26 || !codedPhy) return
+        val a = btAdapter ?: return
+        if (!a.isLeExtendedAdvertisingSupported) { emitLog("BLE", "Periph", "Coded ext adv unsupported (1M only)"); return }
+        try {
+            // Extended connectable advertisements cannot also be scannable.
+            val params = AdvertisingSetParameters.Builder()
+                .setLegacyMode(false).setConnectable(true).setScannable(false)
+                .setPrimaryPhy(BluetoothDevice.PHY_LE_CODED).setSecondaryPhy(BluetoothDevice.PHY_LE_CODED)
+                .setInterval(AdvertisingSetParameters.INTERVAL_LOW)
+                .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH).build()
+            adv.startAdvertisingSet(params, data, null, null, null, extAdvCb as AdvertisingSetCallback)
+            extAdvStarted = true
+        } catch (e: Exception) { emitLog("WARN", "Periph", "Coded ext adv err: ${e.message} (1M legacy still active)") }
+    }
+
+    private fun stopCodedAdvertising() {
+        if (!extAdvStarted || Build.VERSION.SDK_INT < 26) return
+        extAdvStarted = false
+        try { advertiser?.stopAdvertisingSet(extAdvCb as AdvertisingSetCallback) } catch (_: Exception) {}
     }
 
     // ───────────────────────────── GATT client (central role) ─────────────────────────────
     private val scanCb = object : ScanCallback() {
         override fun onScanResult(cbType: Int, res: ScanResult) {
             val dev = res.device ?: return; val rssi = res.rssi
-            onBle { onDiscovered(dev, rssi) }
+            val phy = if (Build.VERSION.SDK_INT >= 26) res.primaryPhy else BluetoothDevice.PHY_LE_1M
+            val t = res.scanRecord?.getManufacturerSpecificData(MFG_ID)?.takeIf { it.size >= 4 }?.let {
+                ((it[0].toInt() and 0xFF) shl 24) or ((it[1].toInt() and 0xFF) shl 16) or
+                ((it[2].toInt() and 0xFF) shl 8) or (it[3].toInt() and 0xFF)
+            }
+            onBle { onDiscovered(dev, rssi, phy, t) }
         }
         override fun onBatchScanResults(results: MutableList<ScanResult>) {
             for (r in results) onScanResult(ScanSettings.CALLBACK_TYPE_ALL_MATCHES, r)
@@ -531,21 +608,30 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         override fun onScanFailed(errorCode: Int) { emitLog("ERR", "Central", "scan failed code=$errorCode") }
     }
 
-    private fun onDiscovered(dev: BluetoothDevice, rssi: Int) {
+    private fun onDiscovered(dev: BluetoothDevice, rssi: Int, primaryPhy: Int, tag: Int?) {
         if (!running) return
         val addr = dev.address ?: return
         addrRssi[addr] = rssi
         if (clientLinks.containsKey(addr)) return
         if (serverLinks[addr]?.ready == true) return   // already linked both ways via its client role
-        emitLog("BLE", "Central", "discovered ${addr.takeLast(5)} rssi=$rssi")
-        val link = Link(addr, true); clientLinks[addr] = link
+        if (tag != null) {
+            if (tag == nodeTag) return                  // our own Coded/1M advert seen under another address
+            val other = tagToAddr[tag]
+            if (other != null && other != addr && clientLinks.containsKey(other)) return  // same node, other adv set
+        }
+        val viaCoded = primaryPhy == BluetoothDevice.PHY_LE_CODED
+        emitLog("BLE", "Central", "discovered ${addr.takeLast(5)} rssi=$rssi adv=${phyName(primaryPhy)}${tag?.let { " tag=${tagHex(it)}" } ?: ""}")
+        val link = Link(addr, true); link.tag = tag; clientLinks[addr] = link
+        if (tag != null) tagToAddr[tag] = addr
         val cb = makeGattCallback(link)
+        // Found via a Coded advertisement → allow initiating on Coded (1M may be out of range).
+        val connMask = if (viaCoded) (BluetoothDevice.PHY_LE_1M_MASK or BluetoothDevice.PHY_LE_CODED_MASK) else BluetoothDevice.PHY_LE_1M_MASK
         link.gatt = try {
             if (Build.VERSION.SDK_INT >= 26)
-                dev.connectGatt(reactCtx, false, cb, BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK, bleHandler)
+                dev.connectGatt(reactCtx, false, cb, BluetoothDevice.TRANSPORT_LE, connMask, bleHandler)
             else dev.connectGatt(reactCtx, false, cb, BluetoothDevice.TRANSPORT_LE)
         } catch (e: Exception) { emitLog("ERR", "Central", "connect err: ${e.message}"); null }
-        if (link.gatt == null) { clientLinks.remove(addr); return }
+        if (link.gatt == null) { clientLinks.remove(addr); if (tag != null && tagToAddr[tag] == addr) tagToAddr.remove(tag); return }
         postSession(CONNECT_TIMEOUT_MS) {
             if (clientLinks[addr] === link && !link.ready) {
                 emitLog("WARN", "Central", "connect timeout ${addr.takeLast(5)}")
@@ -556,6 +642,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
 
     private fun dropClient(link: Link) {
         if (clientLinks[link.addr] === link) clientLinks.remove(link.addr)
+        link.tag?.let { if (tagToAddr[it] == link.addr) tagToAddr.remove(it) }
         ctrlUntil.remove(link.key); link.q.clear()
         try { link.gatt?.disconnect() } catch (_: Exception) {}
         try { link.gatt?.close() } catch (_: Exception) {}
@@ -569,9 +656,10 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, ns: Int) = onBle {
             if (ns == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 if (!live(g)) return@onBle
-                emitLog("BLE", "Central", "connected ${link.addr.takeLast(5)}")
+                emitLog("BLE", "Central", "connected ${link.addr.takeLast(5)}${if (codedPhy) " req Coded ${optName(codedOption)}" else ""}")
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                 requestCodedPhy(g, null)
+                if (Build.VERSION.SDK_INT >= 26) try { g.readPhy() } catch (_: Exception) {}
                 if (!g.requestMtu(REQ_MTU)) g.discoverServices()
             } else {
                 emitLog("BLE", "Central", "disconnected ${link.addr.takeLast(5)} status=$status")
@@ -586,6 +674,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         }
         override fun onPhyUpdate(g: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) = onBle {
             emitLog("BLE", "PHY", "cli ${link.addr.takeLast(5)} tx=${phyName(txPhy)} rx=${phyName(rxPhy)} st=$status")
+        }
+        override fun onPhyRead(g: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) = onBle {
+            emitLog("BLE", "PHY", "cli read ${link.addr.takeLast(5)} tx=${phyName(txPhy)} rx=${phyName(rxPhy)} st=$status")
         }
         @Suppress("DEPRECATION")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = onBle {
@@ -763,7 +854,12 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         if (!adapter.isEnabled) throw IllegalStateException("Bluetooth is off")
         btAdapter = adapter; shouldAdvertise = advertise
         codedPhy = Build.VERSION.SDK_INT >= 26 && adapter.isLeCodedPhySupported
-        emitLog("BLE", "Node", "start $name adv=$advertise scan=$discover codedPhy=$codedPhy")
+        codedOption = desiredCodedOption()
+        nodeTag = newPid()
+        tagToAddr.clear()
+        val extAdv = Build.VERSION.SDK_INT >= 26 && adapter.isLeExtendedAdvertisingSupported
+        emitLog("BLE", "Node", "start $name adv=$advertise scan=$discover codedPhy=$codedPhy extAdv=$extAdv" +
+            (if (codedPhy) " coded=${optName(codedOption)}" else ""))
 
         val server = mgr.openGattServer(reactCtx, gattServerCb) ?: throw IllegalStateException("openGattServer failed")
         gattServer = server
@@ -777,8 +873,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
 
         if (discover) {
             scanner = adapter.bluetoothLeScanner
-            val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES).setReportDelay(0).build()
+            val sb = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES).setReportDelay(0)
+            if (Build.VERSION.SDK_INT >= 26 && codedPhy) {
+                // Non-legacy scan reports both legacy 1M and extended (Coded) advertisements.
+                sb.setLegacy(false).setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
+            }
+            val settings = sb.build()
             scanner?.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()), settings, scanCb)
         }
 
@@ -798,7 +899,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private fun tearDownBle() {
         bleHandler.removeCallbacksAndMessages(session)
         session = Any()
+        stopCodedAdvertising()
         try { advertiser?.stopAdvertising(advCb) } catch (_: Exception) {}; advertiser = null
+        tagToAddr.clear()
         try { scanner?.stopScan(scanCb) } catch (_: Exception) {}; scanner = null
         for (l in clientLinks.values.toList()) dropClient(l)
         clientLinks.clear()
@@ -844,7 +947,10 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     @ReactMethod
     fun setActiveMeshChannel(ch: String, tx: Boolean, p: Promise) {
         activeChannel = ch; micLive = tx
-        if (!tx) bleHandler.post { ctrlUntil.clear() }
+        bleHandler.post {
+            if (!tx) ctrlUntil.clear()
+            updateCodedOption(if (ch.isEmpty()) "relay-only" else "channel '$ch'")
+        }
         p.resolve(true)
     }
 
