@@ -35,14 +35,6 @@ export async function requestMeshPermissions(): Promise<boolean> {
         PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
       );
     }
-    if (
-      Number(Platform.Version) >= 33 &&
-      (PermissionsAndroid.PERMISSIONS as Record<string, string>).NEARBY_WIFI_DEVICES
-    ) {
-      permissions.push(
-        (PermissionsAndroid.PERMISSIONS as Record<string, string>).NEARBY_WIFI_DEVICES,
-      );
-    }
     const granted = await PermissionsAndroid.requestMultiple(
       permissions as Parameters<typeof PermissionsAndroid.requestMultiple>[0],
     );

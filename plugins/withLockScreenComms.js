@@ -5,7 +5,7 @@ const { withAndroidManifest, withMainApplication, withXcodeProject } = require('
 function withLockScreenComms(config) {
   config = withAndroidManifest(config, (mod) => {
     const manifest = mod.modResults.manifest;
-    const app = manifest.application && manifest.application[0];
+    const app = manifest.application && manifest.application;
     if (app) {
       app.service = app.service || [];
       if (!app.service.some((s) => s.$ && s.$['android:name'] === 'app.notifee.core.ForegroundService')) {
