@@ -2,7 +2,8 @@ import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
-import { Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, ImageBackground } from 'react-native';
+import { Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, ImageBackground, Modal, FlatList, Platform, Share } from 'react-native';
+import { meshLogger, LogEntry } from '../mesh/meshDebugLogger';
 const workbandBg = require('../assets/workband_bg.png');
 import { useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
 import { VadControls } from '../components/VadControls';
@@ -37,6 +38,13 @@ export const HomeScreen: React.FC = () => {
   const [isMiniMode, setIsMiniMode] = useState(false);
   const [serverRooms, setServerRooms] = useState<ServerRoom[]>([]);
   const isFetchingRef = useRef(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [diagLogs, setDiagLogs] = useState<LogEntry[]>([]);
+
+  useEffect(() => {
+    const unsub = meshLogger.subscribe((logs) => setDiagLogs(logs));
+    return () => unsub();
+  }, []);
 
   const {
     channels,
@@ -312,6 +320,20 @@ export const HomeScreen: React.FC = () => {
   >
     <Text style={{ color: '#FCA5A5', fontSize: 12, fontWeight: '700' }}>Exit</Text>
   </TouchableOpacity>
+  <TouchableOpacity
+    onPress={() => setShowDiagnostics(true)}
+    accessibilityLabel="Open Mesh Diagnostics"
+    style={{
+      backgroundColor: '#1A1D26',
+      borderWidth: 1,
+      borderColor: '#2A2E3A',
+      paddingHorizontal: 7,
+      paddingVertical: 8,
+      borderRadius: 10,
+    }}
+  >
+    <Text style={{ color: '#3D4455', fontSize: 13, fontWeight: '700' }}>⋮</Text>
+  </TouchableOpacity>
 </View>
 </View>
 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -561,6 +583,69 @@ export const HomeScreen: React.FC = () => {
 
       </ScrollView>
     </SafeAreaView>
+
+    <Modal
+      visible={showDiagnostics}
+      animationType="slide"
+      presentationStyle="pageSheet"
+      onRequestClose={() => setShowDiagnostics(false)}
+    >
+      <SafeAreaView style={{ flex: 1, backgroundColor: '#0d1117' }}>
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: '#21262d' }}>
+          <Text style={{ color: '#58a6ff', fontWeight: '700', fontSize: 14 }}>
+            Mesh Diagnostics
+          </Text>
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <TouchableOpacity
+              onPress={() => Share.share({ message: meshLogger.exportText() }).catch(() => {})}
+              style={{ backgroundColor: '#21262d', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, borderWidth: 1, borderColor: '#30363d' }}
+            >
+              <Text style={{ color: '#c9d1d9', fontSize: 12 }}>Share</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => meshLogger.clear()}
+              style={{ backgroundColor: '#21262d', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, borderWidth: 1, borderColor: '#30363d' }}
+            >
+              <Text style={{ color: '#c9d1d9', fontSize: 12 }}>Clear</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => setShowDiagnostics(false)}
+              style={{ backgroundColor: '#21262d', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, borderWidth: 1, borderColor: '#30363d' }}
+            >
+              <Text style={{ color: '#f85149', fontSize: 12, fontWeight: '700' }}>✕</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+        <View style={{ paddingHorizontal: 14, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: '#21262d' }}>
+          <Text style={{ color: '#8b949e', fontSize: 11 }}>
+            Mode: {meshState.activeMode.toUpperCase()} · Override: {meshState.manualOverride} · Peers: {meshState.peers.length} · {Platform.OS.toUpperCase()}
+          </Text>
+          <Text style={{ color: '#8b949e', fontSize: 10, marginTop: 1 }} numberOfLines={1}>
+            {meshState.statusText}
+          </Text>
+        </View>
+        <FlatList
+          data={diagLogs}
+          keyExtractor={(item) => item.id}
+          style={{ flex: 1, paddingHorizontal: 10, paddingTop: 4 }}
+          renderItem={({ item }) => {
+            let color = '#8b949e';
+            if (item.level === 'ERR') color = '#f85149';
+            else if (item.level === 'BLE') color = '#79c0ff';
+            else if (item.level === 'PKT') color = '#56d364';
+            else if (item.level === 'WARN') color = '#e3b341';
+            return (
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginVertical: 1 }}>
+                <Text style={{ color: '#484f58', fontSize: 10, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', marginRight: 4 }}>{item.timestamp}</Text>
+                <Text style={{ color, fontSize: 10, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', fontWeight: 'bold', marginRight: 4 }}>[{item.level}][{item.tag}]</Text>
+                <Text style={{ color, fontSize: 10, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', flex: 1 }}>{item.message}</Text>
+              </View>
+            );
+          }}
+        />
+      </SafeAreaView>
+    </Modal>
+
     </AnimatedWorkBandBg>
   );
 };
