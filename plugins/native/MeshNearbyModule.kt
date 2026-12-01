@@ -39,7 +39,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         const val SAMPLE_RATE    = 8000
         const val CAPTURE_RATE   = 16000
         const val FRAME_SAMPLES  = 160          // 20 ms @ 8 kHz -> 3 + 80 bytes ADPCM
-        const val MAX_TTL: Byte  = 5
+        const val MAX_TTL: Byte  = 8
         const val PEER_TTL_MS    = 12_000L
         const val HELLO_MS       = 2_500L
         const val CTRL_GAP_MS    = 100L         // hello/control de-dup window (voice bypasses, like iOS FIX 4)
