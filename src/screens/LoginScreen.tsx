@@ -129,7 +129,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLog
     async (creds: SavedCredentials) => {
       try {
         const result = await LocalAuthentication.authenticateAsync({
-          promptMessage: `Unlock WorkBand (@${creds.username})`,
+          promptMessage: `Unlock ProxChat (@${creds.username})`,
           fallbackLabel: 'Use Quick PIN',
           cancelLabel: 'Cancel',
         });
@@ -252,7 +252,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLog
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 14, marginBottom: 22 }}>
               <VoiceLogo size={46} />
               <View style={{ flex: 1 }}>
-                <Text style={{ color: '#FFFFFF', fontSize: 24, fontWeight: '700' }}>WorkBand</Text>
+                <Text style={{ color: '#FFFFFF', fontSize: 24, fontWeight: '700' }}>ProxChat</Text>
                 <Text style={{ color: '#9CA3AF', fontSize: 13, marginTop: 2 }}>Sign in once • Offline & Daily Biometric / PIN ready</Text>
               </View>
             </View>

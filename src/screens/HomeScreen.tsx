@@ -261,7 +261,7 @@ export const HomeScreen: React.FC = () => {
                   ellipsizeMode="tail"
                   style={{ color: '#FFFFFF', fontSize: 19, fontWeight: '700' }}
                 >
-                  WorkBand
+                  ProxChat
                 </Text>
                 <Text
                   numberOfLines={1}

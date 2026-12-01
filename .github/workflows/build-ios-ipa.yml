@@ -1,5 +1,7 @@
 name: Build Standalone iOS IPA
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -45,15 +47,15 @@ jobs:
             ONLY_ACTIVE_ARCH=NO \
             build
 
-      - name: Package WorkBand.ipa
+      - name: Package ProxChat.ipa
         run: |
           mkdir -p Payload
           APP_PATH=$(find ios/build/Build/Products/Release-iphoneos -name "*.app" | head -n 1)
           cp -r "$APP_PATH" Payload/
-          zip -qry WorkBand.ipa Payload
+          zip -qry ProxChat.ipa Payload
 
-      - name: Upload WorkBand.ipa Artifact
+      - name: Upload ProxChat.ipa Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WorkBand-iOS-IPA
-          path: WorkBand.ipa
+          name: ProxChat-iOS-IPA
+          path: ProxChat.ipa
