@@ -11,7 +11,12 @@
                                                                      ],
                                                "ITSAppUsesNonExemptEncryption":  false,
                                                "NSBluetoothAlwaysUsageDescription":  "WorkBand uses Bluetooth Low Energy to discover nearby mesh gateways and relay voice channels.",
-                                               "NSBluetoothPeripheralUsageDescription":  "WorkBand uses Bluetooth Low Energy to advertise mesh gateway and peer presence."
+                                               "NSBluetoothPeripheralUsageDescription":  "WorkBand uses Bluetooth Low Energy to advertise mesh gateway and peer presence.",
+                                               "NSLocalNetworkUsageDescription":  "WorkBand connects directly to nearby iPhones over peer-to-peer Wi-Fi to extend mesh voice range.",
+                                               "NSBonjourServices":  [
+                                                                         "_workband-mesh._tcp",
+                                                                         "_workband-mesh._udp"
+                                                                     ]
                                            },
                              "bundleIdentifier":  "com.xproximity.client",
                              "entitlements":  {
