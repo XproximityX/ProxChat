@@ -649,30 +649,40 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let isVoice = (bytes.first == 0x02)
     let isUpstreamVoice = isVoice && !endpointName.hasPrefix("GW:") && !myBestParent.isEmpty
 
-    // Upstream voice: one copy toward the parent (MC first, then whichever BLE role links us to it).
-    // If it came *from* the parent, or no usable link to the parent exists, flood instead of dropping it.
+    // Track which target received the upstream send so we skip it in the fan-out below,
+    // preventing a duplicate send to the same parent peer.
+    var upstreamMcSent: String? = nil
+    var upstreamBleId: UUID? = nil
+
+    // Upstream voice: send one copy toward the parent for GW routing, then fall through to
+    // also deliver locally to all direct neighbors.  Returning early here caused adjacent
+    // iOS peers connected via MC to never receive voice when the transmitter had a GW parent.
     if isUpstreamVoice, let p = peers[myBestParent], (now - p.ts) < 12.0 {
       var mcTarget: String? = mcConnected.contains(myBestParent) ? myBestParent : nil
       if mcTarget == nil, let hop = p.lastHopMc, mcConnected.contains(hop) { mcTarget = hop }
       if let m = mcTarget {
-        if m != excludeMc { sendMc(m, packet: packet, reliable: false); return }
+        if m != excludeMc { sendMc(m, packet: packet, reliable: false); upstreamMcSent = m }
       } else if let bid = p.bleId, bid != excludeId {
         if let periph = discoveredPeripherals[bid], periph.state == .connected, peripheralChars[bid] != nil {
-          sendBleToId(bid.uuidString, packet: packet, targetPeriph: periph); return
-        }
-        if let c = subscribedCentrals.first(where: { $0.identifier == bid }) {
-          sendBleToId(bid.uuidString, packet: packet, targetCentral: c); return
+          sendBleToId(bid.uuidString, packet: packet, targetPeriph: periph); upstreamBleId = bid
+        } else if let c = subscribedCentrals.first(where: { $0.identifier == bid }) {
+          sendBleToId(bid.uuidString, packet: packet, targetCentral: c); upstreamBleId = bid
         }
       }
     }
 
-    // MC fan-out (iOS peers). Voice unreliable for latency, hello/control reliable.
-    for name in mcConnected where name != excludeMc { sendMc(name, packet: packet, reliable: !isVoice) }
+    // MC fan-out to all other iOS peers (unreliable for voice, reliable for control).
+    // Skip the peer that already received the upstream copy to avoid a duplicate send.
+    for name in mcConnected where name != excludeMc && name != upstreamMcSent {
+      sendMc(name, packet: packet, reliable: !isVoice)
+    }
 
     // BLE: skip voice to iOS peers already served by MC; hellos still go over BLE so the
     // BLE fallback (lock screen / background) stays warm. Android peers are never on MC.
+    // Also skip the BLE peer that received the upstream copy (upstreamBleId).
     var skipBle = Set<UUID>()
     if isVoice { for name in mcConnected { if let p = peers[name] { skipBle.formUnion(p.directBleIds) } } }
+    if let sent = upstreamBleId { skipBle.insert(sent) }
 
     var sentIds = Set<UUID>()
     for (_, p) in peers where (now - p.ts) < 12.0 {
