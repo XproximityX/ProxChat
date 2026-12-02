@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { NativeEventEmitter, NativeModules } from 'react-native';
+import { NativeEventEmitter, NativeModules, Platform } from 'react-native';
 import {
   checkServerReachability,
   MeshMode,
@@ -9,6 +9,7 @@ import {
   startAuthGatewayProxy,
 } from './MeshRelayManager';
 import { meshLogger } from './meshDebugLogger';
+import { holdAudioSession, releaseAudioSession } from '../services/audioSession';
 
 const { MeshNearbyModule } = NativeModules;
 
@@ -100,16 +101,46 @@ export function useMeshRelay(
       timer = setTimeout(probe, failures === 1 ? 300 : 2000);
     };
     probe();
+    // Android pauses JS timers while another screen (the Wi-Fi settings, say) is in front, so the probe alone
+    // would leave us a GW: without WAN. Native events still arrive.
+    const network =
+      Platform.OS === 'android' && MeshNearbyModule
+        ? new NativeEventEmitter(MeshNearbyModule).addListener('MeshNetworkChanged', async (evt: { online?: boolean }) => {
+            const ok = evt?.online === true && (await checkServerReachability(serverIp));
+            // A new network may need a moment: let the regular probes judge a failure.
+            if (cancelled || (evt?.online === true && !ok)) return;
+            meshLogger.info('Network', ok ? 'Back online' : 'No network left');
+            failures = ok ? 0 : 2;
+            setIsServerReachable(ok);
+            setStableReachable(ok);
+          })
+        : null;
     return () => {
       cancelled = true;
+      network?.remove();
       if (timer) clearTimeout(timer);
     };
   }, [serverIp]);
 
+  // A GW: node without WAN attracts upstream voice that leads nowhere, so a manual gateway also waits as P2P.
   const gatewayEnabled =
-    canBeGateway && (manualOverride === 'gateway' || (manualOverride === 'auto' && stableReachable));
+    canBeGateway && stableReachable && (manualOverride === 'gateway' || manualOverride === 'auto');
   const offlineP2pEnabled =
     manualOverride === 'offline_p2p' || (manualOverride !== 'off' && !gatewayEnabled);
+
+  // Losing the WAN often means a radio was switched off: renew BLE advertising and scanning, whatever our role.
+  useEffect(() => {
+    if (Platform.OS !== 'android' || stableReachable) return;
+    MeshNearbyModule?.restartMeshRadio?.().catch(() => {});
+  }, [stableReachable]);
+
+  // iOS suspends a backgrounded app that has no active audio session, and LiveKit only keeps one while online.
+  const meshOn = manualOverride !== 'off';
+  useEffect(() => {
+    if (Platform.OS !== 'ios' || !meshOn) return;
+    holdAudioSession('mesh');
+    return () => { releaseAudioSession('mesh'); };
+  }, [meshOn]);
 
   useEffect(() => {
     if (!MeshNearbyModule) return;
@@ -126,7 +157,7 @@ export function useMeshRelay(
     // Cancel first: a pending switch must not fire after the state has already flipped back.
     if (restartDebounceRef.current) clearTimeout(restartDebounceRef.current);
     if (endpointName === activeNodeNameRef.current) return;
-    restartDebounceRef.current = setTimeout(async () => {
+    const start = async () => {
       if (endpointName === activeNodeNameRef.current) return;
       activeNodeNameRef.current = endpointName;
       meshLogger.info('MeshRelay', `Starting node ${endpointName}`);
@@ -140,7 +171,10 @@ export function useMeshRelay(
         activeNodeNameRef.current = '';
         meshLogger.err('MeshRelay', `start err: ${e?.message || String(e)}`);
       }
-    }, 450);
+    };
+    // GW -> P2P on Android must not depend on a timer (see MeshNetworkChanged).
+    if (Platform.OS === 'android' && !gatewayEnabled && activeNodeNameRef.current.startsWith('GW:')) start();
+    else restartDebounceRef.current = setTimeout(start, 450);
   }, [manualOverride, gatewayEnabled, offlineP2pEnabled, stableReachable, username]);
 
   useEffect(() => {
@@ -197,15 +231,15 @@ export function useMeshRelay(
   const suffix = peers.length > 0 ? ` - ${peers.length} hop-peer(s)` : '';
   if (manualOverride === 'off') {
     statusText = 'BLE Mesh Off (Long-Press)';
-  } else if (gatewayEnabled && stableReachable) {
+  } else if (gatewayEnabled) {
     activeMode = 'gateway';
     statusText = `BLE Gateway [${tag}] (${username})${suffix || ' - Ready to bridge'}`;
-  } else if (offlineP2pEnabled) {
-    activeMode = 'offline_p2p';
-    statusText = `BLE Multi-Hop P2P [${tag}]${suffix || ' - Scanning BLE'}`;
-  } else {
+  } else if (manualOverride === 'gateway' && canBeGateway) {
     activeMode = 'relay_client';
     statusText = 'Gateway Waiting - BLE Mesh Active';
+  } else {
+    activeMode = 'offline_p2p';
+    statusText = `BLE Multi-Hop P2P [${tag}]${suffix || ' - Scanning BLE'}`;
   }
 
   useEffect(() => {

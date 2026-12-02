@@ -27,8 +27,33 @@ export function installIosAudioPolicy(route: AudioRoute): void {
   });
 }
 
+let currentRoute: AudioRoute = 'speaker';
+const holders = new Set<'channels' | 'mesh'>();
+
+/**
+ * Keeps the audio session active until every holder has released it. On iOS the mesh holds it as long as it is on,
+ * also with no LiveKit room at all: without an active session iOS suspends the app soon after it is backgrounded.
+ */
+export async function holdAudioSession(holder: 'channels' | 'mesh'): Promise<void> {
+  const active = holders.size > 0;
+  holders.add(holder);
+  if (active) return;
+  await applyAudioRoute(currentRoute);
+  try {
+    await AudioSession.startAudioSession();
+  } catch {
+    holders.delete(holder);
+  }
+}
+
+export async function releaseAudioSession(holder: 'channels' | 'mesh'): Promise<void> {
+  if (!holders.delete(holder) || holders.size > 0) return;
+  await AudioSession.stopAudioSession().catch(() => {});
+}
+
 /** Call when a session starts or the user changes route, never on mute/unmute: it restarts the audio route. */
 export async function applyAudioRoute(route: AudioRoute): Promise<void> {
+  currentRoute = route;
   try {
     if (Platform.OS === 'ios') {
       installIosAudioPolicy(route);

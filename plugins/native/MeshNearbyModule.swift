@@ -178,6 +178,8 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
   private var peripheralChars: [UUID: CBCharacteristic] = [:]
   private var peripheralRssi: [UUID: Int] = [:]
+  /// Android node tag (manufacturer data) -> peripheral we linked through.
+  private var tagPeripheral: [Data: UUID] = [:]
   private var peers: [String: PeerInfo] = [:]
   private var seenIds = Set<UInt32>(); private var seenOrder: [UInt32] = []
   private let bleQueue = DispatchQueue(label: "workband.ble.mesh")
@@ -472,14 +474,17 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let permitted = AVAudioSession.sharedInstance().recordPermission == .granted
     let wantInput = permitted && !webRtcOwnsMic && ((demand && graceOver) || keepWarm)
 
-    guard wantInput || recentRx else { stopEngine(); return }
+    // The engine keeps playing silence while the node is on, whether or not a LiveKit room exists. An active session
+    // alone does not count as background audio: with the mic muted and nobody talking iOS suspended the app and
+    // later killed it. It must already run when the app goes to the background.
     if let eng = engine {
       let stalled = engineHasInput && now - max(tapAt, engineStartedAt) > 2.0
       if eng.isRunning && engineHasInput == wantInput && !stalled { pumpPlayback(); return }
       emitLog("BLE", "Audio", "engine rebuild running=\(eng.isRunning) input=\(engineHasInput)->\(wantInput) stalled=\(stalled)")
       stopEngine()
     }
-    guard now - lastEngineFailAt > 1.0 else { return }
+    // Nothing to hear or send (a phone call may own the hardware): retry at leisure.
+    guard now - lastEngineFailAt > (wantInput || recentRx ? 1.0 : 5.0) else { return }
     startEngine(withInput: wantInput)
     pumpPlayback()
   }
@@ -489,7 +494,13 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     // rewriting it here forced a route change mid-call and overrode the earpiece/Bluetooth choice.
     let session = AVAudioSession.sharedInstance()
     do {
-      if session.category != .playAndRecord {
+      if session.category == .playAndRecord {
+        // Without mixWithOthers a backgrounded app may not reactivate its session after an interruption.
+        if !session.categoryOptions.contains(.mixWithOthers) {
+          try session.setCategory(.playAndRecord, mode: session.mode,
+                                  options: session.categoryOptions.union([.mixWithOthers, .allowBluetooth]))
+        }
+      } else {
         try session.setCategory(.playAndRecord, mode: .videoChat,
                                 options: [.mixWithOthers, .allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
       }
@@ -852,6 +863,14 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
     peripheralRssi[peripheral.identifier] = RSSI.intValue
     if discoveredPeripherals[peripheral.identifier] == nil {
+      // Android changes its radio address when it restarts advertising: do not link to the same phone twice.
+      if let mfg = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
+         mfg.count >= 6, mfg.prefix(2) == Data([0xFF, 0xFF]) {
+        let tag = Data(mfg.dropFirst(2).prefix(4))
+        if let other = tagPeripheral[tag], discoveredPeripherals[other]?.state == .connected { return }
+        if tagPeripheral.count > 64 { tagPeripheral.removeAll() }
+        tagPeripheral[tag] = peripheral.identifier
+      }
       emitLog("BLE", "Central", "discovered \(peripheral.identifier.uuidString.prefix(8)) rssi=\(RSSI)")
       discoveredPeripherals[peripheral.identifier] = peripheral; peripheral.delegate = self
       central.connect(peripheral, options: nil)
@@ -1049,7 +1068,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       self.stopMultipeer()
       self.central?.stopScan()
       for (_, p) in self.discoveredPeripherals { self.central?.cancelPeripheralConnection(p) }
-      self.discoveredPeripherals.removeAll(); self.peripheralChars.removeAll()
+      self.discoveredPeripherals.removeAll(); self.peripheralChars.removeAll(); self.tagPeripheral.removeAll()
       self.inFlightUntil.removeAll(); self.txQueues.removeAll(); self.taps.removeAll()
       self.peripheralMgr?.stopAdvertising(); self.peripheralMgr?.removeAllServices()
       self.subscribedCentrals.removeAll(); self.refreshLinks()

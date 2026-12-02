@@ -1,10 +1,9 @@
 ﻿import { useState, useCallback, useEffect, useRef } from 'react';
 import { Alert, AppState, NativeEventEmitter, NativeModules, PermissionsAndroid, Platform } from 'react-native';
-import { AudioSession } from '@livekit/react-native';
 import { DisconnectReason, RemoteAudioTrack, Room, RoomEvent, Track } from 'livekit-client';
 import { ChannelState } from '../types/channel';
 import { API_BASE_URL, LIVEKIT_WS_URL } from '../config/serverEndpoints';
-import { applyAudioRoute, AudioRoute } from '../services/audioSession';
+import { applyAudioRoute, AudioRoute, holdAudioSession, releaseAudioSession } from '../services/audioSession';
 import { LOCAL_TOKENS, MAX_CUSTOM_CHANNELS, Tier, isFreeChannel } from '../types/session';
 import { displayIdentity } from '../utils/participants';
 
@@ -84,7 +83,6 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   const micSyncing = useRef<Set<Room>>(new Set());
   const micDirty = useRef<Set<Room>>(new Set());
   const holdUntil = useRef<number>(0);
-  const audioSessionStartedRef = useRef<boolean>(false);
   const configRef = useRef(config);
   configRef.current = config;
 
@@ -103,16 +101,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
 
   const isRoomLive = useCallback((name: string) => rooms.current.get(name)?.state === 'connected', []);
 
-  const ensureAudioSession = useCallback(async () => {
-    if (audioSessionStartedRef.current) return;
-    audioSessionStartedRef.current = true;
-    await applyAudioRoute(audioRouteRef.current);
-    try {
-      await AudioSession.startAudioSession();
-    } catch {
-      audioSessionStartedRef.current = false;
-    }
-  }, []);
+  const ensureAudioSession = useCallback(() => holdAudioSession('channels'), []);
 
   const toggleAudioRoute = useCallback(async () => {
     const next: AudioRoute = audioRouteRef.current === 'speaker' ? 'earpiece' : 'speaker';
@@ -304,10 +293,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
         return next;
       });
       await room?.disconnect().catch(() => {});
-      if (memberships.current.size === 0 && audioSessionStartedRef.current) {
-        audioSessionStartedRef.current = false;
-        await AudioSession.stopAudioSession().catch(() => {});
-      }
+      if (memberships.current.size === 0) await releaseAudioSession('channels');
     },
     [updateChannels]
   );
@@ -547,7 +533,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       rooms.current.clear();
       remoteSpeakers.current.clear();
       open.forEach(r => r.disconnect().catch(() => {}));
-      AudioSession.stopAudioSession().catch(() => {});
+      releaseAudioSession('channels');
     },
     []
   );

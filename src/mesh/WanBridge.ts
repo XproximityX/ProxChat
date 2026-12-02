@@ -25,6 +25,9 @@ const ASK_TRIES = 4;
 const PING_MS = 12000;
 const PROXY_SILENCE_MS = 40000;
 const AVOID_MS = 60000;
+/** A carrier that did not answer may only have missed our packets, and is often the only one in range. */
+const AVOID_SILENT_MS = 15000;
+const AUTH_RETRY_MS = 5000;
 const MAX_PROXIES = 3;
 const MAX_VOICE_PAYLOAD = 1200;
 const PROXY_PREFIX = 'proxy-';
@@ -84,7 +87,6 @@ export interface BridgeDeps {
 
 interface PeerStatus {
   name: string;
-  raw: string;
   tier: Tier;
   wan: boolean;
   needsWanProxy: boolean;
@@ -126,6 +128,17 @@ const toText = (bytes: Uint8Array) => {
   let out = '';
   for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
   return out;
+};
+
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+/** Sender (ASCII names) of the first voice packet in a base64 tap batch: [len] + 8 header bytes + [sLen] + sender. */
+const talkerOf = (data: string): string => {
+  const bytes: number[] = [];
+  for (let i = 0; i + 3 < data.length && bytes.length < 34; i += 4) {
+    const [a, b, c, d] = [0, 1, 2, 3].map((k) => Math.max(0, B64.indexOf(data[i + k])));
+    bytes.push((a << 2) | (b >> 4), ((b & 15) << 4) | (c >> 2), ((c & 3) << 6) | d);
+  }
+  return bare(String.fromCharCode(...bytes.slice(10, 10 + Math.min(24, bytes[9] ?? 0))));
 };
 
 export class WanBridge {
@@ -222,7 +235,6 @@ export class WanBridge {
         if (!this.statuses.has(norm(name))) this.avoid.delete(norm(name)); // back in range: worth another try
         this.statuses.set(norm(name), {
           name,
-          raw: sender,
           tier: msg.tier === 'free' || msg.tier === 'pro' ? msg.tier : 'relay',
           wan: msg.wan === true,
           needsWanProxy: msg.needsWanProxy === true,
@@ -289,11 +301,10 @@ export class WanBridge {
     for (const name of this.bridgedChannels()) {
       if (sameName(evt.channel, name)) this.publish(this.deps.getRoom(name), TOPIC_UP, evt.data, false);
     }
-    for (const p of this.proxies.values()) {
-      if (sameName(evt.channel, p.channel) && matchesWire(evt.sender, bare(evt.sender), p.t2)) {
-        this.publish(p.room, TOPIC_UP, evt.data, false);
-      }
-    }
+    // Anyone on a carried channel goes out once: through their own proxy if they have one, else through any.
+    const carriers = Array.from(this.proxies.values()).filter((p) => isLive(p.room) && sameName(evt.channel, p.channel));
+    const via = carriers.find((p) => matchesWire(evt.sender, bare(evt.sender), p.t2)) ?? carriers[0];
+    if (via) this.publish(via.room, TOPIC_UP, evt.data, false);
   }
 
   /** Data packets from one of our own LiveKit channels. */
@@ -307,9 +318,13 @@ export class WanBridge {
     if ((topic !== TOPIC_DOWN && topic !== TOPIC_UP) || payload.length > MAX_VOICE_PAYLOAD) return;
     // TOPIC_DOWN talkers are already audible through their LiveKit track: relay them, never play them.
     const flood = this.bridgedChannels().some((b) => norm(b) === norm(channel));
-    this.deps.native.injectWanVoice(toText(payload), channel, topic === TOPIC_UP, flood);
+    const data = toText(payload);
+    this.deps.native.injectWanVoice(data, channel, topic === TOPIC_UP, flood);
     if (topic === TOPIC_UP && identity && norm(identity).startsWith(PROXY_PREFIX)) {
-      this.deps.onMeshSpeaker(channel, identity.slice(PROXY_PREFIX.length));
+      // A proxy also carries its owner's neighbours on the same channel.
+      const owner = identity.slice(PROXY_PREFIX.length);
+      const talker = talkerOf(data);
+      this.deps.onMeshSpeaker(channel, !talker || matchesWire(`P2P:${talker}`, talker, owner) ? owner : talker);
     }
   }
 
@@ -362,28 +377,31 @@ export class WanBridge {
     const cur = this.request;
     if (cur) {
       if (cur.on) {
-        if (now - cur.heardAt > PROXY_SILENCE_MS || !this.statuses.get(norm(cur.carrier))?.wan) {
+        // Missing STATUS is not a reason to leave: a carrier with its screen off still answers our pings.
+        if (now - cur.heardAt > PROXY_SILENCE_MS || this.statuses.get(norm(cur.carrier))?.wan === false) {
           this.giveUp(now, cur.carrier);
         } else if (now - cur.sentAt > PING_MS) {
           cur.sentAt = now;
           this.deps.send({ type: 'PROXY_WAN_PING', reqId: cur.id, to: cur.carrier });
         }
       } else if (now - cur.sentAt > ASK_RETRY_MS) {
-        if (cur.tries >= ASK_TRIES) this.giveUp(now, cur.carrier);
+        if (cur.tries >= ASK_TRIES) this.giveUp(now, cur.carrier, AVOID_SILENT_MS);
         else this.ask(cur, now);
       }
       if (this.request) return;
     }
 
+    // First of all, and without waiting for a STATUS: no carrier can use a placeholder token.
+    if (LOCAL_TOKENS.includes(c.authToken)) {
+      if (c.peers.length === 0 && this.statuses.size === 0) return; // nobody to hear the login
+      this.askBlockedUntil = now + AUTH_RETRY_MS;
+      this.deps.onProxyAuthNeeded();
+      return;
+    }
     const candidates = Array.from(this.statuses.values())
       .filter((s) => s.wan && s.tier !== 'relay' && now >= (this.avoid.get(norm(s.name)) ?? 0))
       .sort((a, b) => (a.tier === b.tier ? (a.name < b.name ? -1 : 1) : a.tier === 'free' ? -1 : 1));
     if (candidates.length === 0) return;
-    if (LOCAL_TOKENS.includes(c.authToken)) {
-      this.askBlockedUntil = now + 15000;
-      this.deps.onProxyAuthNeeded();
-      return;
-    }
     const id = Math.random().toString(36).slice(2, 10);
     this.request = { id, carrier: candidates[0].name, channel: c.activeChannel, on: false, sentAt: 0, tries: 0, heardAt: now };
     this.ask(this.request, now);
@@ -403,8 +421,8 @@ export class WanBridge {
     });
   }
 
-  private giveUp(now: number, carrier: string) {
-    this.avoid.set(norm(carrier), now + AVOID_MS);
+  private giveUp(now: number, carrier: string, avoidMs = AVOID_MS) {
+    this.avoid.set(norm(carrier), now + avoidMs);
     this.request = null;
   }
 
@@ -464,9 +482,11 @@ export class WanBridge {
       const { room, username } = await this.deps.openProxy(msg.t2AuthToken, channel, String(msg.pin ?? ''), {
         onData: (payload, topic) => {
           if (this.proxies.get(key) !== p || (topic !== TOPIC_DOWN && topic !== TOPIC_UP)) return;
-          if (payload.length <= MAX_VOICE_PAYLOAD) {
-            this.deps.native.injectWanVoice(toText(payload), p.channel, false, true);
-          }
+          if (payload.length > MAX_VOICE_PAYLOAD) return;
+          // Silent on this phone, unless it is in the channel itself: the native duplicate cache keeps only the
+          // first copy of a packet, and that may be this one instead of the one from our own room.
+          const member = topic === TOPIC_UP && this.cfg.channels.some((name) => norm(name) === norm(p.channel));
+          this.deps.native.injectWanVoice(toText(payload), p.channel, member, true);
         },
         onClosed: () => {
           if (this.proxies.get(key) === p && p.room) this.closeProxy(key, 'LiveKit closed', true);
@@ -498,12 +518,17 @@ export class WanBridge {
       const s = this.statuses.get(key);
       if (!this.cfg.reachable) this.closeProxy(key, 'our WAN is gone', true);
       else if (!s) {
-        if (now - p.since > PEER_TTL_MS) this.closeProxy(key, 'out of BLE range', true);
-      } else if (s.raw.startsWith('GW:') || s.wan) this.closeProxy(key, 'has its own WAN', true);
-      // Ignore a status that predates the request.
-      else if (s.at > p.since && (!s.needsWanProxy || !sameName(s.activeChannel, p.channel))) {
-        this.closeProxy(key, 'no longer needed', true);
+        // Native hellos continue while the other phone's screen is off and its STATUS timer sleeps.
+        const near = this.cfg.peers.some(
+          (n) => n.role !== 'gateway' && matchesWire(n.name, bare(n.name), p.t2) && sameName(n.channel ?? '', p.channel),
+        );
+        if (!near && now - p.since > PEER_TTL_MS) this.closeProxy(key, 'out of BLE range', true);
       }
+      // Ignore a status that predates the request, and never judge by the GW: name: a phone that just lost WAN
+      // keeps it until its native role switch lands, which closed and reopened the proxy every second.
+      else if (s.at <= p.since) continue;
+      else if (s.wan) this.closeProxy(key, 'has its own WAN', true);
+      else if (!s.needsWanProxy || !sameName(s.activeChannel, p.channel)) this.closeProxy(key, 'no longer needed', true);
     }
   }
 

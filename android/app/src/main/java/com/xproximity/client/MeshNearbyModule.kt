@@ -3,10 +3,15 @@ package com.xproximity.client
 import android.annotation.SuppressLint
 import android.bluetooth.*
 import android.bluetooth.le.*
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.*
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.*
 import android.util.Base64
 import com.facebook.react.bridge.*
@@ -71,6 +76,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         const val TAP_BATCH      = 2            // 40 ms of voice per JS event: one event per frame floods the JS thread
         const val TAP_FLUSH_MS   = 60L
         const val MAX_VOICE_BODY = 128
+        const val RADIO_GAP_MS   = 8_000L       // Android blocks an app that starts more than 5 scans in 30 s
+        const val SCAN_MAX_MS    = 25 * 60_000L // and silently stops reporting for a scan older than 30 min
+        const val NET_LOST_MS    = 1_200L       // Wi-Fi -> mobile data leaves a short gap that is not an outage
         /** Manufacturer ID 0xFFFF (reserved for testing) carries a 4-byte per-session node tag in both
          *  the legacy 1M and the extended Coded advertisement, so a scanner that sees one Android node
          *  under two advertising-set addresses connects to it only once. iOS ignores this field. */
@@ -739,6 +747,93 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         } catch (e: Exception) { emitLog("WARN", "Periph", "Coded ext adv err: ${e.message} (1M legacy still active)") }
     }
 
+    private fun startScan() {
+        val sb = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES).setReportDelay(0)
+        if (Build.VERSION.SDK_INT >= 26 && codedPhy) {
+            // Non-legacy scan reports both legacy 1M and extended (Coded) advertisements.
+            sb.setLegacy(false).setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
+        }
+        scanner?.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()), sb.build(), scanCb)
+    }
+
+    // ───────────────────────────── Radio / network changes (bleHandler) ─────────────────────────────
+    private var radioAt = 0L; private var radioPending = false
+
+    /** Renews advertising and scanning, which some phones stall when Wi-Fi goes off. GATT links stay up, and the
+     *  unchanged node tag keeps peers from linking twice. Calls close together collapse into one restart. */
+    private fun restartRadio(why: String) {
+        if (!running || radioPending) return
+        radioPending = true
+        postSession(maxOf(300L, radioAt + RADIO_GAP_MS - SystemClock.uptimeMillis())) {
+            emitLog("BLE", "Node", "restart advertising + scan ($why)")
+            stopCodedAdvertising()
+            try { advertiser?.stopAdvertising(advCb) } catch (_: Exception) {}
+            try { scanner?.stopScan(scanCb) } catch (_: Exception) {}
+            postSession(250) {
+                radioPending = false; radioAt = SystemClock.uptimeMillis()
+                try { startScan() } catch (e: Exception) { emitLog("ERR", "Central", "scan restart err: ${e.message}") }
+                if (shouldAdvertise) startAdvertising()
+            }
+        }
+    }
+
+    private class NodeConfig(val name: String, val advertise: Boolean, val discover: Boolean)
+    /** Node to start once Bluetooth is back (airplane mode switches it off together with Wi-Fi and mobile data). */
+    private var resumeNode: NodeConfig? = null
+
+    private val btReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) {
+            when (i?.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)) {
+                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> if (running) {
+                    emitLog("WARN", "Node", "Bluetooth off, node paused")
+                    resumeNode = NodeConfig(endpointName, shouldAdvertise, scanner != null)
+                    stopInternal(); emitPeers()
+                }
+                BluetoothAdapter.STATE_ON -> resumeNode?.let { n ->
+                    emitLog("BLE", "Node", "Bluetooth on, resuming ${n.name}")
+                    try { startNode(n) } catch (_: Exception) {}
+                }
+            }
+        }
+    }
+
+    private var online = true; private var netSerial = 0; private var lastNetwork: Network? = null
+    private val netCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = onBle {
+            netSerial++
+            if (lastNetwork != null && lastNetwork != network) restartRadio("network changed")
+            lastNetwork = network
+            if (!online) { online = true; emitNetwork() }
+        }
+        override fun onLost(network: Network) = onBle {
+            val serial = ++netSerial
+            bleHandler.postDelayed({
+                if (serial == netSerial) { online = false; emitNetwork(); restartRadio("network lost") }
+            }, NET_LOST_MS)
+            Unit
+        }
+    }
+    private fun emitNetwork() {
+        val m = Arguments.createMap(); m.putBoolean("online", online); emit("MeshNetworkChanged", m)
+    }
+
+    private var watching = false
+    private fun watchSystem() {
+        if (watching) return
+        watching = true
+        try { reactCtx.registerReceiver(btReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), null, bleHandler) }
+        catch (e: Exception) { emitLog("WARN", "Node", "no Bluetooth state events: ${e.message}") }
+        try { (reactCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).registerDefaultNetworkCallback(netCallback) }
+        catch (e: Exception) { emitLog("WARN", "Node", "no network events: ${e.message}") }
+    }
+    private fun unwatchSystem() {
+        if (!watching) return
+        watching = false
+        try { reactCtx.unregisterReceiver(btReceiver) } catch (_: Exception) {}
+        try { (reactCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(netCallback) } catch (_: Exception) {}
+    }
+
     private fun stopCodedAdvertising() {
         if (!extAdvStarted || Build.VERSION.SDK_INT < 26) return
         extAdvStarted = false
@@ -1108,15 +1203,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
 
         if (discover) {
             scanner = adapter.bluetoothLeScanner
-            val sb = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES).setReportDelay(0)
-            if (Build.VERSION.SDK_INT >= 26 && codedPhy) {
-                // Non-legacy scan reports both legacy 1M and extended (Coded) advertisements.
-                sb.setLegacy(false).setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
-            }
-            val settings = sb.build()
-            scanner?.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()), settings, scanCb)
+            startScan()
         }
+        radioAt = SystemClock.uptimeMillis()
 
         val tick = object : Runnable {
             override fun run() {
@@ -1125,6 +1214,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 val now = SystemClock.uptimeMillis()
                 for (l in clientLinks.values.toList() + serverLinks.values.toList())
                     if (l.busy && now - l.busySince > LINK_BUSY_TIMEOUT_MS) { l.busy = false; pump(l) }
+                if (now - radioAt > SCAN_MAX_MS) restartRadio("scan age")
                 bleHandler.postAtTime(this, session, SystemClock.uptimeMillis() + HELLO_MS)
             }
         }
@@ -1133,7 +1223,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
 
     private fun tearDownBle() {
         bleHandler.removeCallbacksAndMessages(session)
-        session = Any()
+        session = Any(); radioPending = false
         stopCodedAdvertising()
         try { advertiser?.stopAdvertising(advCb) } catch (_: Exception) {}; advertiser = null
         tagToAddr.clear()
@@ -1156,10 +1246,32 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         peers.clear(); seenIds.clear(); seenOrder.clear()
     }
 
+    /** bleHandler. Throws if the radio cannot be used; the node then starts as soon as Bluetooth is switched on. */
+    private fun startNode(n: NodeConfig) {
+        if (running) stopInternal()
+        resumeNode = n
+        endpointName = n.name; previousName = ""
+        peers.clear(); seenIds.clear(); seenOrder.clear(); myBestParent = ""; myGwHops = 255
+        rxLock.withLock { streams.clear() }
+        running = true
+        val gen = ++generation
+        try {
+            setupBle(n.name, n.advertise, n.discover)
+            attachWebRtcMic()
+            startAudioThreads(gen)
+            resumeNode = null
+        } catch (e: Exception) {
+            emitLog("ERR", "Node", "start failed: ${e.message}")
+            stopInternal()
+            throw e
+        }
+    }
+
     // ───────────────────────────── React methods ─────────────────────────────
     @ReactMethod
     fun startMeshNode(name: String, advertise: Boolean, discover: Boolean, promise: Promise) {
         bleHandler.post {
+            watchSystem()
             if (running && name == endpointName) { promise.resolve(true); return@post }
             val sameUser = name.substringAfter(':') == endpointName.substringAfter(':')
             if (running && sameUser && advertise == shouldAdvertise && discover == (scanner != null)) {
@@ -1167,26 +1279,25 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 emitLog("BLE", "Node", "role switch $endpointName -> $name (links kept)")
                 previousName = endpointName; endpointName = name
                 peers.remove(wireName(name)); myBestParent = ""; myGwHops = 255
-                sendHelloNow(); emitPeers()
+                // Our name and role travel in hellos, not in the advertisement. Repeat it: a single unacknowledged
+                // hello, or one swallowed by the rate limit, left peers with the stale role for seconds.
+                ctrlUntil.clear(); sendHelloNow(); emitPeers()
+                for (d in longArrayOf(200, 700)) postSession(d) { ctrlUntil.clear(); sendHelloNow() }
+                restartRadio("role switch")
                 promise.resolve(true); return@post
             }
-            if (running) stopInternal()
-            endpointName = name; previousName = ""
-            peers.clear(); seenIds.clear(); seenOrder.clear(); myBestParent = ""; myGwHops = 255
-            rxLock.withLock { streams.clear() }
-            running = true
-            val gen = ++generation
             try {
-                setupBle(name, advertise, discover)
-                attachWebRtcMic()
-                startAudioThreads(gen)
+                startNode(NodeConfig(name, advertise, discover))
                 promise.resolve(true)
             } catch (e: Exception) {
-                emitLog("ERR", "Node", "start failed: ${e.message}")
-                stopInternal()
                 promise.reject("BLE_ERR", e.message ?: e.toString(), e)
             }
         }
+    }
+
+    @ReactMethod
+    fun restartMeshRadio(p: Promise) {
+        bleHandler.post { restartRadio("WAN lost"); p.resolve(true) }
     }
 
     @ReactMethod
@@ -1263,7 +1374,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     @ReactMethod
     fun stopMeshNode(p: Promise) {
         bleHandler.post {
-            micLive = false; loopbackActive = false
+            micLive = false; loopbackActive = false; resumeNode = null
             stopInternal()
             emitPeers()
             p.resolve(true)
@@ -1271,7 +1382,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     }
 
     override fun invalidate() {
-        bleHandler.post { stopInternal() }
+        bleHandler.post { resumeNode = null; unwatchSystem(); stopInternal() }
         bleThread.quitSafely()
         super.invalidate()
     }
