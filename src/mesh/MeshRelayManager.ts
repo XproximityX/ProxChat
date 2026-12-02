@@ -1,4 +1,5 @@
 import { PermissionsAndroid, Platform } from 'react-native';
+import { API_BASE_URL } from '../config/serverEndpoints';
 
 export type MeshMode = 'idle' | 'gateway' | 'relay_client' | 'offline_p2p';
 
@@ -48,13 +49,11 @@ export async function requestMeshPermissions(): Promise<boolean> {
   }
 }
 
-export async function checkServerReachability(serverIp: string): Promise<boolean> {
-  if (!serverIp) return false;
+export async function checkServerReachability(_serverIp: string): Promise<boolean> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3000);
   try {
-    const cleanHost = serverIp.replace(/^https?:\/\//, '').split(':')[0];
-    const res = await fetch(`http://${cleanHost}:3001/rooms?t=${Date.now()}`, {
+    const res = await fetch(`${API_BASE_URL}/rooms?t=${Date.now()}`, {
       method: 'GET',
       signal: controller.signal,
     });

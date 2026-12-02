@@ -3,6 +3,7 @@ import { Alert, NativeModules, PermissionsAndroid, Platform } from 'react-native
 import { AudioSession } from '@livekit/react-native';
 import { Room, RoomEvent, Track, createLocalAudioTrack, LocalAudioTrack } from 'livekit-client';
 import { ChannelState } from '../types/channel';
+import { API_BASE_URL, LIVEKIT_WS_URL } from '../config/serverEndpoints';
 
 interface HookProps {
   config: {
@@ -151,7 +152,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       if (!name || !user || !ip || !config.authToken || rooms.current.has(name) || offlineRooms.current.has(name)) return false;
 
       try {
-        const res = await fetch(`http://${ip}:3001/token`, {
+        const res = await fetch(`${API_BASE_URL}/token`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -202,7 +203,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
           remoteSpeakers.current.set(name, activeRemotes);
         });
 
-        await room.connect(`ws://${ip}:7880`, data.token);
+        await room.connect(LIVEKIT_WS_URL, data.token);
         rooms.current.set(name, room);
         remoteSpeakers.current.set(name, new Set());
 
@@ -306,7 +307,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       }
 
       if (pub?.trackSid) {
-        await fetch(`http://${config.serverIp}:3001/mute-track`, {
+        await fetch(`${API_BASE_URL}/mute-track`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

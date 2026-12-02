@@ -14,8 +14,8 @@ import * as SecureStore from 'expo-secure-store';
 import * as LocalAuthentication from 'expo-local-authentication';
 import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
 import { VoiceLogo } from '../components/VoiceLogo';
+import { PROXNODE_HOST, API_BASE_URL } from '../config/serverEndpoints';
 
-const SERVER_IP_KEY = 'voice_server_ip';
 const CREDS_STORE_KEY = 'voice_saved_credentials_v1';
 
 interface SavedCredentials {
@@ -28,7 +28,6 @@ interface SavedCredentials {
 }
 
 interface LoginScreenProps {
-  defaultServerIp: string;
   onLoginSuccess: (session: { serverIp: string; username: string; authToken: string }) => void;
 }
 
@@ -40,8 +39,7 @@ const getTodayKey = (): string => {
   return `${y}-${m}-${d}`;
 };
 
-export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLoginSuccess }) => {
-  const [serverIp, setServerIp] = useState(defaultServerIp);
+export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [quickPin, setQuickPin] = useState('');
@@ -59,7 +57,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLog
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 3000);
       try {
-        const res = await fetch(`http://${creds.serverIp}:3001/login`, {
+        const res = await fetch(`${API_BASE_URL}/login`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ username: creds.username, password: creds.password }),
@@ -83,7 +81,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLog
           lastUnlockedDate: updateDate ? getTodayKey() : creds.lastUnlockedDate,
         };
         await SecureStore.setItemAsync(CREDS_STORE_KEY, JSON.stringify(nextCreds)).catch(() => {});
-        await AsyncStorage.setItem(SERVER_IP_KEY, creds.serverIp).catch(() => {});
         onLoginSuccess({
           serverIp: creds.serverIp,
           username: nextCreds.username,
@@ -116,7 +113,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLog
             }
           }
         } catch {}
-        setError(`Offline: No matching cached login found (server ${creds.serverIp}:3001 unreachable)`);
+        setError(`Offline: No matching cached login found (${API_BASE_URL} unreachable)`);
         return false;
       } finally {
         setLoading(false);
@@ -144,8 +141,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLog
     let mounted = true;
     (async () => {
       try {
-        const savedIp = await AsyncStorage.getItem(SERVER_IP_KEY);
-        if (mounted && savedIp && savedIp.trim().length > 0) setServerIp(savedIp.trim());
         const hasHardware = await LocalAuthentication.hasHardwareAsync().catch(() => false);
         const isEnrolled = await LocalAuthentication.isEnrolledAsync().catch(() => false);
         const canBio = hasHardware && isEnrolled;
@@ -155,7 +150,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLog
         if (rawCreds && mounted) {
           const parsed: SavedCredentials = JSON.parse(rawCreds);
           setSavedCreds(parsed);
-          setServerIp(parsed.serverIp);
           setUsername(parsed.username || '');
           if (parsed.lastUnlockedDate === getTodayKey() && parsed.authenticated !== false) {
             await performServerLogin(parsed, false);
@@ -170,11 +164,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLog
     return () => { mounted = false; };
   }, [performServerLogin, triggerBiometricUnlock]);
 
-  const canLogin = serverIp.trim().length > 0 && username.trim().length > 0 && password.length > 0 && (quickPin.length === 0 || quickPin.length === 4) && !loading;
+  const canLogin = username.trim().length > 0 && password.length > 0 && (quickPin.length === 0 || quickPin.length === 4) && !loading;
 
   const handleFullLogin = async () => {
     Keyboard.dismiss();
-    await performServerLogin({ serverIp: serverIp.trim(), username: username.trim(), password, quickPin: quickPin.length === 4 ? quickPin : undefined, lastUnlockedDate: getTodayKey() }, true);
+    await performServerLogin({ serverIp: PROXNODE_HOST, username: username.trim(), password, quickPin: quickPin.length === 4 ? quickPin : undefined, lastUnlockedDate: getTodayKey() }, true);
   };
 
   const handlePinUnlock = async () => {
@@ -255,8 +249,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLog
                 <Text style={{ color: '#9CA3AF', fontSize: 13, marginTop: 2 }}>Sign in once • Offline & Daily Biometric / PIN ready</Text>
               </View>
             </View>
-            <Text style={{ color: '#9CA3AF', fontSize: 12, fontWeight: '600', marginBottom: 6 }}>SERVER IP</Text>
-            <TextInput style={{ backgroundColor: '#0F1115', color: '#FFFFFF', padding: 12, borderRadius: 8, marginBottom: 14, borderWidth: 1, borderColor: '#2A2F3A' }} placeholder="192.168.88.30" placeholderTextColor="#6B7280" autoCapitalize="none" value={serverIp} onChangeText={setServerIp} />
             <Text style={{ color: '#9CA3AF', fontSize: 12, fontWeight: '600', marginBottom: 6 }}>USERNAME</Text>
             <TextInput style={{ backgroundColor: '#0F1115', color: '#FFFFFF', padding: 12, borderRadius: 8, marginBottom: 14, borderWidth: 1, borderColor: '#2A2F3A' }} placeholder="Enter username" placeholderTextColor="#6B7280" autoCapitalize="none" value={username} onChangeText={setUsername} />
             <Text style={{ color: '#9CA3AF', fontSize: 12, fontWeight: '600', marginBottom: 6 }}>PASSWORD</Text>

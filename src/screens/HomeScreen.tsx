@@ -13,6 +13,7 @@ import { useMeshRelay } from '../mesh/useMeshRelay';
 import { WifiGatewayIcon, OfflineP2pIcon } from '../components/MeshIcons';
 import { MiniHudView } from '../components/MiniHudView';
 import { initLockScreenComms, syncLockScreenNotification, LockActionId } from '../services/lockScreenNotification';
+import { API_BASE_URL } from '../config/serverEndpoints';
 
 interface Session {
   serverIp: string;
@@ -129,7 +130,7 @@ export const HomeScreen: React.FC = () => {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 1500);
     try {
-      const res = await fetch(`http://${session.serverIp}:3001/rooms?t=${Date.now()}`, {
+      const res = await fetch(`${API_BASE_URL}/rooms?t=${Date.now()}`, {
         headers: { 'Cache-Control': 'no-cache', Connection: 'close' },
         signal: controller.signal,
       });
@@ -146,7 +147,7 @@ export const HomeScreen: React.FC = () => {
           const raw = await SecureStore.getItemAsync('voice_saved_credentials_v1').catch(() => null);
           if (raw) {
             const creds = JSON.parse(raw);
-            const lr = await fetch(`http://${session.serverIp}:3001/login`, {
+            const lr = await fetch(`${API_BASE_URL}/login`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ username: creds.username, password: creds.password }),
@@ -183,7 +184,7 @@ export const HomeScreen: React.FC = () => {
   }, [session, fetchServerRooms]);
 
   if (!session) {
-    return <LoginScreen defaultServerIp="10.0.2.2" onLoginSuccess={setSession} />;
+    return <LoginScreen onLoginSuccess={setSession} />;
   }
 
   if (isMiniMode) {
