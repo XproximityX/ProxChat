@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+﻿import { useState, useCallback, useEffect, useRef } from 'react';
 import { Alert, NativeModules, PermissionsAndroid, Platform } from 'react-native';
 import { AudioSession } from '@livekit/react-native';
 import { Room, RoomEvent, Track, createLocalAudioTrack, LocalAudioTrack } from 'livekit-client';
@@ -341,10 +341,12 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
           await AudioSession.startAudioSession();
           audioSessionStartedRef.current = true;
         }
-        if (isOffline) await ensureSharedMicTrack();
+        const isRoomConnected = room?.state === ConnectionState.Connected;
+        if (isOffline || !isRoomConnected) await ensureSharedMicTrack();
       }
-      if (room) {
-        await setRoomMicLive(room, !nextMuted);
+      const isRoomConnected = room?.state === ConnectionState.Connected;
+      if (room && isRoomConnected) {
+        await setRoomMicLive(room, !nextMuted).catch(() => {});
       } else if (sharedMicTrackRef.current) {
         sharedMicTrackRef.current.mediaStreamTrack.enabled = !nextMuted;
       }
