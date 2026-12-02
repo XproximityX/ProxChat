@@ -6,6 +6,7 @@ import {
   MeshPeer,
   MeshState,
   requestMeshPermissions,
+  startAuthGatewayProxy,
 } from './MeshRelayManager';
 import { meshLogger } from './meshDebugLogger';
 
@@ -73,6 +74,13 @@ export function useMeshRelay(
     return () => { subPeers.remove(); subLog.remove(); subStat.remove(); };
   }, []);
 
+  const forceReachabilityCheck = useCallback(async () => {
+    const ok = await checkServerReachability(serverIp);
+    setIsServerReachable(ok);
+    if (stableTimerRef.current) clearTimeout(stableTimerRef.current);
+    setStableReachable(ok);
+  }, [serverIp]);
+
   useEffect(() => {
     let cancelled = false;
     const probe = async () => {
@@ -82,10 +90,10 @@ export function useMeshRelay(
       if (stableTimerRef.current) clearTimeout(stableTimerRef.current);
       stableTimerRef.current = setTimeout(() => {
         if (!cancelled) setStableReachable(ok);
-      }, 1500);
+      }, 400);
     };
     probe();
-    const interval = setInterval(probe, 4000);
+    const interval = setInterval(probe, 2000);
     return () => {
       cancelled = true;
       clearInterval(interval);
@@ -136,6 +144,13 @@ export function useMeshRelay(
       (e: Error) => meshLogger.err('MeshRelay', `setCh err: ${e.message}`),
     );
   }, [activeChannel, isMicLive, isListening]);
+
+  // Start auth gateway proxy when acting as GW node so nearby P2P-only peers can authenticate.
+  useEffect(() => {
+    if (!gatewayEnabled) return;
+    const cleanup = startAuthGatewayProxy();
+    return cleanup;
+  }, [gatewayEnabled]);
 
   const toggleGateway = useCallback(async () => {
     if (!(await requestMeshPermissions())) return;
@@ -209,6 +224,7 @@ export function useMeshRelay(
     forceMeshOff,
     setAutoMode,
     toggleLoopback,
+    forceReachabilityCheck,
     loopback,
     txCount,
     rxCount,

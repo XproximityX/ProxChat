@@ -1,5 +1,5 @@
 ﻿import { useState, useCallback, useEffect, useRef } from 'react';
-import { Alert, NativeModules, PermissionsAndroid, Platform } from 'react-native';
+import { Alert, NativeEventEmitter, NativeModules, PermissionsAndroid, Platform } from 'react-native';
 import { AudioSession } from '@livekit/react-native';
 import { Room, RoomEvent, Track, createLocalAudioTrack, LocalAudioTrack } from 'livekit-client';
 import { ChannelState } from '../types/channel';
@@ -12,6 +12,7 @@ interface HookProps {
     authToken: string;
     vadThreshold: number;
     noiseCancellation?: boolean;
+    onRoomConnectionChange?: () => void;
   };
 }
 
@@ -31,6 +32,8 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   const remoteSpeakers = useRef<Map<string, Set<string>>>(new Map());
   const holdUntil = useRef<number>(0);
   const audioSessionStartedRef = useRef<boolean>(false);
+  const onRoomConnectionChangeRef = useRef(config.onRoomConnectionChange);
+  useEffect(() => { onRoomConnectionChangeRef.current = config.onRoomConnectionChange; });
 
   const ensureSharedMicTrack = useCallback(async (): Promise<LocalAudioTrack> => {
     if (!sharedMicTrackRef.current || sharedMicTrackRef.current.mediaStreamTrack.readyState === 'ended') {
@@ -196,6 +199,8 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
         room.on(RoomEvent.ParticipantDisconnected, syncCount);
         room.on(RoomEvent.TrackMuted, () => setSpeakingUsers(prev => ({ ...prev })));
         room.on(RoomEvent.TrackUnmuted, () => setSpeakingUsers(prev => ({ ...prev })));
+        room.on(RoomEvent.Disconnected, () => { onRoomConnectionChangeRef.current?.(); });
+        room.on(RoomEvent.Reconnected, () => { onRoomConnectionChangeRef.current?.(); });
         room.on(RoomEvent.ActiveSpeakersChanged, speakers => {
           const activeRemotes = new Set(
             speakers.filter(p => p.identity !== user).map(p => p.identity)
@@ -371,6 +376,34 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
         .catch(() => {});
     }
   }, [config.noiseCancellation]);
+
+  // Android P2P speaking indicator: listen for native RMS events from MeshNearbyModule
+  // when in offline/P2P mode (sharedMicTrack active but no LiveKit room stats available).
+  useEffect(() => {
+    if (!NativeModules.MeshNearbyModule) return;
+    const emitter = new NativeEventEmitter(NativeModules.MeshNearbyModule);
+    const sub = emitter.addListener('MeshAudioLevel', (evt: { rms?: number }) => {
+      const rms = typeof evt.rms === 'number' ? evt.rms : 0;
+      const minLevel = Math.max(0.012, config.vadThreshold * 0.015);
+      if (rms >= minLevel) holdUntil.current = Date.now() + 550;
+      const localGated = rms >= minLevel || Date.now() < holdUntil.current;
+      if (!localGated) return;
+      setIsSpeaking(true);
+      const user = config.username.trim() || 'You';
+      setSpeakingUsers(prev => {
+        const next = { ...prev };
+        for (const name of offlineRooms.current) {
+          const ch = channelsRef.current.find(c => c.name === name);
+          if (!ch || ch.isMuted) continue;
+          if (!next[name]?.includes(user)) {
+            next[name] = [...(next[name] ?? []), user];
+          }
+        }
+        return next;
+      });
+    });
+    return () => sub.remove();
+  }, [config.vadThreshold, config.username]);
 
   useEffect(() => {
     const timer = setInterval(async () => {

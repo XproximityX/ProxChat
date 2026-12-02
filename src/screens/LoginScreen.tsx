@@ -15,6 +15,7 @@ import * as LocalAuthentication from 'expo-local-authentication';
 import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
 import { VoiceLogo } from '../components/VoiceLogo';
 import { PROXNODE_HOST, API_BASE_URL } from '../config/serverEndpoints';
+import { requestAuthViaGateway } from '../mesh/MeshRelayManager';
 
 const CREDS_STORE_KEY = 'voice_saved_credentials_v1';
 
@@ -55,7 +56,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
       setError('');
       setLoading(true);
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 3000);
+      const timeout = setTimeout(() => controller.abort(), 4000);
       try {
         const res = await fetch(`${API_BASE_URL}/login`, {
           method: 'POST',
@@ -89,6 +90,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
         return true;
       } catch {
         clearTimeout(timeout);
+        // Try cached offline credentials first
         try {
           const raw = await SecureStore.getItemAsync(CREDS_STORE_KEY);
           if (raw) {
@@ -111,6 +113,25 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
               });
               return true;
             }
+          }
+        } catch {}
+        // Fall back to BLE gateway auth proxy
+        try {
+          const gwResult = await requestAuthViaGateway(creds.username, creds.password, 8000);
+          if (gwResult.ok && gwResult.token) {
+            const nextCreds: SavedCredentials = {
+              ...creds,
+              username: gwResult.username || creds.username,
+              authenticated: true,
+              lastUnlockedDate: updateDate ? getTodayKey() : creds.lastUnlockedDate,
+            };
+            await SecureStore.setItemAsync(CREDS_STORE_KEY, JSON.stringify(nextCreds)).catch(() => {});
+            onLoginSuccess({
+              serverIp: creds.serverIp,
+              username: nextCreds.username,
+              authToken: gwResult.token,
+            });
+            return true;
           }
         } catch {}
         setError(`Offline: No matching cached login found (${API_BASE_URL} unreachable)`);
@@ -163,6 +184,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
     })();
     return () => { mounted = false; };
   }, [performServerLogin, triggerBiometricUnlock]);
+
+  const handleRelayOnlyMode = async () => {
+    let callsign = await AsyncStorage.getItem('relay_callsign_v1').catch(() => null);
+    if (!callsign) {
+      callsign = `Relay-${String(Math.floor(Math.random() * 9000 + 1000))}`;
+      await AsyncStorage.setItem('relay_callsign_v1', callsign).catch(() => {});
+    }
+    onLoginSuccess({ serverIp: 'local', username: callsign, authToken: 'relay-only' });
+  };
 
   const canLogin = username.trim().length > 0 && password.length > 0 && (quickPin.length === 0 || quickPin.length === 4) && !loading;
 
@@ -230,6 +260,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
               <TouchableOpacity onPress={handleSwitchAccount} style={{ paddingVertical: 8, alignItems: 'center' }}>
                 <Text style={{ color: '#9CA3AF', fontSize: 13, fontWeight: '600' }}>Switch Account / Clear Saved Login</Text>
               </TouchableOpacity>
+              <TouchableOpacity disabled={loading} onPress={handleRelayOnlyMode} style={{ marginTop: 10, borderWidth: 1, borderColor: '#4B5563', paddingVertical: 12, borderRadius: 10, alignItems: 'center' }}>
+                <Text style={{ color: '#6B7280', fontSize: 13, fontWeight: '600' }}>Relay Only Mode (No Login)</Text>
+              </TouchableOpacity>
             </View>
           </ScrollView>
         </SafeAreaView>
@@ -256,8 +289,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
             <Text style={{ color: '#9CA3AF', fontSize: 12, fontWeight: '600', marginBottom: 6 }}>4-DIGIT DAILY QUICK PIN (OPTIONAL FALLBACK)</Text>
             <TextInput style={{ backgroundColor: '#0F1115', color: '#FFFFFF', padding: 12, borderRadius: 8, marginBottom: 18, borderWidth: 1, borderColor: '#2A2F3A', letterSpacing: 6 }} placeholder="e.g. 1234" placeholderTextColor="#6B7280" keyboardType="number-pad" secureTextEntry maxLength={4} value={quickPin} onChangeText={setQuickPin} />
             {error.length > 0 && <Text style={{ color: '#F87171', fontSize: 13, marginBottom: 14 }}>{error}</Text>}
-            <TouchableOpacity disabled={!canLogin} onPress={handleFullLogin} style={{ backgroundColor: canLogin ? '#2563EB' : '#374151', paddingVertical: 15, borderRadius: 10, alignItems: 'center' }}>
+            <TouchableOpacity disabled={!canLogin} onPress={handleFullLogin} style={{ backgroundColor: canLogin ? '#2563EB' : '#374151', paddingVertical: 15, borderRadius: 10, alignItems: 'center', marginBottom: 12 }}>
               {loading ? <ActivityIndicator color="#FFFFFF" /> : <Text style={{ color: canLogin ? '#FFFFFF' : '#9CA3AF', fontSize: 16, fontWeight: '700' }}>Sign In & Save</Text>}
+            </TouchableOpacity>
+            <TouchableOpacity disabled={loading} onPress={handleRelayOnlyMode} style={{ borderWidth: 1, borderColor: '#4B5563', paddingVertical: 12, borderRadius: 10, alignItems: 'center' }}>
+              <Text style={{ color: '#6B7280', fontSize: 13, fontWeight: '600' }}>Relay Only Mode (No Login)</Text>
             </TouchableOpacity>
           </View>
         </ScrollView>

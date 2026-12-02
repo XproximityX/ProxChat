@@ -38,6 +38,7 @@ export const HomeScreen: React.FC = () => {
   const [isMiniMode, setIsMiniMode] = useState(false);
   const [serverRooms, setServerRooms] = useState<ServerRoom[]>([]);
   const isFetchingRef = useRef(false);
+  const forceReachCheckRef = useRef<(() => void) | undefined>(undefined);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [diagLogs, setDiagLogs] = useState<LogEntry[]>([]);
 
@@ -66,19 +67,21 @@ export const HomeScreen: React.FC = () => {
       authToken: session?.authToken ?? '',
       vadThreshold,
       noiseCancellation,
+      onRoomConnectionChange: () => forceReachCheckRef.current?.(),
     },
   });
 
   const activeMeshChannel = channels.find((c) => !c.isMuted)?.name ?? channels.at(0)?.name ?? '';
   const isMeshMicLive = channels.some((c) => !c.isMuted);
   const isMeshListening = channels.some((c) => c.isListening);
-  const { meshState, toggleGateway, toggleOfflineP2p, forceMeshOff, toggleLoopback } = useMeshRelay(
+  const { meshState, toggleGateway, toggleOfflineP2p, forceMeshOff, toggleLoopback, forceReachabilityCheck } = useMeshRelay(
     session?.serverIp ?? '',
     session?.username ?? '',
     activeMeshChannel,
     isMeshMicLive,
     isMeshListening
   );
+  forceReachCheckRef.current = forceReachabilityCheck;
 
   const gwAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'gateway' && meshState.peers.length > 0;
   const p2pAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'offline_p2p' && meshState.peers.length > 0;
@@ -125,7 +128,7 @@ export const HomeScreen: React.FC = () => {
   }, [channels, speakingUsers, audioRoute]);
 
   const fetchServerRooms = useCallback(async () => {
-    if (!session?.serverIp || isFetchingRef.current) return;
+    if (!session?.serverIp || isFetchingRef.current || session?.authToken === 'relay-only') return;
     isFetchingRef.current = true;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 1500);
@@ -244,6 +247,14 @@ export const HomeScreen: React.FC = () => {
     setSession(null);
   };
 
+  const handleCloseRelay = async () => {
+    for (const ch of channels) await leaveChannel(ch.name);
+    setServerRooms([]);
+    setSession(null);
+  };
+
+  const isRelayOnly = session?.authToken === 'relay-only';
+
   return (
     <AnimatedWorkBandBg>
     <SafeAreaView style={{ flex: 1, backgroundColor: 'transparent' }}>
@@ -307,19 +318,35 @@ export const HomeScreen: React.FC = () => {
       </Animated.View>
     );
   })()}
-  <TouchableOpacity
-    onPress={handleLogout}
-    style={{
-      backgroundColor: '#3F161A',
-      borderWidth: 1,
-      borderColor: '#7F1D1D',
-      paddingHorizontal: 11,
-      paddingVertical: 8,
-      borderRadius: 10,
-    }}
-  >
-    <Text style={{ color: '#FCA5A5', fontSize: 12, fontWeight: '700' }}>Exit</Text>
-  </TouchableOpacity>
+  {isRelayOnly ? (
+    <TouchableOpacity
+      onPress={handleCloseRelay}
+      style={{
+        backgroundColor: '#3F161A',
+        borderWidth: 1,
+        borderColor: '#7F1D1D',
+        paddingHorizontal: 11,
+        paddingVertical: 8,
+        borderRadius: 10,
+      }}
+    >
+      <Text style={{ color: '#FCA5A5', fontSize: 12, fontWeight: '700' }}>Close Relay</Text>
+    </TouchableOpacity>
+  ) : (
+    <TouchableOpacity
+      onPress={handleLogout}
+      style={{
+        backgroundColor: '#3F161A',
+        borderWidth: 1,
+        borderColor: '#7F1D1D',
+        paddingHorizontal: 11,
+        paddingVertical: 8,
+        borderRadius: 10,
+      }}
+    >
+      <Text style={{ color: '#FCA5A5', fontSize: 12, fontWeight: '700' }}>Exit</Text>
+    </TouchableOpacity>
+  )}
   <TouchableOpacity
     onPress={() => setShowDiagnostics(true)}
     accessibilityLabel="Open Mesh Diagnostics"
@@ -336,7 +363,14 @@ export const HomeScreen: React.FC = () => {
   </TouchableOpacity>
 </View>
 </View>
-<View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+{isRelayOnly && (
+            <View style={{ backgroundColor: '#7C2D12', borderWidth: 1, borderColor: '#F97316', borderRadius: 10, paddingHorizontal: 14, paddingVertical: 8, alignItems: 'center' }}>
+              <Text style={{ color: '#FED7AA', fontSize: 13, fontWeight: '800', letterSpacing: 1 }}>
+                RELAY ONLY MODE — {session.username}
+              </Text>
+            </View>
+          )}
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
             <TouchableOpacity
               onPress={toggleAudioRoute}
               style={{
