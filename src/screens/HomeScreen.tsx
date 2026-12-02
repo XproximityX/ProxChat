@@ -2,9 +2,8 @@ import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
-import { Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, ImageBackground, Modal, FlatList, Platform, Share, StatusBar } from 'react-native';
+import { Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, Modal, FlatList, Platform, Share, StatusBar } from 'react-native';
 import { meshLogger, LogEntry } from '../mesh/meshDebugLogger';
-const workbandBg = require('../assets/workband_bg.png');
 import { useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
 import { VadControls } from '../components/VadControls';
 import { ChannelCard } from '../components/ChannelCard';
@@ -245,7 +244,7 @@ export const HomeScreen: React.FC = () => {
   };
 
   return (
-    <AnimatedWorkBandBg scrimOpacity={0.36}>
+    <AnimatedWorkBandBg>
     <SafeAreaView style={{ flex: 1, backgroundColor: 'transparent' }}>
       <ScrollView keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ paddingTop: 46, paddingHorizontal: 20, paddingBottom: 36, gap: 16 }}

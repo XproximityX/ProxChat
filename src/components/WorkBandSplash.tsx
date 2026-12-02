@@ -1,7 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { Animated, Image } from 'react-native';
-
-const workbandBg = require('../assets/workband_splash.png');
+import { Animated } from 'react-native';
 
 export const WorkBandSplash: React.FC<{ onFinish: () => void }> = ({ onFinish }) => {
   const opacity = useRef(new Animated.Value(1)).current;
@@ -31,12 +29,6 @@ export const WorkBandSplash: React.FC<{ onFinish: () => void }> = ({ onFinish })
         zIndex: 9999,
         opacity,
       }}
-    >
-      <Image
-        source={workbandBg}
-        resizeMode="cover"
-        style={{ width: '100%', height: '100%' }}
-      />
-    </Animated.View>
+    />
   );
 };

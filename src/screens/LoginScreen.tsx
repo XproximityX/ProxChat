@@ -15,7 +15,6 @@ import * as LocalAuthentication from 'expo-local-authentication';
 import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
 import { VoiceLogo } from '../components/VoiceLogo';
 
-const workbandSplash = require('../assets/workband_splash.png');
 const SERVER_IP_KEY = 'voice_server_ip';
 const CREDS_STORE_KEY = 'voice_saved_credentials_v1';
 
@@ -192,7 +191,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLog
 
   if (initializing) {
     return (
-      <AnimatedWorkBandBg scrimOpacity={0.38} source={workbandSplash}>
+      <AnimatedWorkBandBg>
         <SafeAreaView style={{ flex: 1, backgroundColor: 'transparent', justifyContent: 'center', alignItems: 'center' }}>
           <ActivityIndicator size="large" color="#3B82F6" />
         </SafeAreaView>
@@ -201,7 +200,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLog
   }
   if (savedCreds && (savedCreds.quickPin || savedCreds.authenticated !== false)) {
     return (
-      <AnimatedWorkBandBg scrimOpacity={0.38} source={workbandSplash}>
+      <AnimatedWorkBandBg>
         <SafeAreaView style={{ flex: 1, backgroundColor: 'transparent' }}>
           <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', padding: 24 }} keyboardShouldPersistTaps="handled">
             <View style={{ backgroundColor: 'rgba(15, 20, 30, 0.80)', borderRadius: 16, padding: 24, borderWidth: 1, borderColor: '#2A2F3A' }}>
@@ -245,7 +244,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ defaultServerIp, onLog
   }
 
   return (
-    <AnimatedWorkBandBg scrimOpacity={0.38} source={workbandSplash}>
+    <AnimatedWorkBandBg>
       <SafeAreaView style={{ flex: 1, backgroundColor: 'transparent' }}>
         <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', padding: 24 }} keyboardShouldPersistTaps="handled">
           <View style={{ backgroundColor: 'rgba(15, 20, 30, 0.80)', borderRadius: 16, padding: 24, borderWidth: 1, borderColor: '#2A2F3A' }}>
