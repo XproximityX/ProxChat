@@ -341,10 +341,10 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
           await AudioSession.startAudioSession();
           audioSessionStartedRef.current = true;
         }
-        const isRoomConnected = room?.state === ConnectionState.Connected;
+        const isRoomConnected = room?.state === 'connected';
         if (isOffline || !isRoomConnected) await ensureSharedMicTrack();
       }
-      const isRoomConnected = room?.state === ConnectionState.Connected;
+      const isRoomConnected = room?.state === 'connected';
       if (room && isRoomConnected) {
         await setRoomMicLive(room, !nextMuted).catch(() => {});
       } else if (sharedMicTrackRef.current) {
