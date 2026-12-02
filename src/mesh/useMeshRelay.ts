@@ -17,26 +17,25 @@ export function useMeshRelay(
   username: string,
   activeChannel: string = '',
   isMicLive: boolean = false,
-  isListening: boolean = true,
+  listenChannels: readonly string[] = [],
+  wanAudible: readonly string[] = [],
 ) {
   const [manualOverride, setManualOverride] =
     useState<'auto' | 'gateway' | 'offline_p2p' | 'off'>('auto');
   const [isServerReachable, setIsServerReachable] = useState(true);
   const [stableReachable, setStableReachable] = useState(true);
-  const stableTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [peers, setPeers] = useState<MeshPeer[]>([]);
   const [loopback, setLoopback] = useState(false);
   const [statusVisible, setStatusVisible] = useState(false);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevAutoEventRef = useRef<string>('');
   const activeNodeNameRef = useRef<string>('');
-  // Debounce node restarts to prevent simultaneous Auto→P2P race.
-  // Both phones losing reachability at the same instant would otherwise call
-  // stopMeshNode + startMeshNode within ms of each other, tearing down BLE on
-  // both sides before either can re-discover the other. 450 ms of jitter
-  // staggers the restarts enough that one phone is advertising before the other
-  // starts scanning.
+  // Coalesces rapid GW <-> P2P flips (e.g. WAN blips) into one native role switch.
   const restartDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Read at call time: the debounced restart used to re-apply the mic state captured 450 ms earlier.
+  const meshTxRef = useRef({ activeChannel, isMicLive });
+  meshTxRef.current = { activeChannel, isMicLive };
+  const peersSigRef = useRef('');
   const [txCount, setTxCount] = useState(0);
   const [rxCount, setRxCount] = useState(0);
 
@@ -48,7 +47,6 @@ export function useMeshRelay(
 
   useEffect(() => () => {
     if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
-    if (stableTimerRef.current) clearTimeout(stableTimerRef.current);
     if (restartDebounceRef.current) clearTimeout(restartDebounceRef.current);
   }, []);
 
@@ -61,15 +59,19 @@ export function useMeshRelay(
     const emitter = new NativeEventEmitter(MeshNearbyModule);
     const subPeers = emitter.addListener('MeshPeersChanged', (evt: { peers?: MeshPeer[] }) => {
       const p = Array.isArray(evt?.peers) ? evt.peers : [];
+      const sig = p.map((x) => `${x.id}|${x.role}|${x.channel ?? ''}`).sort().join('\n');
+      if (sig === peersSigRef.current) return;
+      peersSigRef.current = sig;
       setPeers(p);
       meshLogger.info('Peers', `Count=${p.length} [${p.map((x) => x.name).join(', ')}]`);
     });
     const subLog = emitter.addListener('MeshDebugLog', (evt: { level?: string; tag?: string; msg?: string }) => {
       meshLogger.log((evt?.level || 'BLE') as any, evt?.tag || 'Native', evt?.msg || '');
     });
-    const subStat = emitter.addListener('MeshPacketStat', (evt: { dir?: string }) => {
-      if (evt?.dir === 'tx') setTxCount((c) => c + 1);
-      else if (evt?.dir === 'rx') setRxCount((c) => c + 1);
+    const subStat = emitter.addListener('MeshPacketStat', (evt: { dir?: string; count?: number }) => {
+      const n = evt?.count ?? 1;
+      if (evt?.dir === 'tx') setTxCount((c) => c + n);
+      else if (evt?.dir === 'rx') setRxCount((c) => c + n);
     });
     return () => { subPeers.remove(); subLog.remove(); subStat.remove(); };
   }, []);
@@ -77,27 +79,28 @@ export function useMeshRelay(
   const forceReachabilityCheck = useCallback(async () => {
     const ok = await checkServerReachability(serverIp);
     setIsServerReachable(ok);
-    if (stableTimerRef.current) clearTimeout(stableTimerRef.current);
     setStableReachable(ok);
   }, [serverIp]);
 
   useEffect(() => {
     let cancelled = false;
+    let failures = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const probe = async () => {
       const ok = await checkServerReachability(serverIp);
       if (cancelled) return;
-      setIsServerReachable(ok);
-      if (stableTimerRef.current) clearTimeout(stableTimerRef.current);
-      stableTimerRef.current = setTimeout(() => {
-        if (!cancelled) setStableReachable(ok);
-      }, 400);
+      failures = ok ? 0 : failures + 1;
+      // One slow /rooms reply is not an outage: confirm with a fast second probe before leaving the WAN.
+      if (ok || failures >= 2) {
+        setIsServerReachable(ok);
+        setStableReachable(ok);
+      }
+      timer = setTimeout(probe, failures === 1 ? 300 : 2000);
     };
     probe();
-    const interval = setInterval(probe, 2000);
     return () => {
       cancelled = true;
-      clearInterval(interval);
-      if (stableTimerRef.current) clearTimeout(stableTimerRef.current);
+      if (timer) clearTimeout(timer);
     };
   }, [serverIp]);
 
@@ -111,6 +114,7 @@ export function useMeshRelay(
     if (manualOverride === 'off') {
       if (restartDebounceRef.current) clearTimeout(restartDebounceRef.current);
       setPeers([]);
+      peersSigRef.current = '';
       activeNodeNameRef.current = '';
       meshLogger.warn('MeshRelay', 'Stopping node — Off');
       MeshNearbyModule.stopMeshNode?.().catch((e: Error) => meshLogger.err('MeshRelay', `stop err: ${e.message}`));
@@ -118,16 +122,18 @@ export function useMeshRelay(
     }
     const isGw = manualOverride === 'gateway' || (manualOverride === 'auto' && stableReachable);
     const endpointName = isGw ? `GW:${username || 'Host'}` : `P2P:${username || 'Node'}`;
-    if (endpointName === activeNodeNameRef.current) return;
+    // Cancel first: a pending switch must not fire after the state has already flipped back.
     if (restartDebounceRef.current) clearTimeout(restartDebounceRef.current);
+    if (endpointName === activeNodeNameRef.current) return;
     restartDebounceRef.current = setTimeout(async () => {
       if (endpointName === activeNodeNameRef.current) return;
       activeNodeNameRef.current = endpointName;
       meshLogger.info('MeshRelay', `Starting node ${endpointName}`);
       try {
-        await MeshNearbyModule.stopMeshNode?.();
+        // No stopMeshNode here: the native side switches GW <-> P2P in place and keeps BLE links and audio up.
         await MeshNearbyModule.startMeshNode?.(endpointName, true, true);
-        await MeshNearbyModule.setActiveMeshChannel?.(activeChannel, isMicLive && isListening);
+        const { activeChannel: ch, isMicLive: tx } = meshTxRef.current;
+        await MeshNearbyModule.setActiveMeshChannel?.(ch, tx);
         meshLogger.info('MeshRelay', `Node ${endpointName} started`);
       } catch (e: any) {
         activeNodeNameRef.current = '';
@@ -138,12 +144,22 @@ export function useMeshRelay(
 
   useEffect(() => {
     if (!MeshNearbyModule) return;
-    const tx = isMicLive && isListening;
-    meshLogger.info('MeshRelay', `setActiveChannel ch=${activeChannel} tx=${tx}`);
-    MeshNearbyModule.setActiveMeshChannel?.(activeChannel, tx).catch(
+    // Mic and speaker are independent: muting playback must not stop transmission.
+    meshLogger.info('MeshRelay', `setActiveChannel ch=${activeChannel} tx=${isMicLive}`);
+    MeshNearbyModule.setActiveMeshChannel?.(activeChannel, isMicLive).catch(
       (e: Error) => meshLogger.err('MeshRelay', `setCh err: ${e.message}`),
     );
-  }, [activeChannel, isMicLive, isListening]);
+  }, [activeChannel, isMicLive]);
+
+  // Per-channel listen gate, plus the talkers LiveKit already plays (the same voice over BLE would be an echo).
+  const listenKey = listenChannels.join('\n');
+  const wanKey = wanAudible.join('\n');
+  useEffect(() => {
+    MeshNearbyModule?.setMeshRxFilter?.(
+      listenKey ? listenKey.split('\n') : [],
+      wanKey ? wanKey.split('\n') : [],
+    ).catch((e: Error) => meshLogger.err('MeshRelay', `rxFilter err: ${e.message}`));
+  }, [listenKey, wanKey]);
 
   // Start auth gateway proxy when acting as GW node so nearby P2P-only peers can authenticate.
   useEffect(() => {

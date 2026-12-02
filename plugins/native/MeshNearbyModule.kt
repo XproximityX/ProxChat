@@ -5,9 +5,16 @@ import android.bluetooth.*
 import android.bluetooth.le.*
 import android.content.Context
 import android.media.*
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.os.*
 import com.facebook.react.bridge.*
+import com.livekit.reactnative.LiveKitReactNative
+import livekit.org.webrtc.AudioTrackSink
+import java.nio.ByteOrder
 import java.util.UUID
+import java.util.concurrent.LinkedBlockingDeque
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.PI
@@ -47,7 +54,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         const val LINK_BUSY_TIMEOUT_MS = 300L
         const val LINK_MAX_RETRIES = 10
         const val CONNECT_TIMEOUT_MS = 10_000L
-        const val RX_QUEUE_MAX   = 5            // same jitter cap as iOS rxQueue
+        // Per-talker jitter buffer, in 20 ms frames (same values as iOS).
+        const val JITTER_PREBUFFER = 4          // 80 ms before a talk-spurt starts
+        const val JITTER_MAX       = 14         // hard latency cap, then trim back to the prebuffer
+        const val JITTER_FLUSH_MS  = 100L       // play a short tail even if it never reached the prebuffer
+        const val STREAM_IDLE_MS   = 5_000L
+        const val WEBRTC_MIC_FRESH_MS = 300L    // WebRTC samples newer than this => WebRTC owns the mic
+        const val GW_MIC_GRACE_MS  = 1_500L     // GW: let LiveKit publish first before opening our own recorder
         const val REQ_MTU        = 247
         /** Manufacturer ID 0xFFFF (reserved for testing) carries a 4-byte per-session node tag in both
          *  the legacy 1M and the extended Coded advertisement, so a scanner that sees one Android node
@@ -66,7 +79,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     // ───────────────────────────── IMA-ADPCM (identical to Swift) ─────────────────────────────
     // Encoder state is only touched by the capture thread.
     private var encPred = 0; private var encIdx = 0
-    private fun resetCodec() { encPred = 0; encIdx = 0 }
 
     private fun encodeFramedAdpcm(pcm: ShortArray, count: Int): ByteArray {
         val hdrPred = encPred; val hdrIdx = encIdx
@@ -123,46 +135,50 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         return out
     }
 
-    // ───────────────────────────── 16 kHz -> 8 kHz anti-alias decimator ─────────────────────────────
-    /** 31-tap Hamming-windowed sinc low-pass (fc = 3.5 kHz @ 16 kHz), decimate by 2. Streaming-safe. */
-    private class Decimator2 {
-        private val n = 31
+    // ───────────────────────────── any rate -> 8 kHz anti-alias resampler ─────────────────────────────
+    /** Windowed-sinc low-pass (fc = 3.5 kHz) at the input rate + fractional read. Streaming-safe, so
+     *  44.1 kHz (non-integer ratio) stays at true 8 kHz instead of drifting. */
+    private class Resampler(val inRate: Int) {
+        private val step = inRate.toDouble() / SAMPLE_RATE
+        private val n = if (inRate <= SAMPLE_RATE) 1 else ((15 * step).toInt() * 2 + 1)
         private val taps = FloatArray(n)
-        private val hist = FloatArray(n - 1)
-        private var phase = 0
+        private var hist = FloatArray(n)                    // n-1 FIR history + 1 for interpolation
+        private var pos = 0.0                               // next output position relative to the new block (> -1)
         init {
-            val fc = 3500.0 / CAPTURE_RATE; val m = (n - 1) / 2.0; var sum = 0.0
-            for (k in 0 until n) {
-                val x = k - m
-                val sinc = if (x == 0.0) 2 * fc else sin(2 * PI * fc * x) / (PI * x)
-                val w = 0.54 - 0.46 * cos(2 * PI * k / (n - 1))
-                taps[k] = (sinc * w).toFloat(); sum += taps[k]
+            if (n == 1) taps[0] = 1f else {
+                val fc = 3500.0 / inRate; val m = (n - 1) / 2.0; var sum = 0.0
+                for (k in 0 until n) {
+                    val x = k - m
+                    val sinc = if (x == 0.0) 2 * fc else sin(2 * PI * fc * x) / (PI * x)
+                    taps[k] = (sinc * (0.54 - 0.46 * cos(2 * PI * k / (n - 1)))).toFloat(); sum += taps[k]
+                }
+                for (k in 0 until n) taps[k] = (taps[k] / sum).toFloat()
             }
-            for (k in 0 until n) taps[k] = (taps[k] / sum).toFloat()
         }
-        fun reset() { hist.fill(0f); phase = 0 }
-        /** Writes decimated samples to [out]; returns count. [out] must hold >= count/2 + 1. */
-        fun process(input: ShortArray, count: Int, out: ShortArray): Int {
+        private fun fir(buf: FloatArray, j: Int): Float { var a = 0f; for (k in 0 until n) a += taps[k] * buf[j - k]; return a }
+        fun process(input: ShortArray, count: Int): ShortArray {
+            if (inRate == SAMPLE_RATE) return input.copyOf(count)
             val h = hist.size; val buf = FloatArray(h + count)
             System.arraycopy(hist, 0, buf, 0, h)
             for (i in 0 until count) buf[h + i] = input[i].toFloat()
-            var j = h + phase; var o = 0
-            while (j < buf.size) {
-                var acc = 0f
-                for (k in 0 until n) acc += taps[k] * buf[j - k]
-                out[o++] = acc.toInt().coerceIn(-32768, 32767).toShort()
-                j += 2
+            val out = ShortArray((count / step).toInt() + 2); var o = 0
+            while (pos <= count - 1) {
+                val f = kotlin.math.floor(pos); val frac = (pos - f).toFloat(); val j = h + f.toInt()
+                var v = fir(buf, j)
+                if (frac > 1e-6f) v += frac * (fir(buf, j + 1) - v)
+                out[o++] = v.toInt().coerceIn(-32768, 32767).toShort()
+                pos += step
             }
-            phase = j - buf.size
-            System.arraycopy(buf, buf.size - h, hist, 0, h)
-            return o
+            pos -= count
+            hist = buf.copyOfRange(buf.size - h, buf.size)
+            return out.copyOf(o)
         }
     }
 
     // ───────────────────────────── State ─────────────────────────────
     data class PeerInfo(
         val name: String, val role: String, var gwHops: Int, var reportedParent: String,
-        var rssi: Int, var bleAddr: String?, var lastSeen: Long
+        var rssi: Int, var bleAddr: String?, var lastSeen: Long, var channel: String = ""
     )
 
     /** One direction-agnostic BLE pipe to a remote device, with its own serialized send queue. */
@@ -185,6 +201,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     @Volatile private var loopbackActive = false
     @Volatile private var endpointName = ""
     @Volatile private var activeChannel = ""
+    /** Name used before an in-place GW<->P2P switch: our own late packets must not come back as a peer. */
+    @Volatile private var previousName = ""
+    @Volatile private var readyLinks = 0
+    /** Lower-cased wire channel names to play, or null until JS configures it (then: activeChannel). */
+    @Volatile private var rxChannels: Set<String>? = null
+    /** "channel|GW:identity" (lower-case wire form) already audible over LiveKit — never play twice. */
+    @Volatile private var wanSpeakers: Set<String> = emptySet()
     @Volatile private var generation = 0
 
     // Owned by bleHandler thread:
@@ -220,10 +243,37 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         bleHandler.postAtTime(Runnable { fn() }, session, SystemClock.uptimeMillis() + delayMs)
     }
 
-    // Playback jitter queue (shared between bleHandler and playback thread).
+    // Per-talker jitter buffers (shared between bleHandler and playback thread).
+    private class RxStream { val q = ArrayDeque<ShortArray>(); var buffering = true; var firstAt = 0L; var lastAt = 0L }
     private val rxLock = ReentrantLock()
     private val rxCond = rxLock.newCondition()
-    private val rxQueue = ArrayDeque<ShortArray>()
+    private val streams = HashMap<String, RxStream>()
+
+    // Mic samples shared from WebRTC's own AudioRecord while a LiveKit track is capturing.
+    private class MicChunk(val pcm: ShortArray, val rate: Int)
+    private val webrtcMic = LinkedBlockingDeque<MicChunk>(20)
+    @Volatile private var webrtcMicAt = 0L
+    @Volatile private var wantMic = false
+    private val webrtcSink = AudioTrackSink { data, bits, rate, channels, _, _ ->
+        webrtcMicAt = SystemClock.uptimeMillis()
+        if (wantMic && bits == 16 && channels > 0) {
+            val sb = data.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            val pcm = ShortArray(sb.remaining() / channels) { sb.get(it * channels) }
+            val chunk = MicChunk(pcm, rate)
+            while (!webrtcMic.offerLast(chunk)) webrtcMic.pollFirst()
+        }
+    }
+    private var sinkRegistered = false
+    private fun attachWebRtcMic() {
+        if (sinkRegistered) return
+        try { LiveKitReactNative.audioRecordSamplesDispatcher.registerSink(webrtcSink); sinkRegistered = true }
+        catch (e: Throwable) { emitLog("WARN", "Audio", "WebRTC mic share unavailable: ${e.message}") }
+    }
+    private fun detachWebRtcMic() {
+        if (!sinkRegistered) return
+        sinkRegistered = false
+        try { LiveKitReactNative.audioRecordSamplesDispatcher.unregisterSink(webrtcSink) } catch (_: Throwable) {}
+    }
 
     private var micThread: Thread? = null
     private var playThread: Thread? = null
@@ -236,8 +286,15 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         val m = Arguments.createMap(); m.putString("level", level); m.putString("tag", tag); m.putString("msg", msg)
         emit("MeshDebugLog", m)
     }
-    private fun emitStat(dir: String) {
-        val m = Arguments.createMap(); m.putString("dir", dir); emit("MeshPacketStat", m)
+    // Coalesced to ~1 event/s per direction: one event per voice packet floods the JS thread.
+    private val statCount = IntArray(2); private val statAt = LongArray(2)
+    private fun emitStat(dir: String) {          // bleHandler only
+        val i = if (dir == "tx") 0 else 1; val now = SystemClock.uptimeMillis()
+        statCount[i]++
+        if (now - statAt[i] < 1000) return
+        val m = Arguments.createMap(); m.putString("dir", dir); m.putInt("count", statCount[i])
+        statCount[i] = 0; statAt[i] = now
+        emit("MeshPacketStat", m)
     }
     private fun emitPeers() {
         recomputeRoute()
@@ -247,6 +304,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 val m = Arguments.createMap()
                 m.putString("id", id); m.putString("name", info.name); m.putString("role", info.role)
                 m.putInt("gwHops", info.gwHops); m.putString("transport", "ble")
+                m.putString("channel", info.channel)
                 arr.pushMap(m)
             }
         }
@@ -305,11 +363,12 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private fun floodPacket(pkt: ByteArray, excludeAddr: String? = null) {
         val isUpstreamVoice = pkt[0] == 0x02.toByte() && !endpointName.startsWith("GW:") && myBestParent.isNotEmpty()
         if (isUpstreamVoice) {
-            val p = peers[myBestParent] ?: return
-            if (System.currentTimeMillis() - p.lastSeen >= PEER_TTL_MS) return
-            val a = p.bleAddr ?: return
-            if (a != excludeAddr) sendToAddr(a, pkt)
-            return
+            val p = peers[myBestParent]; val a = p?.bleAddr
+            val linked = a != null && (clientLinks[a]?.ready == true || serverLinks[a]?.ready == true)
+            if (p != null && a != null && linked && System.currentTimeMillis() - p.lastSeen < PEER_TTL_MS) {
+                if (a != excludeAddr) { sendToAddr(a, pkt); return }
+            }
+            // Came from the parent (downstream), or the parent link is gone: flood instead of dropping it.
         }
         val addrs = LinkedHashSet<String>()
         for ((a, l) in clientLinks) if (l.ready) addrs.add(a)
@@ -321,6 +380,22 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private fun sendToAddr(addr: String, pkt: ByteArray) {
         val link = clientLinks[addr]?.takeIf { it.ready } ?: serverLinks[addr]?.takeIf { it.ready } ?: return
         enqueue(link, pkt)
+    }
+
+    private fun wireName(s: String) = String(utf8Prefix(s, 24), Charsets.UTF_8)
+    private fun isSelf(sender: String) =
+        sender == wireName(endpointName) || (previousName.isNotEmpty() && sender == wireName(previousName))
+    private fun refreshLinks() {
+        readyLinks = clientLinks.values.count { it.ready } + serverLinks.values.count { it.ready }
+    }
+
+    /** Listen gate + WAN de-duplication: a gateway we already hear through LiveKit must not play twice. */
+    private fun shouldPlay(sender: String, ch: String): Boolean {
+        val c = ch.lowercase()
+        val listen = rxChannels
+        if (listen == null) { if (!ch.equals(activeChannel, ignoreCase = true)) return false }
+        else if (!listen.contains(c)) return false
+        return !wanSpeakers.contains("$c|${sender.lowercase()}")
     }
 
     private fun handlePacket(data: ByteArray, srcAddr: String) {
@@ -337,7 +412,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         val ch = String(data, 10 + sLen, cLen, Charsets.UTF_8)
         if (!markSeen(pid)) return
 
-        if (sender.isNotEmpty() && sender != endpointName) {
+        val self = isSelf(sender)
+        if (sender.isNotEmpty() && !self) {
             val role = if ((flags and 1) != 0 || sender.startsWith("GW:")) "gateway" else "peer"
             val repParent = if (type == 0x01.toByte() && data.size > hdr) String(data, hdr, data.size - hdr, Charsets.UTF_8) else ""
             val existing = peers[sender]
@@ -345,15 +421,22 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             val rssi = addrRssi[bid] ?: existing?.rssi ?: -65
             peers[sender] = PeerInfo(sender, role, gwHops,
                 if (type == 0x01.toByte()) repParent else (existing?.reportedParent ?: ""),
-                rssi, bid, System.currentTimeMillis())
-            emitPeers()
+                rssi, bid, System.currentTimeMillis(), ch)
+            // The same user after a GW<->P2P switch replaces the old entry instead of counting twice.
+            val alias = when {
+                sender.startsWith("GW:") -> "P2P:" + sender.substring(3)
+                sender.startsWith("P2P:") -> "GW:" + sender.substring(4)
+                else -> null
+            }
+            val replaced = alias != null && peers.remove(alias) != null
+            // Never per voice frame (50/s per talker): only when the UI-visible state changed.
+            if (existing == null || replaced || existing.channel != ch || existing.role != role) emitPeers()
         }
-        if (type == 0x02.toByte() && sender != endpointName &&
-            ch.equals(activeChannel, ignoreCase = true) && data.size > hdr) {
+        if (type == 0x02.toByte() && !self && data.size > hdr && shouldPlay(sender, ch)) {
             emitStat("rx")
-            enqueuePlayback(decodeFramedAdpcm(data, hdr, data.size - hdr))
+            enqueuePlayback(sender, decodeFramedAdpcm(data, hdr, data.size - hdr))
         }
-        if (type == 0x03.toByte() && sender != endpointName && data.size > hdr) {
+        if (type == 0x03.toByte() && !self && data.size > hdr) {
             val json = String(data, hdr, data.size - hdr, Charsets.UTF_8)
             val m = Arguments.createMap(); m.putString("sender", sender); m.putString("json", json)
             emit("MeshControlMessage", m)
@@ -497,7 +580,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 requestCodedPhy(null, d)
                 if (Build.VERSION.SDK_INT >= 26) try { gattServer?.readPhy(d) } catch (_: Exception) {}
             } else if (ns == BluetoothProfile.STATE_DISCONNECTED) {
-                serverLinks.remove(addr); subscribedAddrs.remove(addr); ctrlUntil.remove("S:$addr")
+                serverLinks.remove(addr); subscribedAddrs.remove(addr); ctrlUntil.remove("S:$addr"); refreshLinks()
                 emitLog("BLE", "Periph", "central disconnected ${addr.takeLast(5)} status=$status")
             }
         }
@@ -534,7 +617,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             if (enable) subscribedAddrs.add(d.address) else subscribedAddrs.remove(d.address)
             onBle {
                 val l = serverLinks[d.address] ?: Link(d.address, false).also { it.device = d; serverLinks[d.address] = it }
-                l.ready = enable
+                l.ready = enable; refreshLinks()
                 emitLog("BLE", "Periph", "${if (enable) "subscribed" else "unsubscribed"} ${d.address.takeLast(5)}")
                 if (enable) sendHelloNow() else { l.q.clear(); ctrlUntil.remove(l.key) }
             }
@@ -648,7 +731,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private fun dropClient(link: Link) {
         if (clientLinks[link.addr] === link) clientLinks.remove(link.addr)
         link.tag?.let { if (tagToAddr[it] == link.addr) tagToAddr.remove(it) }
-        ctrlUntil.remove(link.key); link.q.clear()
+        ctrlUntil.remove(link.key); link.q.clear(); refreshLinks()
         try { link.gatt?.disconnect() } catch (_: Exception) {}
         try { link.gatt?.close() } catch (_: Exception) {}
     }
@@ -699,7 +782,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) = onBle {
             if (!live(g)) return@onBle
             emitLog("BLE", "Central", "notify=${status == BluetoothGatt.GATT_SUCCESS} ${link.addr.takeLast(5)}")
-            if (status == BluetoothGatt.GATT_SUCCESS) { link.ready = true; sendHelloNow() } else dropClient(link)
+            if (status == BluetoothGatt.GATT_SUCCESS) { link.ready = true; refreshLinks(); sendHelloNow() } else dropClient(link)
         }
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) = onBle {
             if (clientLinks[link.addr] === link) onLinkSent(link)
@@ -716,13 +799,39 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     }
 
     // ───────────────────────────── Audio ─────────────────────────────
-    private fun enqueuePlayback(samples: ShortArray) {
+    private fun enqueuePlayback(sender: String, samples: ShortArray) {
         if (samples.isEmpty()) return
+        val now = SystemClock.uptimeMillis()
         rxLock.withLock {
-            while (rxQueue.size >= RX_QUEUE_MAX) rxQueue.removeFirst()
-            rxQueue.addLast(samples)
+            val st = streams.getOrPut(sender) { RxStream() }
+            if (st.q.isEmpty()) st.firstAt = now
+            st.q.addLast(samples); st.lastAt = now
+            if (st.q.size > JITTER_MAX) while (st.q.size > JITTER_PREBUFFER) st.q.removeFirst()
             rxCond.signal()
         }
+    }
+
+    /** Caller holds rxLock. Pulls one 20 ms frame from every playing talker and mixes them; null = silence. */
+    private fun mixNext(now: Long): ShortArray? {
+        var mix: IntArray? = null
+        val iter = streams.values.iterator()
+        while (iter.hasNext()) {
+            val st = iter.next()
+            if (st.q.isEmpty()) {
+                st.buffering = true
+                if (now - st.lastAt > STREAM_IDLE_MS) iter.remove()
+                continue
+            }
+            if (st.buffering) {
+                if (st.q.size < JITTER_PREBUFFER && now - st.firstAt < JITTER_FLUSH_MS) continue
+                st.buffering = false
+            }
+            val f = st.q.removeFirst()
+            val m = mix ?: IntArray(FRAME_SAMPLES).also { a -> mix = a }
+            for (i in 0 until minOf(f.size, FRAME_SAMPLES)) m[i] += f[i].toInt()
+        }
+        val m = mix ?: return null
+        return ShortArray(FRAME_SAMPLES) { i -> m[i].coerceIn(-32768, 32767).toShort() }
     }
 
     private fun startAudioThreads(gen: Int) {
@@ -731,56 +840,68 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     }
 
     private fun stopAudioThreads() {
-        rxLock.withLock { rxQueue.clear(); rxCond.signalAll() }
+        rxLock.withLock { streams.clear(); rxCond.signalAll() }
         for (t in listOf(micThread, playThread)) { try { t?.join(400) } catch (_: Exception) {} }
         micThread = null; playThread = null
     }
 
     private fun alive(gen: Int) = running && gen == generation
 
+    private fun newPlaybackTrack(): AudioTrack {
+        val minBuf = AudioTrack.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        // Same usage as WebRTC (voice communication): USAGE_MEDIA was ducked in MODE_IN_COMMUNICATION,
+        // ignored the speaker/earpiece/Bluetooth choice and was invisible to the echo canceller.
+        // Routing belongs to LiveKit's AudioSwitch, so no setPreferredDevice here.
+        val t = AudioTrack.Builder()
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(SAMPLE_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+            .setBufferSizeInBytes(maxOf(minBuf * 2, FRAME_SAMPLES * 2 * 4)).setTransferMode(AudioTrack.MODE_STREAM).build()
+        emitLog("BLE", "Audio", "playback ready 8kHz minBuf=$minBuf")
+        return t
+    }
+
+    /** While anyone is talking we write one frame (mix or silence) per slot and let the blocking write
+     *  pace us at the hardware clock, so BLE jitter is absorbed by the jitter buffers, not by underruns. */
     private fun playbackLoop(gen: Int) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         var track: AudioTrack? = null
-        try {
-            val minBuf = AudioTrack.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val t = AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(SAMPLE_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                .setBufferSizeInBytes(maxOf(minBuf * 2, 3200)).setTransferMode(AudioTrack.MODE_STREAM).build()
-            track = t
-            // Loudspeaker routing (iOS: overrideOutputAudioPort(.speaker)).
-            try {
-                val am = reactCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }?.let { t.setPreferredDevice(it) }
-            } catch (_: Exception) {}
-            t.play()
-            val silence = ShortArray(320)                   // 40 ms primer (iOS FIX 5)
-            t.write(silence, 0, silence.size)
-            emitLog("BLE", "Audio", "playback ready 8kHz minBuf=$minBuf")
-            var idle = true; var lastFrame = 0L
-            while (alive(gen)) {
-                val frame: ShortArray? = rxLock.withLock {
-                    if (rxQueue.isEmpty()) rxCond.await(30, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    rxQueue.removeFirstOrNull()
-                }
-                val now = SystemClock.uptimeMillis()
-                if (frame == null) { if (!idle && now - lastFrame > 200) idle = true; continue }
-                if (idle) {
-                    // New talk-spurt: re-prime so BLE jitter doesn't starve the first frames (no click).
-                    t.write(silence, 0, silence.size); idle = false
-                }
-                t.write(frame, 0, frame.size)
-                lastFrame = now
-            }
-        } catch (e: Exception) {
-            emitLog("ERR", "Audio", "playback err: ${e.message}")
-        } finally {
-            try { track?.pause(); track?.flush(); track?.stop() } catch (_: Exception) {}
-            try { track?.release() } catch (_: Exception) {}
+        val silence = ShortArray(FRAME_SAMPLES)
+        var lastVoice = 0L
+        fun close() {
+            val t = track ?: return
+            track = null
+            try { t.pause(); t.flush(); t.stop() } catch (_: Exception) {}
+            try { t.release() } catch (_: Exception) {}
         }
+        try {
+            while (alive(gen)) {
+                try {
+                    val idleMs = SystemClock.uptimeMillis() - lastVoice
+                    val pending = rxLock.withLock {
+                        if (idleMs > 1000 && streams.values.none { it.q.isNotEmpty() }) rxCond.await(250, TimeUnit.MILLISECONDS)
+                        streams.values.any { it.q.isNotEmpty() }
+                    }
+                    if (!pending && idleMs > 1000) {          // nobody talking: park the output
+                        if (idleMs > 10_000) close()
+                        else track?.let { if (it.playState == AudioTrack.PLAYSTATE_PLAYING) { it.pause(); it.flush() } }
+                        continue
+                    }
+                    if (pending) lastVoice = SystemClock.uptimeMillis()
+                    val t = track ?: newPlaybackTrack().also { track = it }
+                    if (t.playState != AudioTrack.PLAYSTATE_PLAYING) t.play()
+                    val out = rxLock.withLock { mixNext(SystemClock.uptimeMillis()) } ?: silence
+                    val n = t.write(out, 0, out.size)
+                    if (n < 0) { emitLog("WARN", "Audio", "AudioTrack write=$n, reopening"); close(); Thread.sleep(50) }
+                } catch (e: InterruptedException) {
+                    return
+                } catch (e: Exception) {
+                    emitLog("ERR", "Audio", "playback err: ${e.message}, retrying"); close()
+                    try { Thread.sleep(300) } catch (_: InterruptedException) { return }
+                }
+            }
+        } finally { close() }
     }
 
     private fun openRecorder(rate: Int): AudioRecord? {
@@ -799,63 +920,99 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         return null
     }
 
+    /** Single mic owner: while WebRTC records, share its samples; otherwise open our own AudioRecord.
+     *  Two AudioRecords at different rates restart the input HAL (and starve it on emulators). */
     private fun captureLoop(gen: Int) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         var rec: AudioRecord? = null; var recRate = CAPTURE_RATE
-        val dec = Decimator2()
+        var aec: AcousticEchoCanceler? = null; var ns: NoiseSuppressor? = null
+        var rs = Resampler(CAPTURE_RATE)
         val inBuf = ShortArray(320)                         // 20 ms @ 16 kHz
-        val decBuf = ShortArray(inBuf.size / 2 + 2)
         val frame = ShortArray(FRAME_SAMPLES); var fill = 0
-        var lastFailLog = 0L
-        fun closeRec() { try { rec?.stop() } catch (_: Exception) {}; try { rec?.release() } catch (_: Exception) {}; rec = null }
+        var lastFailLog = 0L; var wantSince = 0L; var lastLevel = 0L; var fromWebRtc = false
+        fun closeRec() {
+            if (rec == null) return
+            try { aec?.release() } catch (_: Exception) {}
+            try { ns?.release() } catch (_: Exception) {}
+            aec = null; ns = null
+            try { rec?.stop() } catch (_: Exception) {}
+            try { rec?.release() } catch (_: Exception) {}
+            rec = null
+        }
+        fun feed(pcm: ShortArray, count: Int, rate: Int) {
+            if (rs.inRate != rate) { rs = Resampler(rate); fill = 0 }
+            val src = rs.process(pcm, count)
+            var i = 0
+            while (i < src.size) {
+                val n = minOf(FRAME_SAMPLES - fill, src.size - i)
+                System.arraycopy(src, i, frame, fill, n); fill += n; i += n
+                if (fill < FRAME_SAMPLES) continue
+                fill = 0
+                if (loopbackActive) { enqueuePlayback("loopback", frame.copyOf()); continue }
+                if (!micLive || activeChannel.isEmpty()) continue
+                val now = SystemClock.uptimeMillis()
+                if (now - lastLevel >= 100) {
+                    var sum = 0.0
+                    for (k in 0 until FRAME_SAMPLES) { val f = frame[k].toDouble() / 32768.0; sum += f * f }
+                    val rms = kotlin.math.sqrt(sum / FRAME_SAMPLES).toFloat()
+                    if (rms > 0.012f) {
+                        lastLevel = now
+                        val lm = Arguments.createMap(); lm.putDouble("rms", rms.toDouble())
+                        emit("MeshAudioLevel", lm)
+                    }
+                }
+                val adpcm = encodeFramedAdpcm(frame, FRAME_SAMPLES)
+                bleHandler.post { sendVoiceFrame(adpcm) }
+            }
+        }
         try {
             while (alive(gen)) {
-                val shouldCapture = loopbackActive || (micLive && activeChannel.isNotEmpty())
+                val isGw = endpointName.startsWith("GW:")
+                // A gateway with no mesh neighbours has nobody to send to: leave the mic to LiveKit.
+                val shouldCapture = loopbackActive || (micLive && activeChannel.isNotEmpty() && (!isGw || readyLinks > 0))
+                wantMic = shouldCapture
                 if (!shouldCapture) {
+                    closeRec(); fill = 0; wantSince = 0L; webrtcMic.clear()
+                    try { Thread.sleep(20) } catch (_: InterruptedException) { break }
+                    continue
+                }
+                val now = SystemClock.uptimeMillis()
+                if (wantSince == 0L) wantSince = now
+                if (now - webrtcMicAt < WEBRTC_MIC_FRESH_MS) {
                     if (rec != null) { closeRec(); fill = 0 }
-                    try { Thread.sleep(40) } catch (_: InterruptedException) { break }
+                    if (!fromWebRtc) { fromWebRtc = true; emitLog("BLE", "Audio", "mic shared from WebRTC") }
+                    val c = try { webrtcMic.pollFirst(40, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { break }
+                    if (c != null) feed(c.pcm, c.pcm.size, c.rate)
                     continue
                 }
                 if (rec == null) {
+                    if (isGw && !loopbackActive && now - wantSince < GW_MIC_GRACE_MS) {
+                        try { Thread.sleep(20) } catch (_: InterruptedException) { break }
+                        continue
+                    }
                     recRate = CAPTURE_RATE
-                    rec = openRecorder(CAPTURE_RATE) ?: openRecorder(SAMPLE_RATE).also { recRate = SAMPLE_RATE }
-                    if (rec == null) {
-                        val now = SystemClock.uptimeMillis()
+                    val opened = openRecorder(CAPTURE_RATE) ?: openRecorder(SAMPLE_RATE).also { recRate = SAMPLE_RATE }
+                    if (opened == null) {
                         if (now - lastFailLog > 5000) { lastFailLog = now; emitLog("ERR", "Audio", "AudioRecord unavailable (RECORD_AUDIO?)") }
                         try { Thread.sleep(500) } catch (_: InterruptedException) { break }
                         continue
                     }
-                    resetCodec(); dec.reset(); fill = 0
+                    rec = opened
+                    try { if (AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(opened.audioSessionId)?.also { it.enabled = true } } catch (_: Exception) {}
+                    try { if (NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(opened.audioSessionId)?.also { it.enabled = true } } catch (_: Exception) {}
+                    rs = Resampler(recRate); fill = 0; fromWebRtc = false
                     emitLog("BLE", "Audio", "mic open ${recRate}Hz")
                 }
                 val want = if (recRate == CAPTURE_RATE) inBuf.size else FRAME_SAMPLES
-                val read = try { rec!!.read(inBuf, 0, want) } catch (_: Exception) { -1 }
-                if (read <= 0) { closeRec(); continue }
-                val outN: Int; val src: ShortArray
-                if (recRate == CAPTURE_RATE) { outN = dec.process(inBuf, read, decBuf); src = decBuf }
-                else { outN = read; src = inBuf }
-                var i = 0
-                while (i < outN) {
-                    val n = minOf(FRAME_SAMPLES - fill, outN - i)
-                    System.arraycopy(src, i, frame, fill, n); fill += n; i += n
-                    if (fill == FRAME_SAMPLES) {
-                        fill = 0
-                        if (loopbackActive) enqueuePlayback(frame.copyOf())
-                        else if (micLive && activeChannel.isNotEmpty()) {
-                            var sum = 0.0
-                            for (s in 0 until FRAME_SAMPLES) { val f = frame[s].toDouble() / 32768.0; sum += f * f }
-                            val rms = kotlin.math.sqrt(sum / FRAME_SAMPLES).toFloat()
-                            if (rms > 0.012f) {
-                                val lm = Arguments.createMap(); lm.putDouble("rms", rms.toDouble())
-                                emit("MeshAudioLevel", lm)
-                            }
-                            val adpcm = encodeFramedAdpcm(frame, FRAME_SAMPLES)
-                            bleHandler.post { sendVoiceFrame(adpcm) }
-                        }
-                    }
+                val read = try { rec?.read(inBuf, 0, want) ?: -1 } catch (_: Exception) { -1 }
+                if (read <= 0) {
+                    closeRec()
+                    try { Thread.sleep(20) } catch (_: InterruptedException) { break }
+                    continue
                 }
+                feed(inBuf, read, recRate)
             }
-        } finally { closeRec() }
+        } finally { wantMic = false; closeRec() }
     }
 
     // ───────────────────────────── Lifecycle (bleHandler) ─────────────────────────────
@@ -898,7 +1055,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         val tick = object : Runnable {
             override fun run() {
                 if (!running) return
-                sendHelloNow(); emitPeers()
+                refreshLinks(); sendHelloNow(); emitPeers()
                 val now = SystemClock.uptimeMillis()
                 for (l in clientLinks.values.toList() + serverLinks.values.toList())
                     if (l.busy && now - l.busySince > LINK_BUSY_TIMEOUT_MS) { l.busy = false; pump(l) }
@@ -923,13 +1080,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         try { server?.clearServices() } catch (_: Exception) {}
         try { server?.close() } catch (_: Exception) {}
         gattServer = null; meshChar = null
-        ctrlUntil.clear(); addrRssi.clear()
+        ctrlUntil.clear(); addrRssi.clear(); readyLinks = 0
     }
 
     private fun stopInternal() {
         running = false; generation++
         tearDownBle()
-        stopAudioThreads()
+        stopAudioThreads(); detachWebRtcMic()
         peers.clear(); seenIds.clear(); seenOrder.clear()
     }
 
@@ -938,14 +1095,24 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     fun startMeshNode(name: String, advertise: Boolean, discover: Boolean, promise: Promise) {
         bleHandler.post {
             if (running && name == endpointName) { promise.resolve(true); return@post }
+            val sameUser = name.substringAfter(':') == endpointName.substringAfter(':')
+            if (running && sameUser && advertise == shouldAdvertise && discover == (scanner != null)) {
+                // GW <-> P2P is only a role change: keep GATT links, advertising and audio threads alive.
+                emitLog("BLE", "Node", "role switch $endpointName -> $name (links kept)")
+                previousName = endpointName; endpointName = name
+                peers.remove(wireName(name)); myBestParent = ""; myGwHops = 255
+                sendHelloNow(); emitPeers()
+                promise.resolve(true); return@post
+            }
             if (running) stopInternal()
-            endpointName = name
+            endpointName = name; previousName = ""
             peers.clear(); seenIds.clear(); seenOrder.clear(); myBestParent = ""; myGwHops = 255
-            rxLock.withLock { rxQueue.clear() }
+            rxLock.withLock { streams.clear() }
             running = true
             val gen = ++generation
             try {
                 setupBle(name, advertise, discover)
+                attachWebRtcMic()
                 startAudioThreads(gen)
                 promise.resolve(true)
             } catch (e: Exception) {
@@ -966,10 +1133,23 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         p.resolve(true)
     }
 
+    /** listen: channels whose mesh audio may play. wan: "channel|identity" already audible through LiveKit. */
+    @ReactMethod
+    fun setMeshRxFilter(listen: ReadableArray, wan: ReadableArray, p: Promise) {
+        val l = HashSet<String>(); val w = HashSet<String>()
+        for (i in 0 until listen.size()) listen.getString(i)?.let { l.add(wireName(it).lowercase()) }
+        for (i in 0 until wan.size()) wan.getString(i)?.let {
+            val k = it.lastIndexOf('|')
+            if (k > 0) w.add("${wireName(it.substring(0, k)).lowercase()}|${wireName("GW:" + it.substring(k + 1)).lowercase()}")
+        }
+        rxChannels = l; wanSpeakers = w
+        p.resolve(true)
+    }
+
     @ReactMethod
     fun startLoopbackTest(enabled: Boolean, p: Promise) {
         loopbackActive = enabled
-        if (!enabled) rxLock.withLock { rxQueue.clear() }
+        if (!enabled) rxLock.withLock { streams.remove("loopback") }
         p.resolve(true)
     }
 

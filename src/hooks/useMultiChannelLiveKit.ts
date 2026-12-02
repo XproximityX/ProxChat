@@ -1,9 +1,12 @@
 ﻿import { useState, useCallback, useEffect, useRef } from 'react';
-import { Alert, NativeEventEmitter, NativeModules, PermissionsAndroid, Platform } from 'react-native';
+import { Alert, AppState, NativeEventEmitter, NativeModules, PermissionsAndroid, Platform } from 'react-native';
 import { AudioSession } from '@livekit/react-native';
-import { Room, RoomEvent, Track, createLocalAudioTrack, LocalAudioTrack } from 'livekit-client';
+import { DisconnectReason, RemoteAudioTrack, Room, RoomEvent, Track } from 'livekit-client';
 import { ChannelState } from '../types/channel';
 import { API_BASE_URL, LIVEKIT_WS_URL } from '../config/serverEndpoints';
+import { applyAudioRoute, AudioRoute } from '../services/audioSession';
+
+export type { AudioRoute };
 
 interface HookProps {
   config: {
@@ -13,491 +16,482 @@ interface HookProps {
     vadThreshold: number;
     noiseCancellation?: boolean;
     onRoomConnectionChange?: () => void;
+    /** The server no longer knows our token (restart or expiry) while channels are waiting to reconnect. */
+    onAuthExpired?: () => void;
   };
 }
 
-export type AudioRoute = 'speaker' | 'earpiece';
+/** A channel the user is in, independent of whether LiveKit is currently connected for it. */
+interface Membership {
+  pin: string;
+  connecting: boolean;
+  /** Set when the server removed us on purpose: reconnecting would fight it (e.g. same login on two phones). */
+  blocked: boolean;
+}
+
+class TokenError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+const RECOVERY_INTERVAL_MS = 4000;
+const TOKEN_TIMEOUT_MS = 6000;
+const LOCAL_TOKENS = ['', 'offline-authenticated', 'relay-only'];
+const FATAL_DISCONNECTS: (DisconnectReason | undefined)[] = [
+  DisconnectReason.DUPLICATE_IDENTITY,
+  DisconnectReason.PARTICIPANT_REMOVED,
+  DisconnectReason.ROOM_DELETED,
+];
+
+const sameSpeaking = (a: Record<string, string[]>, b: Record<string, string[]>) => {
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every(k => b[k] && a[k].length === b[k].length && a[k].every((v, i) => v === b[k][i]))
+  );
+};
 
 export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   const [channels, setChannels] = useState<ChannelState[]>([]);
   const channelsRef = useRef<ChannelState[]>([]);
-  channelsRef.current = channels;
+  // The ref is written first so async mic work always sees the latest intent, not the last render.
+  const updateChannels = useCallback((fn: (prev: ChannelState[]) => ChannelState[]) => {
+    channelsRef.current = fn(channelsRef.current);
+    setChannels(channelsRef.current);
+  }, []);
 
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [speakingUsers, setSpeakingUsers] = useState<Record<string, string[]>>({});
+  const [wanAudible, setWanAudible] = useState<string[]>([]);
   const [audioRoute, setAudioRoute] = useState<AudioRoute>('speaker');
+  const audioRouteRef = useRef<AudioRoute>('speaker');
+
+  /** Live LiveKit rooms only. A closed room is removed at once so nothing is ever routed to a dead session. */
   const rooms = useRef<Map<string, Room>>(new Map());
-  const offlineRooms = useRef<Set<string>>(new Set());
-  const sharedMicTrackRef = useRef<LocalAudioTrack | null>(null);
+  const memberships = useRef<Map<string, Membership>>(new Map());
   const remoteSpeakers = useRef<Map<string, Set<string>>>(new Map());
+  const micSyncing = useRef<Set<Room>>(new Set());
+  const micDirty = useRef<Set<Room>>(new Set());
   const holdUntil = useRef<number>(0);
   const audioSessionStartedRef = useRef<boolean>(false);
-  const onRoomConnectionChangeRef = useRef(config.onRoomConnectionChange);
-  useEffect(() => { onRoomConnectionChangeRef.current = config.onRoomConnectionChange; });
+  const configRef = useRef(config);
+  configRef.current = config;
 
-  const ensureSharedMicTrack = useCallback(async (): Promise<LocalAudioTrack> => {
-    if (!sharedMicTrackRef.current || sharedMicTrackRef.current.mediaStreamTrack.readyState === 'ended') {
-      const created = await createLocalAudioTrack({
-        echoCancellation: true,
-        noiseSuppression: config.noiseCancellation ?? true,
-        autoGainControl: true,
-      });
-      const raw = created.mediaStreamTrack as MediaStreamTrack & { _realStop?: () => void };
-      if (!raw._realStop) {
-        raw._realStop = raw.stop.bind(raw);
-        raw.stop = () => {};
-        try {
-          Object.defineProperty(raw, 'enabled', { get: () => true, set: () => {}, configurable: true });
-        } catch {}
-      }
-      sharedMicTrackRef.current = created;
-    }
-    return sharedMicTrackRef.current;
-  }, [config.noiseCancellation]);
+  const isRoomLive = useCallback((name: string) => rooms.current.get(name)?.state === 'connected', []);
 
-  const stopSharedMicTrack = useCallback(() => {
-    if (sharedMicTrackRef.current) {
-      const raw = sharedMicTrackRef.current.mediaStreamTrack as MediaStreamTrack & { _realStop?: () => void };
-      raw._realStop?.();
-      sharedMicTrackRef.current = null;
-    }
-  }, []);
-
-  const applyAudioRoute = useCallback(async (route: AudioRoute) => {
+  const ensureAudioSession = useCallback(async () => {
+    if (audioSessionStartedRef.current) return;
+    audioSessionStartedRef.current = true;
+    await applyAudioRoute(audioRouteRef.current);
     try {
-      if (Platform.OS === 'android') {
-        const preferredOutputList: ('bluetooth' | 'headset' | 'speaker' | 'earpiece')[] =
-          route === 'speaker'
-            ? ['bluetooth', 'headset', 'speaker', 'earpiece']
-            : ['bluetooth', 'headset', 'earpiece', 'speaker'];
-
-        await AudioSession.configureAudio({
-          android: {
-            audioTypeOptions: {
-              manageAudioFocus: true,
-              audioMode: 'inCommunication',
-              audioFocusMode: 'gain',
-              audioStreamType: 'voiceCall',
-              audioAttributesUsageType: 'voiceCommunication',
-              audioAttributesContentType: 'speech',
-            },
-            preferredOutputList,
-          },
-        });
-
-        const outputs = await AudioSession.getAudioOutputs().catch(() => [] as string[]);
-        const hasExternal = outputs.some(o => o === 'bluetooth' || o === 'headset');
-        if (hasExternal) {
-          const targetExt = outputs.includes('bluetooth') ? 'bluetooth' : 'headset';
-          await AudioSession.selectAudioOutput(targetExt).catch(() => {});
-        } else {
-          await AudioSession.selectAudioOutput(route).catch(() => {});
-        }
-      } else {
-        await AudioSession.configureAudio({
-          ios: {
-            defaultOutput: route,
-          },
-        });
-        const outputs = await AudioSession.getAudioOutputs().catch(() => [] as string[]);
-        const hasExternal = outputs.some(o => o === 'bluetooth' || o === 'headset');
-        if (!hasExternal) {
-          await AudioSession.selectAudioOutput(route).catch(() => {});
-        }
-      }
-    } catch {}
+      await AudioSession.startAudioSession();
+    } catch {
+      audioSessionStartedRef.current = false;
+    }
   }, []);
 
   const toggleAudioRoute = useCallback(async () => {
-    const next: AudioRoute = audioRoute === 'speaker' ? 'earpiece' : 'speaker';
+    const next: AudioRoute = audioRouteRef.current === 'speaker' ? 'earpiece' : 'speaker';
+    audioRouteRef.current = next;
     setAudioRoute(next);
     await applyAudioRoute(next);
-  }, [audioRoute, applyAudioRoute]);
+  }, []);
 
   const toggleParticipants = useCallback((name: string) => {
-    setChannels(prev =>
+    updateChannels(prev =>
       prev.map(c => (c.name === name ? { ...c, showParticipants: !c.showParticipants } : c))
     );
+  }, [updateChannels]);
+
+  const syncMembers = useCallback((name: string) => {
+    const room = rooms.current.get(name);
+    const self = configRef.current.username.trim();
+    const members = [self, ...Array.from(room?.remoteParticipants.values() ?? []).map(p => p.identity)];
+    updateChannels(prev =>
+      prev.map(c => (c.name === name ? { ...c, memberCount: members.length, activeSpeakers: members } : c))
+    );
+  }, [updateChannels]);
+
+  /**
+   * Remote playback gate. Tracks stay subscribed and are gated by volume: unsubscribing on every remote
+   * mute/unmute renegotiated the peer connection on each push-to-talk and cut the first syllables.
+   */
+  const syncRemoteAudio = useCallback(() => {
+    const playing = new Set<string>();
+    const audible: string[] = [];
+    for (const ch of channelsRef.current) {
+      const room = rooms.current.get(ch.name);
+      if (!room) continue;
+      room.remoteParticipants.forEach(participant => {
+        const idKey = participant.identity.trim().toLowerCase();
+        participant.audioTrackPublications.forEach(pub => {
+          if (!pub.isDesired) pub.setSubscribed(true);
+          const live = !pub.isMuted;
+          // Someone talking in two shared channels is played once.
+          const play = ch.isListening && !(live && playing.has(idKey));
+          if (play && live) playing.add(idKey);
+          pub.setEnabled(ch.isListening);
+          const track = pub.track;
+          if (track instanceof RemoteAudioTrack) {
+            const volume = play ? 1 : 0;
+            if (track.getVolume() !== volume) track.setVolume(volume);
+            if (live && room.state === 'connected') audible.push(`${ch.name}|${participant.identity}`);
+          }
+        });
+      });
+    }
+    setWanAudible(prev => (prev.join('\n') === audible.join('\n') ? prev : audible));
   }, []);
+
+  useEffect(() => { syncRemoteAudio(); }, [channels, syncRemoteAudio]);
+
+  /** Drives the room's mic to the channel's current mute state; overlapping calls collapse into one loop. */
+  const syncMic = useCallback(async (name: string) => {
+    const room = rooms.current.get(name);
+    if (!room) return;
+    // Keyed by room: a publish stuck in a dying room must not block the mic of its replacement.
+    micDirty.current.add(room);
+    if (micSyncing.current.has(room)) return;
+    micSyncing.current.add(room);
+    try {
+      while (micDirty.current.delete(room)) {
+        const ch = channelsRef.current.find(c => c.name === name);
+        if (!ch || rooms.current.get(name) !== room || room.state !== 'connected') break;
+        // Each room owns its track, so muting one channel cannot silence another and no server round trip
+        // (whose late reply could re-mute a live mic) is involved.
+        const ns = configRef.current.noiseCancellation ?? true;
+        await room.localParticipant.setMicrophoneEnabled(!ch.isMuted, {
+          echoCancellation: true,
+          noiseSuppression: ns,
+          autoGainControl: ns,
+        });
+      }
+    } catch {
+      // Retried by the recovery timer and on reconnect.
+    } finally {
+      micSyncing.current.delete(room);
+      micDirty.current.delete(room);
+    }
+  }, []);
+
+  /** Throws TokenError for a server refusal, anything else for "WAN not usable right now". */
+  const connectRoom = useCallback(
+    async (name: string, mode: 'join' | 'create'): Promise<void> => {
+      const member = memberships.current.get(name);
+      if (!member || member.connecting || rooms.current.has(name)) return;
+      member.connecting = true;
+      let room: Room | null = null;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), TOKEN_TIMEOUT_MS);
+        let token: string;
+        try {
+          const res = await fetch(`${API_BASE_URL}/token`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${configRef.current.authToken}`,
+            },
+            body: JSON.stringify({ roomName: name, mode, pin: member.pin }),
+            signal: controller.signal,
+          });
+          const data = await res.json();
+          if (!res.ok || !data.token) throw new TokenError(res.status, data.error || 'Unable to connect to channel');
+          token = data.token;
+        } finally {
+          clearTimeout(timer);
+        }
+
+        await ensureAudioSession();
+        const ns = configRef.current.noiseCancellation ?? true;
+        const created = new Room({
+          audioCaptureDefaults: { autoGainControl: ns, echoCancellation: true, noiseSuppression: ns },
+        });
+        room = created;
+        const notify = () => configRef.current.onRoomConnectionChange?.();
+        const refresh = () => {
+          if (rooms.current.get(name) !== created) return;
+          syncMembers(name);
+          syncRemoteAudio();
+        };
+        created
+          .on(RoomEvent.ParticipantConnected, refresh)
+          .on(RoomEvent.ParticipantDisconnected, refresh)
+          .on(RoomEvent.ConnectionStateChanged, refresh)
+          .on(RoomEvent.TrackPublished, syncRemoteAudio)
+          .on(RoomEvent.TrackSubscribed, syncRemoteAudio)
+          .on(RoomEvent.TrackUnsubscribed, syncRemoteAudio)
+          .on(RoomEvent.TrackMuted, syncRemoteAudio)
+          .on(RoomEvent.TrackUnmuted, syncRemoteAudio)
+          .on(RoomEvent.Reconnected, () => { refresh(); syncMic(name); notify(); })
+          .on(RoomEvent.Disconnected, reason => {
+            if (rooms.current.get(name) === created) {
+              rooms.current.delete(name);
+              remoteSpeakers.current.delete(name);
+              const m = memberships.current.get(name);
+              if (m && FATAL_DISCONNECTS.includes(reason)) m.blocked = true;
+              syncMembers(name);
+              syncRemoteAudio();
+            }
+            notify();
+          })
+          .on(RoomEvent.ActiveSpeakersChanged, speakers => {
+            remoteSpeakers.current.set(
+              name,
+              new Set(speakers.filter(p => !p.isLocal).map(p => p.identity))
+            );
+          });
+
+        await created.connect(LIVEKIT_WS_URL, token);
+        if (memberships.current.get(name) !== member) {
+          // The user left while we were connecting.
+          await created.disconnect();
+          return;
+        }
+        rooms.current.set(name, created);
+        remoteSpeakers.current.set(name, new Set());
+        refresh();
+        syncMic(name);
+      } catch (err) {
+        room?.disconnect().catch(() => {});
+        throw err;
+      } finally {
+        member.connecting = false;
+      }
+    },
+    [ensureAudioSession, syncMembers, syncMic, syncRemoteAudio]
+  );
 
   const leaveChannel = useCallback(
     async (name: string) => {
+      if (!memberships.current.delete(name)) return;
       const room = rooms.current.get(name);
-      const wasOffline = offlineRooms.current.delete(name);
-      if (room || wasOffline) {
-        if (room) {
-          await room.disconnect();
-          rooms.current.delete(name);
-        }
-        remoteSpeakers.current.delete(name);
-        setChannels(prev => prev.filter(c => c.name !== name));
-        setSpeakingUsers(prev => {
-          const next = { ...prev };
-          delete next[name];
-          return next;
-        });
-        if (rooms.current.size === 0 && offlineRooms.current.size === 0) {
-          stopSharedMicTrack();
-          await AudioSession.stopAudioSession();
-          audioSessionStartedRef.current = false;
-        }
+      rooms.current.delete(name);
+      remoteSpeakers.current.delete(name);
+      updateChannels(prev => prev.filter(c => c.name !== name));
+      setSpeakingUsers(prev => {
+        const next = { ...prev };
+        delete next[name];
+        return next;
+      });
+      await room?.disconnect().catch(() => {});
+      if (memberships.current.size === 0 && audioSessionStartedRef.current) {
+        audioSessionStartedRef.current = false;
+        await AudioSession.stopAudioSession().catch(() => {});
       }
     },
-    [stopSharedMicTrack]
+    [updateChannels]
   );
 
   const joinChannel = useCallback(
     async (rawName: string, mode: 'join' | 'create' = 'join', rawPin: string = ''): Promise<boolean> => {
       const name = rawName.trim();
-      const pin = rawPin.trim();
-      const user = config.username.trim();
-      const ip = config.serverIp.trim();
-      if (!name || !user || !ip || !config.authToken || rooms.current.has(name) || offlineRooms.current.has(name)) return false;
+      const { username, serverIp, authToken } = configRef.current;
+      // The server treats names case-insensitively: a second spelling would kick our own first connection.
+      const joined = Array.from(memberships.current.keys()).some(n => n.toLowerCase() === name.toLowerCase());
+      if (!name || !username.trim() || !serverIp.trim() || !authToken || joined) return false;
 
-      try {
-        const res = await fetch(`${API_BASE_URL}/token`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${config.authToken}`,
-          },
-          body: JSON.stringify({ roomName: name, mode, pin }),
-        });
-        const data = await res.json();
-        if (!res.ok || !data.token) {
-          if (require('react-native').AppState.currentState === 'active') Alert.alert('Channel Notice', data.error || 'Unable to connect to channel');
-          return false;
+      const member: Membership = { pin: rawPin.trim(), connecting: false, blocked: false };
+      memberships.current.set(name, member);
+      if (authToken !== 'offline-authenticated') {
+        try {
+          await connectRoom(name, mode);
+        } catch (err) {
+          if (err instanceof TokenError) {
+            if (memberships.current.get(name) === member) memberships.current.delete(name);
+            if (AppState.currentState === 'active') Alert.alert('Channel Notice', err.message);
+            return false;
+          }
+          // WAN unusable: continue over the mesh; the recovery timer moves the channel to LiveKit later.
         }
-
-        await applyAudioRoute(audioRoute);
-        if (!audioSessionStartedRef.current) {
-          await AudioSession.startAudioSession();
-          audioSessionStartedRef.current = true;
-        }
-
-        const room = new Room({
-          audioCaptureDefaults: {
-            autoGainControl: config.noiseCancellation ?? true,
-            echoCancellation: config.noiseCancellation ?? true,
-            noiseSuppression: config.noiseCancellation ?? true,
-          },
-        });
-        const getMembers = () => [
-          user,
-          ...Array.from(room.remoteParticipants.values()).map(p => p.identity),
-        ];
-        const syncCount = () =>
-          setChannels(prev =>
-            prev.map(c =>
-              c.name === name
-                ? { ...c, memberCount: room.remoteParticipants.size + 1, activeSpeakers: getMembers() }
-                : c
-            )
-          );
-
-        room.on(RoomEvent.ParticipantConnected, syncCount);
-        room.on(RoomEvent.ParticipantDisconnected, syncCount);
-        room.on(RoomEvent.TrackMuted, () => setSpeakingUsers(prev => ({ ...prev })));
-        room.on(RoomEvent.TrackUnmuted, () => setSpeakingUsers(prev => ({ ...prev })));
-        room.on(RoomEvent.Disconnected, () => { onRoomConnectionChangeRef.current?.(); });
-        room.on(RoomEvent.Reconnected, () => { onRoomConnectionChangeRef.current?.(); });
-        room.on(RoomEvent.ActiveSpeakersChanged, speakers => {
-          const activeRemotes = new Set(
-            speakers.filter(p => p.identity !== user).map(p => p.identity)
-          );
-          remoteSpeakers.current.set(name, activeRemotes);
-        });
-
-        await room.connect(LIVEKIT_WS_URL, data.token);
-        rooms.current.set(name, room);
-        remoteSpeakers.current.set(name, new Set());
-
-        setChannels(prev =>
-          prev.some(c => c.name === name)
-            ? prev
-            : [
-                ...prev,
-                {
-                  id: name,
-                  name,
-                  createdAt: new Date(),
-                  memberCount: room.remoteParticipants.size + 1,
-                  isMuted: true,
-                  isListening: true,
-                  activeSpeakers: getMembers(),
-                  showParticipants: false,
-                },
-              ]
-        );
-        return true;
-      } catch {
-        await applyAudioRoute(audioRoute);
-        if (!audioSessionStartedRef.current) {
-          await AudioSession.startAudioSession();
-          audioSessionStartedRef.current = true;
-        }
-        offlineRooms.current.add(name);
-        remoteSpeakers.current.set(name, new Set());
-        setChannels(prev =>
-          prev.some(c => c.name === name)
-            ? prev
-            : [
-                ...prev,
-                {
-                  id: name,
-                  name,
-                  createdAt: new Date(),
-                  memberCount: 1,
-                  isMuted: true,
-                  isListening: true,
-                  activeSpeakers: [user],
-                  showParticipants: false,
-                },
-              ]
-        );
-        return true;
       }
+      if (memberships.current.get(name) !== member) return false;
+      await ensureAudioSession();
+      updateChannels(prev =>
+        prev.some(c => c.name === name)
+          ? prev
+          : [
+              ...prev,
+              {
+                id: name,
+                name,
+                createdAt: new Date(),
+                memberCount: 1,
+                isMuted: true,
+                isListening: true,
+                activeSpeakers: [username.trim()],
+                showParticipants: false,
+              },
+            ]
+      );
+      syncMembers(name);
+      return true;
     },
-    [config, audioRoute, applyAudioRoute]
+    [connectRoom, ensureAudioSession, syncMembers, updateChannels]
   );
-  useEffect(() => {
-    const activeAudioIdentities = new Set<string>();
-    const selfId = config.username.trim().toLowerCase();
 
-    for (const ch of channels) {
-      const room = rooms.current.get(ch.name);
-      if (!room) continue;
-      room.remoteParticipants.forEach(participant => {
-        const idKey = participant.identity.trim().toLowerCase();
-        const isSelf = idKey === selfId;
-        participant.audioTrackPublications.forEach(pub => {
-          const isTrackLive = !pub.isMuted;
-          const shouldPlay = ch.isListening && !isSelf && isTrackLive && !activeAudioIdentities.has(idKey);
-          if (shouldPlay) {
-            activeAudioIdentities.add(idKey);
+  // Recovery: rejoin channels whose LiveKit room is gone and re-assert the mic state on live ones.
+  const recoveringRef = useRef(false);
+  const recover = useCallback(async () => {
+    if (recoveringRef.current) return;
+    recoveringRef.current = true;
+    try {
+      for (const ch of channelsRef.current) {
+        const member = memberships.current.get(ch.name);
+        if (!member) continue;
+        const room = rooms.current.get(ch.name);
+        if (room) {
+          if (room.state === 'connected' && room.localParticipant.isMicrophoneEnabled === ch.isMuted) {
+            syncMic(ch.name);
           }
-          if (pub.isSubscribed !== shouldPlay) {
-            pub.setSubscribed(shouldPlay);
+          continue;
+        }
+        if (member.blocked || member.connecting || LOCAL_TOKENS.includes(configRef.current.authToken)) continue;
+        try {
+          await connectRoom(ch.name, 'join');
+        } catch (err) {
+          if (!(err instanceof TokenError)) return; // still offline
+          if (err.status === 404) await connectRoom(ch.name, 'create').catch(() => {});
+          else if (err.status === 403) member.blocked = true;
+          else if (err.status === 401) {
+            configRef.current.onAuthExpired?.();
+            return;
           }
-        });
-      });
+        }
+      }
+    } finally {
+      recoveringRef.current = false;
     }
-  }, [channels, speakingUsers, config.username]);
+  }, [connectRoom, syncMic]);
+
+  useEffect(() => {
+    recover(); // immediately after a token refresh
+    const timer = setInterval(recover, RECOVERY_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [recover, config.authToken]);
 
   const toggleListen = useCallback((name: string) => {
-    setChannels(prev =>
+    updateChannels(prev =>
       prev.map(c => (c.name === name ? { ...c, isListening: !c.isListening } : c))
     );
-  }, []);
+  }, [updateChannels]);
 
-  const setRoomMicLive = useCallback(
-    async (room: Room, live: boolean) => {
-      let pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
-      if (!pub || !pub.track) {
-        if (!live) return;
-        const shared = await ensureSharedMicTrack();
-        pub = await room.localParticipant.publishTrack(shared.mediaStreamTrack, {
-          source: Track.Source.Microphone,
-        });
-      }
-
-      if (live) {
-        if (sharedMicTrackRef.current) {
-          sharedMicTrackRef.current.mediaStreamTrack.enabled = true;
-          await sharedMicTrackRef.current.unmute().catch(() => {});
-        }
-        if (pub?.isMuted) {
-          await pub.unmute().catch(() => {});
-        }
-      }
-
-      if (pub?.trackSid) {
-        await fetch(`${API_BASE_URL}/mute-track`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${config.authToken}`,
-          },
-          body: JSON.stringify({
-            roomName: room.name,
-            trackSid: pub.trackSid,
-            muted: !live,
-          }),
-        }).catch(() => {});
-      }
-    },
-    [ensureSharedMicTrack, config.serverIp, config.authToken]
-  );
+  const prepareMic = useCallback(async () => {
+    if (Platform.OS === 'android') {
+      await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO).catch(() => {});
+      await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT).catch(() => {});
+    }
+    await ensureAudioSession();
+  }, [ensureAudioSession]);
 
   const toggleBroadcast = useCallback(
     async (name: string) => {
-      const room = rooms.current.get(name);
-      const isOffline = offlineRooms.current.has(name);
       const current = channelsRef.current.find(c => c.name === name);
-      if ((!room && !isOffline) || !current) return;
+      if (!current) return;
       const nextMuted = !current.isMuted;
-      if (!nextMuted) {
-        if (Platform.OS === 'android') {
-          await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
-          await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT).catch(() => {});
-        }
-        await applyAudioRoute(audioRoute);
-        if (!audioSessionStartedRef.current) {
-          await AudioSession.startAudioSession();
-          audioSessionStartedRef.current = true;
-        }
-        const isRoomConnected = room?.state === 'connected';
-        if (isOffline || !isRoomConnected) await ensureSharedMicTrack();
-      }
-      const isRoomConnected = room?.state === 'connected';
-      if (room && isRoomConnected) {
-        await setRoomMicLive(room, !nextMuted).catch(() => {});
-      } else if (sharedMicTrackRef.current) {
-        sharedMicTrackRef.current.mediaStreamTrack.enabled = !nextMuted;
-      }
-      NativeModules.MeshNearbyModule?.setActiveMeshChannel?.(name, !nextMuted).catch(() => {});
-      setChannels(prev =>
-        prev.map(c => (c.name === name ? { ...c, isMuted: nextMuted } : c))
-      );
+      if (!nextMuted) await prepareMic();
+      // State drives both transports: syncMic for LiveKit, useMeshRelay for the native mesh.
+      updateChannels(prev => prev.map(c => (c.name === name ? { ...c, isMuted: nextMuted } : c)));
+      await syncMic(name);
     },
-    [audioRoute, applyAudioRoute, setRoomMicLive]
+    [prepareMic, syncMic, updateChannels]
   );
 
-  useEffect(() => {
-    const enabled = config.noiseCancellation ?? true;
-    const mediaTrack = sharedMicTrackRef.current?.mediaStreamTrack;
-    if (mediaTrack && typeof mediaTrack.applyConstraints === 'function') {
-      mediaTrack
-        .applyConstraints({
-          noiseSuppression: enabled,
-          echoCancellation: enabled,
-          autoGainControl: enabled,
-        })
-        .catch(() => {});
-    }
-  }, [config.noiseCancellation]);
+  const toggleAllListening = useCallback(() => {
+    const target = !channelsRef.current.some(c => c.isListening);
+    updateChannels(prev => prev.map(c => ({ ...c, isListening: target })));
+  }, [updateChannels]);
 
-  // Android P2P speaking indicator: listen for native RMS events from MeshNearbyModule
-  // when in offline/P2P mode (sharedMicTrack active but no LiveKit room stats available).
+  const toggleAllBroadcasting = useCallback(async () => {
+    const targetMuted = channelsRef.current.some(c => !c.isMuted);
+    if (!targetMuted) await prepareMic();
+    updateChannels(prev => prev.map(c => ({ ...c, isMuted: targetMuted })));
+    await Promise.all(channelsRef.current.map(c => syncMic(c.name)));
+  }, [prepareMic, syncMic, updateChannels]);
+
+  // Mesh speaking indicator: native RMS events while a channel has no LiveKit stats to read.
   useEffect(() => {
     if (!NativeModules.MeshNearbyModule) return;
     const emitter = new NativeEventEmitter(NativeModules.MeshNearbyModule);
     const sub = emitter.addListener('MeshAudioLevel', (evt: { rms?: number }) => {
       const rms = typeof evt.rms === 'number' ? evt.rms : 0;
-      const minLevel = Math.max(0.012, config.vadThreshold * 0.015);
-      if (rms >= minLevel) holdUntil.current = Date.now() + 550;
-      const localGated = rms >= minLevel || Date.now() < holdUntil.current;
-      if (!localGated) return;
-      setIsSpeaking(true);
-      const user = config.username.trim() || 'You';
-      setSpeakingUsers(prev => {
-        const next = { ...prev };
-        for (const name of offlineRooms.current) {
-          const ch = channelsRef.current.find(c => c.name === name);
-          if (!ch || ch.isMuted) continue;
-          if (!next[name]?.includes(user)) {
-            next[name] = [...(next[name] ?? []), user];
-          }
-        }
-        return next;
-      });
+      if (rms < Math.max(0.012, configRef.current.vadThreshold * 0.015)) return;
+      if (channelsRef.current.some(c => !c.isMuted && !isRoomLive(c.name))) {
+        holdUntil.current = Date.now() + 550;
+      }
     });
     return () => sub.remove();
-  }, [config.vadThreshold, config.username]);
+  }, [isRoomLive]);
 
   useEffect(() => {
+    let busy = false;
     const timer = setInterval(async () => {
-      const minLevel = Math.max(0.01, config.vadThreshold * 0.2);
-      let detectedLocalSpeech = false;
-
-      for (const [name, room] of rooms.current.entries()) {
-        const ch = channelsRef.current.find(c => c.name === name);
-        if (!ch || ch.isMuted) continue;
-        const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
-        if (!pub || !pub.track?.sender) continue;
-        const stats = await pub.track.sender.getStats().catch(() => null);
-        if (!stats) continue;
-        stats.forEach((report: { type?: string; kind?: string; audioLevel?: number }) => {
-          if (
-            (report.type === 'media-source' || report.type === 'track') &&
-            report.kind === 'audio' &&
-            typeof report.audioLevel === 'number' &&
-            report.audioLevel >= minLevel
-          ) {
-            detectedLocalSpeech = true;
+      if (busy) return;
+      busy = true;
+      try {
+        const minLevel = Math.max(0.01, config.vadThreshold * 0.2);
+        for (const [name, room] of Array.from(rooms.current.entries())) {
+          const ch = channelsRef.current.find(c => c.name === name);
+          if (!ch || ch.isMuted) continue;
+          const sender = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track?.sender;
+          if (!sender) continue;
+          const stats = await sender.getStats().catch(() => null);
+          if (!stats) continue;
+          let speech = false;
+          stats.forEach((report: { type?: string; kind?: string; audioLevel?: number }) => {
+            if (
+              (report.type === 'media-source' || report.type === 'track') &&
+              report.kind === 'audio' &&
+              typeof report.audioLevel === 'number' &&
+              report.audioLevel >= minLevel
+            ) {
+              speech = true;
+            }
+          });
+          if (speech) {
+            holdUntil.current = Date.now() + 550;
+            break;
           }
-        });
-        if (detectedLocalSpeech) break;
+        }
+
+        const localGated = Date.now() < holdUntil.current;
+        setIsSpeaking(localGated);
+
+        const user = config.username.trim() || 'You';
+        const activeRemoteIds = new Set<string>();
+        remoteSpeakers.current.forEach(set => set.forEach(id => activeRemoteIds.add(id)));
+
+        const nextSpeaking: Record<string, string[]> = {};
+        for (const ch of channelsRef.current) {
+          const list: string[] = [];
+          if (localGated && !ch.isMuted) list.push(user);
+          rooms.current.get(ch.name)?.remoteParticipants.forEach(p => {
+            const hasLiveAudio = Array.from(p.audioTrackPublications.values()).some(pub => !pub.isMuted);
+            if (hasLiveAudio && activeRemoteIds.has(p.identity) && !list.includes(p.identity)) list.push(p.identity);
+          });
+          nextSpeaking[ch.name] = list;
+        }
+        // A new object every 150 ms re-rendered the whole screen and reposted the notification 7x per second.
+        setSpeakingUsers(prev => (sameSpeaking(prev, nextSpeaking) ? prev : nextSpeaking));
+      } finally {
+        busy = false;
       }
-
-      if (detectedLocalSpeech) holdUntil.current = Date.now() + 550;
-      const localGated = detectedLocalSpeech || Date.now() < holdUntil.current;
-      setIsSpeaking(localGated);
-
-      const user = config.username.trim() || 'You';
-      const activeRemoteIds = new Set<string>();
-      remoteSpeakers.current.forEach(set => set.forEach(id => activeRemoteIds.add(id)));
-
-      const nextSpeaking: Record<string, string[]> = {};
-      rooms.current.forEach((room, name) => {
-        const list: string[] = [];
-        const ch = channelsRef.current.find(c => c.name === name);
-        if (localGated && ch && !ch.isMuted) list.push(user);
-
-        room.remoteParticipants.forEach(p => {
-          const hasLiveAudio = Array.from(p.audioTrackPublications.values()).some(pub => !pub.isMuted);
-          const isSpeakingInRoom = remoteSpeakers.current.get(name)?.has(p.identity) ?? false;
-          if (hasLiveAudio && (isSpeakingInRoom || activeRemoteIds.has(p.identity))) {
-            if (!list.includes(p.identity)) list.push(p.identity);
-          }
-        });
-
-        nextSpeaking[name] = list;
-      });
-      setSpeakingUsers(nextSpeaking);
     }, 150);
     return () => clearInterval(timer);
   }, [config.vadThreshold, config.username]);
 
   useEffect(
     () => () => {
-      rooms.current.forEach(r => r.disconnect());
+      memberships.current.clear();
+      const open = Array.from(rooms.current.values());
       rooms.current.clear();
       remoteSpeakers.current.clear();
-      stopSharedMicTrack();
-      AudioSession.stopAudioSession();
+      open.forEach(r => r.disconnect().catch(() => {}));
+      AudioSession.stopAudioSession().catch(() => {});
     },
-    [stopSharedMicTrack]
+    []
   );
-
-  const toggleAllListening = useCallback(() => {
-    const anyListening = channelsRef.current.some(c => c.isListening);
-    const target = !anyListening;
-    setChannels(prev => prev.map(c => ({ ...c, isListening: target })));
-  }, []);
-
-  const toggleAllBroadcasting = useCallback(async () => {
-    const anyBroadcasting = channelsRef.current.some(c => !c.isMuted);
-    const targetMuted = anyBroadcasting;
-    if (!targetMuted) {
-      if (Platform.OS === 'android') {
-        await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
-        await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT).catch(() => {});
-      }
-      await applyAudioRoute(audioRoute);
-        if (!audioSessionStartedRef.current) {
-          await AudioSession.startAudioSession();
-          audioSessionStartedRef.current = true;
-        }
-    }
-    for (const c of channelsRef.current) {
-      const room = rooms.current.get(c.name);
-      if (room) {
-        await setRoomMicLive(room, !targetMuted);
-      }
-    }
-    setChannels(prev => prev.map(c => ({ ...c, isMuted: targetMuted })));
-  }, [audioRoute, applyAudioRoute, setRoomMicLive]);
 
   return {
     channels,
@@ -510,10 +504,8 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     toggleParticipants,
     isSpeaking,
     speakingUsers,
+    wanAudible,
     audioRoute,
     toggleAudioRoute,
   };
 };
-
-
-

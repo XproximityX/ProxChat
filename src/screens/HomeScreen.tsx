@@ -14,6 +14,7 @@ import { WifiGatewayIcon, OfflineP2pIcon } from '../components/MeshIcons';
 import { MiniHudView } from '../components/MiniHudView';
 import { initLockScreenComms, syncLockScreenNotification, LockActionId } from '../services/lockScreenNotification';
 import { API_BASE_URL } from '../config/serverEndpoints';
+import { mergeParticipants } from '../utils/participants';
 
 interface Session {
   serverIp: string;
@@ -24,8 +25,12 @@ interface Session {
 interface ServerRoom {
   name: string;
   numParticipants: number;
+  participants: string[];
   hasPin: boolean;
 }
+
+/** Server participant lists older than this no longer count (WAN lost): mesh and LiveKit take over. */
+const SERVER_ROSTER_TTL_MS = 10000;
 
 export const HomeScreen: React.FC = () => {
   const [session, setSession] = useState<Session | null>(null);
@@ -38,14 +43,18 @@ export const HomeScreen: React.FC = () => {
   const [isMiniMode, setIsMiniMode] = useState(false);
   const [serverRooms, setServerRooms] = useState<ServerRoom[]>([]);
   const isFetchingRef = useRef(false);
+  const [rosterFresh, setRosterFresh] = useState(false);
+  const rosterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (rosterTimerRef.current) clearTimeout(rosterTimerRef.current); }, []);
   const forceReachCheckRef = useRef<(() => void) | undefined>(undefined);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [diagLogs, setDiagLogs] = useState<LogEntry[]>([]);
 
   useEffect(() => {
-    const unsub = meshLogger.subscribe((logs) => setDiagLogs(logs));
-    return () => unsub();
-  }, []);
+    // Only while visible: every log line would otherwise re-render the whole screen.
+    if (!showDiagnostics) return;
+    return meshLogger.subscribe((logs) => setDiagLogs(logs));
+  }, [showDiagnostics]);
 
   const {
     channels,
@@ -58,6 +67,7 @@ export const HomeScreen: React.FC = () => {
     toggleParticipants,
     isSpeaking,
     speakingUsers,
+    wanAudible,
     audioRoute,
     toggleAudioRoute,
   } = useMultiChannelLiveKit({
@@ -68,18 +78,21 @@ export const HomeScreen: React.FC = () => {
       vadThreshold,
       noiseCancellation,
       onRoomConnectionChange: () => forceReachCheckRef.current?.(),
+      // fetchServerRooms logs back in with the saved credentials for this marker token.
+      onAuthExpired: () => setSession((s) => (s ? { ...s, authToken: 'offline-authenticated' } : s)),
     },
   });
 
   const activeMeshChannel = channels.find((c) => !c.isMuted)?.name ?? channels.at(0)?.name ?? '';
   const isMeshMicLive = channels.some((c) => !c.isMuted);
-  const isMeshListening = channels.some((c) => c.isListening);
+  const meshListenChannels = channels.filter((c) => c.isListening).map((c) => c.name);
   const { meshState, toggleGateway, toggleOfflineP2p, forceMeshOff, toggleLoopback, forceReachabilityCheck } = useMeshRelay(
     session?.serverIp ?? '',
     session?.username ?? '',
     activeMeshChannel,
     isMeshMicLive,
-    isMeshListening
+    meshListenChannels,
+    wanAudible
   );
   forceReachCheckRef.current = forceReachabilityCheck;
 
@@ -131,7 +144,7 @@ export const HomeScreen: React.FC = () => {
     if (!session?.serverIp || isFetchingRef.current || session?.authToken === 'relay-only') return;
     isFetchingRef.current = true;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 1500);
+    const timeout = setTimeout(() => controller.abort(), 5000);
     try {
       const res = await fetch(`${API_BASE_URL}/rooms?t=${Date.now()}`, {
         headers: { 'Cache-Control': 'no-cache', Connection: 'close' },
@@ -139,12 +152,16 @@ export const HomeScreen: React.FC = () => {
       });
       const data = await res.json();
       if (res.ok && Array.isArray(data.rooms)) {
-        const mapped = data.rooms.map((r: { name?: string; numParticipants?: number; hasPin?: boolean }) => ({
+        const mapped = data.rooms.map((r: { name?: string; numParticipants?: number; participants?: unknown; hasPin?: boolean }): ServerRoom => ({
           name: String(r.name ?? ''),
           numParticipants: Number(r.numParticipants ?? 0),
+          participants: Array.isArray(r.participants) ? r.participants.map(String) : [],
           hasPin: Boolean(r.hasPin),
         }));
-        setServerRooms(mapped);
+        setServerRooms((prev) => (JSON.stringify(prev) === JSON.stringify(mapped) ? prev : mapped));
+        setRosterFresh(true);
+        if (rosterTimerRef.current) clearTimeout(rosterTimerRef.current);
+        rosterTimerRef.current = setTimeout(() => setRosterFresh(false), SERVER_ROSTER_TTL_MS);
         await AsyncStorage.setItem('voice_cached_rooms_v1', JSON.stringify(mapped)).catch(() => {});
         if (session.authToken === 'offline-authenticated') {
           const raw = await SecureStore.getItemAsync('voice_saved_credentials_v1').catch(() => null);
@@ -170,11 +187,20 @@ export const HomeScreen: React.FC = () => {
       clearTimeout(timeout);
       isFetchingRef.current = false;
     }
+  }, [session?.serverIp, session?.username, session?.authToken]);
+
+  useEffect(() => {
+    if (!session?.serverIp) return;
+    // Names for offline use only, and never over a live poll result.
+    AsyncStorage.getItem('voice_cached_rooms_v1').then((raw) => {
+      if (!raw) return;
+      const cached: ServerRoom[] = JSON.parse(raw).map((r: ServerRoom) => ({ ...r, numParticipants: 0, participants: [] }));
+      setServerRooms((prev) => (prev.length > 0 ? prev : cached));
+    }).catch(() => {});
   }, [session?.serverIp]);
 
   useEffect(() => {
     if (!session) return;
-    AsyncStorage.getItem('voice_cached_rooms_v1').then((raw) => { if (raw) setServerRooms(JSON.parse(raw)); }).catch(() => {});
     let active = true;
     const loop = async () => {
       while (active) {
@@ -186,6 +212,20 @@ export const HomeScreen: React.FC = () => {
     return () => { active = false; };
   }, [session, fetchServerRooms]);
 
+  // Single source for every user count on screen: LiveKit + fresh server roster + mesh peers, case-insensitive.
+  const rosterFor = (name: string) =>
+    rosterFresh ? serverRooms.find((r) => r.name.toLowerCase() === name.toLowerCase())?.participants ?? [] : [];
+  const displayChannels = channels.map((c) => {
+    const members = mergeParticipants(c.name, c.activeSpeakers, rosterFor(c.name), meshState.peers);
+    return { ...c, activeSpeakers: members, memberCount: members.length };
+  });
+  const roomCount = (room: ServerRoom) => {
+    const joined = displayChannels.find((c) => c.name.toLowerCase() === room.name.toLowerCase());
+    if (joined) return joined.memberCount;
+    const merged = mergeParticipants(room.name, [], rosterFor(room.name), meshState.peers).length;
+    return Math.max(merged, rosterFresh ? room.numParticipants : 0);
+  };
+
   if (!session) {
     return <LoginScreen onLoginSuccess={setSession} />;
   }
@@ -194,7 +234,7 @@ export const HomeScreen: React.FC = () => {
     return (
       <MiniHudView
         username={session.username}
-        channels={channels}
+        channels={displayChannels}
         speakingUsers={speakingUsers}
         isSpeaking={isSpeaking}
         audioRoute={audioRoute}
@@ -517,7 +557,7 @@ export const HomeScreen: React.FC = () => {
                     }}
                   >
                     <Text style={{ color: '#FFFFFF', fontSize: 14, fontWeight: '600' }}>{room.name}</Text>
-                    <Text style={{ color: '#9CA3AF', fontSize: 12 }}>({room.numParticipants})</Text>
+                    <Text style={{ color: '#9CA3AF', fontSize: 12 }}>({roomCount(room)})</Text>
                     {isJoined ? (
                       <Text style={{ color: '#4ADE80', fontSize: 10, fontWeight: '800' }}>JOINED</Text>
                     ) : room.hasPin ? (
@@ -595,7 +635,7 @@ export const HomeScreen: React.FC = () => {
             <Text style={{ color: '#9CA3AF', fontSize: 12, fontWeight: '700', letterSpacing: 0.5, marginBottom: 10 }}>
               CONNECTED CHANNELS ({channels.length})
             </Text>
-            {channels.map((item) => (
+            {displayChannels.map((item) => (
               <ChannelCard
                 key={item.id}
                 channelName={item.name}
