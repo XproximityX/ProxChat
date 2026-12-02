@@ -232,6 +232,20 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var wanSpeakers: Set<String> = []      // "channel|gw:identity" already audible over LiveKit
   private var previousName = ""
 
+  // ── WAN bridge (bleQueue) ── flag bits beyond bit0 = gateway; same values as Android.
+  private let flagWan: UInt8 = 2         // came over WAN
+  private let flagNoWan: UInt8 = 4       // sender must not be bridged to WAN
+  private let flagFlood: UInt8 = 8       // carried by a proxy: Android relays must not narrow it to the gateway route
+  private let tapBatch = 2               // 40 ms of voice per JS event: one event per frame floods the JS thread
+  private let maxVoiceBody = 128
+  private var tapLocal = false
+  private var tapMesh = Set<String>()
+  private var wanMuted = false
+  private var txFlags: UInt8 = 0
+  private struct TapBuf { var data = Data(); var n = 0; var serial = 0 }
+  private var taps: [String: TapBuf] = [:]
+  private var tapSerial = 0
+
   private var running = false; private var micLive = false; private var loopbackActive = false
   private var shouldAdvertise = true; private var shouldDiscover = true
   private var endpointName = ""; private var activeChannel = ""
@@ -239,7 +253,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var sampleAccum: [Int16] = []; private var helloTimer: DispatchSourceTimer?
   private var hasListeners = false
   override static func requiresMainQueueSetup() -> Bool { return false }
-  override func supportedEvents() -> [String]! { return ["MeshPeersChanged", "MeshDebugLog", "MeshPacketStat", "MeshAudioLevel", "MeshControlMessage"] }
+  override func supportedEvents() -> [String]! { return ["MeshPeersChanged", "MeshDebugLog", "MeshPacketStat", "MeshAudioLevel", "MeshControlMessage", "MeshVoiceTap"] }
   private func emitLog(_ level: String, _ tag: String, _ msg: String) {
     guard hasListeners else { return }
     DispatchQueue.main.async { self.sendEvent(withName: "MeshDebugLog", body: ["level": level, "tag": tag, "msg": msg]) }
@@ -380,7 +394,56 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let pid = UInt32.random(in: 1...UInt32.max); _ = markSeen(pid)
     emitStat("tx")
     let body = encodeFramedAdpcm(chunk)
-    floodPacket(buildPacket(type: 0x02, ttl: maxTTL, pid: pid, isGw: isGateway, sender: endpointName, ch: activeChannel, body: body))
+    let pkt = buildPacket(type: 0x02, ttl: maxTTL, pid: pid, isGw: isGateway, sender: endpointName, ch: activeChannel, body: body, extraFlags: txFlags)
+    floodPacket(pkt)
+    if tapLocal { tap("local", activeChannel, endpointName, pkt) }
+  }
+
+  // ───────────────────────── WAN bridge (bleQueue) ─────────────────────────
+  // Whole voice packets cross LiveKit data channels with their original pid, so a frame that arrives over both
+  // BLE and WAN, or through two gateways, is dropped by markSeen like any other duplicate.
+
+  private func tap(_ kind: String, _ ch: String, _ sender: String, _ pkt: Data) {
+    guard pkt.count <= 255 else { return }
+    let key = kind + "|" + ch + "|" + sender
+    var b = taps[key] ?? TapBuf()
+    b.data.append(UInt8(pkt.count)); b.data.append(pkt); b.n += 1
+    if b.n == 1 {
+      tapSerial += 1
+      b.serial = tapSerial
+      let serial = tapSerial
+      bleQueue.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+        guard let self = self, self.taps[key]?.serial == serial else { return }
+        self.flushTap(key, kind, ch, sender)
+      }
+    }
+    taps[key] = b
+    if b.n >= tapBatch { flushTap(key, kind, ch, sender) }
+  }
+
+  private func flushTap(_ key: String, _ kind: String, _ ch: String, _ sender: String) {
+    guard let b = taps.removeValue(forKey: key), hasListeners else { return }
+    let payload: [String: Any] = ["kind": kind, "channel": ch, "sender": sender, "data": b.data.base64EncodedString()]
+    DispatchQueue.main.async { self.sendEvent(withName: "MeshVoiceTap", body: payload) }
+  }
+
+  /// The channel always comes from the LiveKit room, never from the packet a remote client sent.
+  private func injectOne(_ p: [UInt8], channel: String, play: Bool, flood: Bool) {
+    guard p.count >= 10, p[0] == 0x02 else { return }
+    let pid = (UInt32(p[2]) << 24) | (UInt32(p[3]) << 16) | (UInt32(p[4]) << 8) | UInt32(p[5])
+    let sLen = Int(p[8])
+    guard sLen > 0, sLen <= 24, p.count >= 10 + sLen else { return }
+    let sender = String(decoding: p[9..<(9 + sLen)], as: UTF8.self)
+    let hdr = 10 + sLen + Int(p[9 + sLen])
+    guard p.count > hdr + 3, p.count - hdr <= maxVoiceBody, !isSelf(sender), markSeen(pid) else { return }
+    let body = Data(p[hdr..<p.count])
+    if play && !wanMuted && shouldPlay(sender, wire(channel)) {
+      emitStat("rx")
+      enqueuePlaybackSamples(sender, decodeFramedAdpcm(body))
+    }
+    if flood {
+      floodPacket(buildPacket(type: 0x02, ttl: maxTTL, pid: pid, isGw: false, sender: sender, ch: channel, body: body, extraFlags: flagWan))
+    }
   }
 
   // ───────────────────────── Engine lifecycle (audioQueue) ─────────────────────────
@@ -397,7 +460,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     audioLock.unlock()
 
     // A gateway with no mesh neighbours has nobody to send to: leave the mic to LiveKit.
-    let demand = loopbackActive || (micLive && channelActive && (!isGateway || hasLinks))
+    let demand = loopbackActive || (micLive && channelActive && (!isGateway || hasLinks || tapLocal))
     captureEnabled = demand
     if demand {
       if micWantedSince == 0 { micWantedSince = now }
@@ -584,13 +647,13 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     DispatchQueue.main.async { self.sendEvent(withName: "MeshPeersChanged", body: ["peers": list]) }
   }
 
-  private func buildPacket(type: UInt8, ttl: UInt8, pid: UInt32, isGw: Bool, sender: String, ch: String, body: Data) -> Data {
+  private func buildPacket(type: UInt8, ttl: UInt8, pid: UInt32, isGw: Bool, sender: String, ch: String, body: Data, extraFlags: UInt8 = 0) -> Data {
     recomputeRoute()
     let sb = Data(sender.utf8.prefix(24)); let cb = Data(ch.utf8.prefix(24))
     var d = Data(capacity: 10 + sb.count + cb.count + body.count)
     d.append(type); d.append(ttl)
     var bePid = pid.bigEndian; d.append(Data(bytes: &bePid, count: 4))
-    d.append(isGw ? 1 : 0); d.append(UInt8(max(0, min(255, myGwHops))))
+    d.append((isGw ? 1 : 0) | extraFlags); d.append(UInt8(max(0, min(255, myGwHops))))
     d.append(UInt8(sb.count)); d.append(sb)
     d.append(UInt8(cb.count)); d.append(cb)
     d.append(body)
@@ -600,8 +663,8 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   // Voice bypasses the 100 ms hello/control de-dup window. Every packet goes through a short per-link queue:
   // CoreBluetooth silently drops writeWithoutResponse / updateValue when its own buffer is full.
   private func sendBleToId(_ key: String, packet: Data, targetCentral: CBCentral? = nil, targetPeriph: CBPeripheral? = nil) {
-    let isVoice = (packet.first == 0x02)
-    if !isVoice {
+    // Only hellos are rate-limited: a dropped 0x03 is a lost login, sign-up or proxy request.
+    if packet.first == 0x01 {
       let now = Date().timeIntervalSince1970
       if let until = inFlightUntil[key], now < until { return }
       inFlightUntil[key] = now + 0.100
@@ -729,7 +792,9 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let ch = String(decoding: bytes[(10 + sLen)..<hdr], as: UTF8.self)
     guard markSeen(pid) else { return }
     let fromSelf = isSelf(sender)
-    if !sender.isEmpty && !fromSelf {
+    // The talker of a WAN packet is not a radio neighbour: it must not enter the peer or routing tables.
+    let fromWan = (flags & flagWan) != 0
+    if !sender.isEmpty && !fromSelf && !fromWan {
       let role = ((flags & 1) != 0 || sender.hasPrefix("GW:")) ? "gateway" : "peer"
       var repParent = ""
       if type == 0x01 && bytes.count > hdr {
@@ -756,9 +821,16 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       if existing == nil || replaced || existing?.channel != ch || existing?.role != role { emitPeers() }
     }
     if case .mc = source { mcRx += 1 }
-    if type == 0x02 && !fromSelf && bytes.count > hdr && shouldPlay(sender, ch) {
+    if type == 0x02 && !fromSelf && (flags & (1 | flagWan | flagNoWan)) == 0 && tapMesh.contains(ch.lowercased()) {
+      tap("mesh", ch, sender, Data(bytes))
+    }
+    if type == 0x02 && !fromSelf && bytes.count > hdr && !(fromWan && wanMuted) && shouldPlay(sender, ch) {
       emitStat("rx")
       enqueuePlaybackSamples(sender, decodeFramedAdpcm(Data(bytes[hdr..<bytes.count])))
+    }
+    if type == 0x03 && !fromSelf && bytes.count > hdr && hasListeners {
+      let json = String(decoding: bytes[hdr..<bytes.count], as: UTF8.self)
+      DispatchQueue.main.async { self.sendEvent(withName: "MeshControlMessage", body: ["sender": sender, "json": json]) }
     }
     if ttl > 1 { var rel = Data(bytes); rel.replaceSubrange(1..<2, with: [ttl - 1]); floodPacket(rel, exclude: source) }
   }
@@ -978,7 +1050,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       self.central?.stopScan()
       for (_, p) in self.discoveredPeripherals { self.central?.cancelPeripheralConnection(p) }
       self.discoveredPeripherals.removeAll(); self.peripheralChars.removeAll()
-      self.inFlightUntil.removeAll(); self.txQueues.removeAll()
+      self.inFlightUntil.removeAll(); self.txQueues.removeAll(); self.taps.removeAll()
       self.peripheralMgr?.stopAdvertising(); self.peripheralMgr?.removeAllServices()
       self.subscribedCentrals.removeAll(); self.refreshLinks()
     }
@@ -1060,11 +1132,54 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     for case let entry as String in wan {
       guard let bar = entry.lastIndex(of: "|") else { continue }
       let ch = wire(String(entry[..<bar])).lowercased()
-      let who = wire("GW:" + String(entry[entry.index(after: bar)...])).lowercased()
-      w.insert(ch + "|" + who)
+      // Free accounts in LiveKit keep their P2P: name, so both spellings of the talker are the same voice.
+      for role in ["GW:", "P2P:"] {
+        let who = wire(role + String(entry[entry.index(after: bar)...])).lowercased()
+        w.insert(ch + "|" + who)
+      }
     }
     bleQueue.sync { self.rxChannels = l; self.wanSpeakers = w }
     resolver(true)
+  }
+
+  @objc func sendControlMessage(_ json: String, resolve resolver: @escaping RCTPromiseResolveBlock, reject rejecter: @escaping RCTPromiseRejectBlock) {
+    bleQueue.async {
+      guard self.running else { rejecter("MESH_ERR", "mesh not running", nil); return }
+      let pid = UInt32.random(in: 1...UInt32.max); _ = self.markSeen(pid)
+      self.floodPacket(self.buildPacket(type: 0x03, ttl: self.maxTTL, pid: pid, isGw: self.endpointName.hasPrefix("GW:"),
+                                        sender: self.endpointName, ch: self.activeChannel, body: Data(json.utf8)))
+      resolver(true)
+    }
+  }
+
+  /// local: emit our own voice frames for remote bridges. mesh: channels whose BLE voice is emitted for uplink.
+  /// muteWan: never play voice that came over WAN. noWan: ask gateways not to bridge our voice.
+  /// flood: our voice is carried by a proxy, so relays must not narrow it to the gateway route.
+  @objc func setWanBridge(_ local: Bool, mesh: NSArray, muteWan: Bool, noWan: Bool, flood: Bool, resolve resolver: RCTPromiseResolveBlock, reject rejecter: RCTPromiseRejectBlock) {
+    var m = Set<String>()
+    for case let name as String in mesh { m.insert(wire(name).lowercased()) }
+    bleQueue.sync {
+      self.tapLocal = local; self.tapMesh = m; self.wanMuted = muteWan
+      self.txFlags = (noWan ? self.flagNoWan : 0) | (flood ? self.flagFlood : 0)
+    }
+    audioQueue.async { [weak self] in self?.reconcileAudio() }
+    resolver(true)
+  }
+
+  /// data: base64 of [len][voice packet]... as produced by MeshVoiceTap on another phone.
+  @objc func injectWanVoice(_ data: String, channel: String, play: Bool, flood: Bool) {
+    guard let raw = Data(base64Encoded: data) else { return }
+    let bytes = [UInt8](raw)
+    bleQueue.async {
+      guard self.running else { return }
+      var o = 0
+      while o < bytes.count {
+        let n = Int(bytes[o])
+        if n == 0 || o + 1 + n > bytes.count { break }
+        self.injectOne(Array(bytes[(o + 1)..<(o + 1 + n)]), channel: channel, play: play, flood: flood)
+        o += 1 + n
+      }
+    }
   }
 
   @objc func startLoopbackTest(_ enabled: Bool, resolve resolver: RCTPromiseResolveBlock, reject rejecter: RCTPromiseRejectBlock) {

@@ -2,7 +2,7 @@ import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
-import { Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, Modal, FlatList, Platform, Share, StatusBar } from 'react-native';
+import { Alert, Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, Modal, FlatList, Platform, Share, StatusBar } from 'react-native';
 import { meshLogger, LogEntry } from '../mesh/meshDebugLogger';
 import { useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
 import { VadControls } from '../components/VadControls';
@@ -15,18 +15,31 @@ import { MiniHudView } from '../components/MiniHudView';
 import { initLockScreenComms, syncLockScreenNotification, LockActionId } from '../services/lockScreenNotification';
 import { API_BASE_URL } from '../config/serverEndpoints';
 import { mergeParticipants } from '../utils/participants';
+import { authenticate } from '../services/account';
+import { requestAuthViaGateway } from '../mesh/MeshRelayManager';
+import { useWanBridge } from '../mesh/useWanBridge';
+import { useWanQuota } from '../hooks/useWanQuota';
+import { FREE_CHANNELS, MAX_CUSTOM_CHANNELS, MAX_FREE_PER_CHANNEL, Session, isFreeChannel, utcDay } from '../types/session';
 
-interface Session {
-  serverIp: string;
-  username: string;
-  authToken: string;
-}
+const CREDS_STORE_KEY = 'voice_saved_credentials_v1';
+const readCreds = async () => {
+  const raw = await SecureStore.getItemAsync(CREDS_STORE_KEY).catch(() => null);
+  return raw ? JSON.parse(raw) : null;
+};
+const updateCreds = async (changes: object) => {
+  try {
+    const creds = await readCreds();
+    if (creds) await SecureStore.setItemAsync(CREDS_STORE_KEY, JSON.stringify({ ...creds, ...changes }));
+  } catch {}
+};
 
 interface ServerRoom {
   name: string;
   numParticipants: number;
   participants: string[];
   hasPin: boolean;
+  /** Free accounts connected through LiveKit. */
+  freeCount?: number;
 }
 
 /** Server participant lists older than this no longer count (WAN lost): mesh and LiveKit take over. */
@@ -47,6 +60,13 @@ export const HomeScreen: React.FC = () => {
   const rosterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => { if (rosterTimerRef.current) clearTimeout(rosterTimerRef.current); }, []);
   const forceReachCheckRef = useRef<(() => void) | undefined>(undefined);
+  const meshDataRef = useRef<((channel: string, payload: Uint8Array, topic?: string, identity?: string) => void) | undefined>(undefined);
+  // A free account uses WAN only while a pro gateway shares it and today's minutes last.
+  const [freeWan, setFreeWan] = useState(false);
+  const tier = session?.tier ?? 'relay';
+  const isPro = tier === 'pro';
+  // fetchServerRooms logs back in with the saved credentials for this marker token.
+  const handleAuthExpired = () => setSession((s) => (s && s.tier !== 'relay' ? { ...s, authToken: 'offline-authenticated' } : s));
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [diagLogs, setDiagLogs] = useState<LogEntry[]>([]);
 
@@ -70,16 +90,21 @@ export const HomeScreen: React.FC = () => {
     wanAudible,
     audioRoute,
     toggleAudioRoute,
+    getRoom,
+    getPin,
+    markMeshSpeaker,
   } = useMultiChannelLiveKit({
     config: {
       serverIp: session?.serverIp ?? '10.0.2.2',
       username: session?.username ?? '',
       authToken: session?.authToken ?? '',
+      tier,
+      wanAllowed: isPro || (tier === 'free' && freeWan),
       vadThreshold,
       noiseCancellation,
       onRoomConnectionChange: () => forceReachCheckRef.current?.(),
-      // fetchServerRooms logs back in with the saved credentials for this marker token.
-      onAuthExpired: () => setSession((s) => (s ? { ...s, authToken: 'offline-authenticated' } : s)),
+      onAuthExpired: handleAuthExpired,
+      onMeshData: (channel, payload, topic, identity) => meshDataRef.current?.(channel, payload, topic, identity),
     },
   });
 
@@ -92,9 +117,74 @@ export const HomeScreen: React.FC = () => {
     activeMeshChannel,
     isMeshMicLive,
     meshListenChannels,
-    wanAudible
+    wanAudible,
+    isPro
   );
   forceReachCheckRef.current = forceReachabilityCheck;
+
+  const proxyAuthBusyRef = useRef(false);
+  const [wanLeft, setWanLeft] = useState(true);
+  const { proBridgeHere, carrier, carrying, onRoomData, freeDevicesOn } = useWanBridge(
+    {
+      username: session?.username ?? '',
+      tier: session ? tier : null,
+      authToken: session?.authToken ?? '',
+      channels: channels.map((c) => c.name),
+      activeChannel: activeMeshChannel,
+      micChannels: channels.filter((c) => !c.isMuted).map((c) => c.name),
+      reachable: meshState.isServerReachable,
+      meshOn: meshState.manualOverride !== 'off',
+      isGateway: meshState.gatewayEnabled,
+      peers: meshState.peers,
+      wanLeft,
+    },
+    {
+      getRoom,
+      getPin,
+      onMeshSpeaker: markMeshSpeaker,
+      // Started offline from cached credentials: get a real session through a nearby device, then ask again.
+      onProxyAuthNeeded: async () => {
+        if (proxyAuthBusyRef.current) return;
+        proxyAuthBusyRef.current = true;
+        try {
+          const creds = await readCreds();
+          if (!creds?.password) return;
+          const r = await requestAuthViaGateway(creds.username, creds.password);
+          const { ok, authToken, tier: newTier } = r;
+          if (ok && authToken && newTier) {
+            setSession((s) => (s && s.tier !== 'relay' ? { ...s, authToken, tier: newTier } : s));
+          }
+        } catch {
+        } finally {
+          proxyAuthBusyRef.current = false;
+        }
+      },
+    }
+  );
+  meshDataRef.current = onRoomData;
+
+  const wanRemaining = useWanQuota(
+    session,
+    proBridgeHere,
+    tier === 'free' && channels.some((c) => getRoom(c.name)?.state === 'connected'),
+    (newTier) => {
+      setSession((s) => (s && s.tier !== 'relay' ? { ...s, tier: newTier } : s));
+      updateCreds({ tier: newTier });
+    },
+    handleAuthExpired
+  );
+  const hasWanLeft = wanRemaining === null || wanRemaining > 0;
+  useEffect(() => {
+    setWanLeft(hasWanLeft);
+    setFreeWan(proBridgeHere && hasWanLeft);
+  }, [proBridgeHere, hasWanLeft]);
+
+  // The server changed this account to Free: keep at most one of Alpha and Bravo.
+  useEffect(() => {
+    if (tier !== 'free') return;
+    const keep = channels.find((c) => isFreeChannel(c.name))?.name;
+    for (const c of channels) if (c.name !== keep) leaveChannel(c.name);
+  }, [tier, channels, leaveChannel]);
 
   const gwAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'gateway' && meshState.peers.length > 0;
   const p2pAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'offline_p2p' && meshState.peers.length > 0;
@@ -152,11 +242,12 @@ export const HomeScreen: React.FC = () => {
       });
       const data = await res.json();
       if (res.ok && Array.isArray(data.rooms)) {
-        const mapped = data.rooms.map((r: { name?: string; numParticipants?: number; participants?: unknown; hasPin?: boolean }): ServerRoom => ({
+        const mapped = data.rooms.map((r: { name?: string; numParticipants?: number; participants?: unknown; hasPin?: boolean; freeCount?: number }): ServerRoom => ({
           name: String(r.name ?? ''),
           numParticipants: Number(r.numParticipants ?? 0),
           participants: Array.isArray(r.participants) ? r.participants.map(String) : [],
           hasPin: Boolean(r.hasPin),
+          freeCount: Number(r.freeCount ?? 0),
         }));
         setServerRooms((prev) => (JSON.stringify(prev) === JSON.stringify(mapped) ? prev : mapped));
         setRosterFresh(true);
@@ -164,19 +255,15 @@ export const HomeScreen: React.FC = () => {
         rosterTimerRef.current = setTimeout(() => setRosterFresh(false), SERVER_ROSTER_TTL_MS);
         await AsyncStorage.setItem('voice_cached_rooms_v1', JSON.stringify(mapped)).catch(() => {});
         if (session.authToken === 'offline-authenticated') {
-          const raw = await SecureStore.getItemAsync('voice_saved_credentials_v1').catch(() => null);
-          if (raw) {
-            const creds = JSON.parse(raw);
-            const lr = await fetch(`${API_BASE_URL}/login`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ username: creds.username, password: creds.password }),
-            });
-            const ld = await lr.json();
-            if (lr.ok && ld.authToken) {
-              setSession({ serverIp: session.serverIp, username: ld.username || session.username, authToken: ld.authToken });
-            } else if (lr.status === 401 || lr.status === 403) {
-              await SecureStore.setItemAsync('voice_saved_credentials_v1', JSON.stringify({ ...creds, authenticated: false })).catch(() => {});
+          const creds = await readCreds();
+          if (creds) {
+            const r = await authenticate(creds.username, creds.password);
+            if (r.ok && r.authToken) {
+              const { authToken, tier: newTier = 'pro', wanRemainingSec = null } = r;
+              setSession({ serverIp: session.serverIp, username: r.username || session.username, authToken, tier: newTier, wanRemainingSec });
+              await updateCreds({ tier: newTier, wanRemainingSec, wanDay: utcDay() });
+            } else if (r.status === 401 || r.status === 403) {
+              await updateCreds({ authenticated: false });
               setSession(null);
             }
           }
@@ -247,12 +334,24 @@ export const HomeScreen: React.FC = () => {
     );
   }
   const canSubmit = channelCode.trim().length > 0;
-  const showForm = isFormExpanded || channels.length === 0;
+  const showForm = isPro && (isFormExpanded || channels.length === 0);
+  // Alpha and Bravo are always offered, also offline; they are all a relay or free account sees.
+  const visibleRooms: ServerRoom[] = [
+    ...FREE_CHANNELS.map((name) => serverRooms.find((r) => r.name.toLowerCase() === name.toLowerCase())
+      ?? { name, numParticipants: 0, participants: [], hasPin: false }),
+    ...(isPro ? serverRooms.filter((r) => !isFreeChannel(r.name)) : []),
+  ];
+  const freeCountOn = (room: ServerRoom) =>
+    Math.max(freeDevicesOn(room.name).length, rosterFresh ? room.freeCount ?? 0 : 0);
   const joinedNames = new Set(channels.map((c) => c.name.toLowerCase()));
   const isAllAudioMuted = channels.length > 0 && channels.every((c) => !c.isListening);
   const isAllMicsMuted = channels.length > 0 && channels.every((c) => c.isMuted);
 
   const handleAction = async (mode: 'join' | 'create', targetCode = channelCode, targetPin = channelPin) => {
+    if (mode === 'create' && targetPin.trim() && !/^\d{4}$/.test(targetPin.trim())) {
+      Alert.alert('Channel Notice', 'The PIN must be 4 digits, or leave it empty.');
+      return;
+    }
     const ok = await joinChannel(targetCode, mode, targetPin);
     if (ok) {
       setChannelCode('');
@@ -264,6 +363,13 @@ export const HomeScreen: React.FC = () => {
 
   const handleSelectServerRoom = async (room: ServerRoom) => {
     if (joinedNames.has(room.name.toLowerCase())) return;
+    if (!isPro) {
+      if (tier === 'free' && freeCountOn(room) >= MAX_FREE_PER_CHANNEL) {
+        Alert.alert('Channel Notice', `${room.name} already has ${MAX_FREE_PER_CHANNEL} Free devices.`);
+        return;
+      }
+      for (const ch of channels) await leaveChannel(ch.name); // one channel at a time: tapping the other one switches
+    }
     if (room.hasPin) {
       setChannelCode(room.name);
       setChannelPin('');
@@ -282,7 +388,7 @@ export const HomeScreen: React.FC = () => {
     for (const ch of channels) {
       await leaveChannel(ch.name);
     }
-    try { const raw = await SecureStore.getItemAsync('voice_saved_credentials_v1'); if (raw) { const p = JSON.parse(raw); await SecureStore.setItemAsync('voice_saved_credentials_v1', JSON.stringify({ ...p, authenticated: false })); } } catch {}
+    await updateCreds({ authenticated: false });
     setServerRooms([]);
     setSession(null);
   };
@@ -319,7 +425,7 @@ export const HomeScreen: React.FC = () => {
                   ellipsizeMode="tail"
                   style={{ color: '#9CA3AF', fontSize: 12, marginTop: 1 }}
                 >
-                  @{session.username}
+                  @{session.username}{isRelayOnly ? '' : isPro ? ' • PRO' : ' • FREE'}
                 </Text>
               </View>
             </View>
@@ -407,6 +513,22 @@ export const HomeScreen: React.FC = () => {
             <View style={{ backgroundColor: '#7C2D12', borderWidth: 1, borderColor: '#F97316', borderRadius: 10, paddingHorizontal: 14, paddingVertical: 8, alignItems: 'center' }}>
               <Text style={{ color: '#FED7AA', fontSize: 13, fontWeight: '800', letterSpacing: 1 }}>
                 RELAY ONLY MODE — {session.username}
+              </Text>
+            </View>
+          )}
+          {tier === 'free' && wanRemaining !== null && (
+            <View style={{ backgroundColor: '#000000', borderWidth: 1, borderColor: wanRemaining > 0 ? '#3B82F6' : '#F59E0B', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 7 }}>
+              <Text numberOfLines={1} style={{ color: wanRemaining > 0 ? '#93C5FD' : '#FCD34D', fontSize: 12, fontWeight: '700' }}>
+                {wanRemaining > 0
+                  ? `WAN: ${Math.ceil(wanRemaining / 60)}m left${proBridgeHere ? ' — shared by Pro gateway' : ' — BLE until a Pro gateway joins'}`
+                  : 'WAN: 0m left — BLE Only'}
+              </Text>
+            </View>
+          )}
+          {(carrier !== null || carrying.length > 0) && (
+            <View style={{ backgroundColor: '#000000', borderWidth: 1, borderColor: '#10B981', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 7 }}>
+              <Text numberOfLines={1} style={{ color: '#6EE7B7', fontSize: 12, fontWeight: '700' }}>
+                {carrier !== null ? `WAN via ${carrier}` : `Sharing WAN with ${carrying.join(', ')}`}
               </Text>
             </View>
           )}
@@ -517,13 +639,13 @@ export const HomeScreen: React.FC = () => {
         <View style={{ backgroundColor: '#161922', borderRadius: 16, padding: 16, borderWidth: 1, borderColor: '#262C3A', gap: 14 }}>
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
             <Text style={{ color: '#9CA3AF', fontSize: 12, fontWeight: '700', letterSpacing: 0.5 }}>
-              SERVER CHANNELS ({serverRooms.length})
+              {isPro ? `SERVER CHANNELS (${visibleRooms.length})` : 'CHANNELS'}
             </Text>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
               <TouchableOpacity onPress={fetchServerRooms}>
                 <Text style={{ color: '#60A5FA', fontSize: 12, fontWeight: '600' }}>Refresh</Text>
               </TouchableOpacity>
-              {channels.length > 0 && (
+              {isPro && channels.length > 0 && (
                 <TouchableOpacity onPress={() => setIsFormExpanded((prev) => !prev)}>
                   <Text style={{ color: '#34D399', fontSize: 12, fontWeight: '700' }}>
                     {showForm ? 'Hide Form' : '+ New / Join'}
@@ -533,44 +655,46 @@ export const HomeScreen: React.FC = () => {
             </View>
           </View>
 
-          {serverRooms.length === 0 ? (
-            <Text style={{ color: '#6B7280', fontSize: 13 }}>No active channels on server yet</Text>
-          ) : (
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10 }}>
-              {serverRooms.map((room) => {
-                const isJoined = joinedNames.has(room.name.toLowerCase());
-                return (
-                  <TouchableOpacity
-                    key={room.name}
-                    disabled={isJoined}
-                    onPress={() => handleSelectServerRoom(room)}
-                    style={{
-                      backgroundColor: isJoined ? '#14532D' : '#222734',
-                      paddingHorizontal: 13,
-                      paddingVertical: 9,
-                      borderRadius: 10,
-                      borderWidth: 1,
-                      borderColor: isJoined ? '#22C55E' : room.hasPin ? '#F59E0B' : '#3B82F6',
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 7,
-                    }}
-                  >
-                    <Text style={{ color: '#FFFFFF', fontSize: 14, fontWeight: '600' }}>{room.name}</Text>
-                    <Text style={{ color: '#9CA3AF', fontSize: 12 }}>({roomCount(room)})</Text>
-                    {isJoined ? (
-                      <Text style={{ color: '#4ADE80', fontSize: 10, fontWeight: '800' }}>JOINED</Text>
-                    ) : room.hasPin ? (
-                      <Text style={{ color: '#FBBF24', fontSize: 10, fontWeight: '800' }}>PIN</Text>
-                    ) : null}
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-          )}
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10 }}>
+            {visibleRooms.map((room) => {
+              const isJoined = joinedNames.has(room.name.toLowerCase());
+              return (
+                <TouchableOpacity
+                  key={room.name}
+                  disabled={isJoined}
+                  onPress={() => handleSelectServerRoom(room)}
+                  style={{
+                    backgroundColor: isJoined ? '#14532D' : '#222734',
+                    paddingHorizontal: 13,
+                    paddingVertical: 9,
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: isJoined ? '#22C55E' : room.hasPin ? '#F59E0B' : '#3B82F6',
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 7,
+                  }}
+                >
+                  <Text style={{ color: '#FFFFFF', fontSize: 14, fontWeight: '600' }}>{room.name}</Text>
+                  <Text style={{ color: '#9CA3AF', fontSize: 12 }}>({roomCount(room)})</Text>
+                  {tier === 'free' && !isJoined && freeCountOn(room) >= MAX_FREE_PER_CHANNEL && (
+                    <Text style={{ color: '#FBBF24', fontSize: 10, fontWeight: '800' }}>FULL</Text>
+                  )}
+                  {isJoined ? (
+                    <Text style={{ color: '#4ADE80', fontSize: 10, fontWeight: '800' }}>JOINED</Text>
+                  ) : room.hasPin ? (
+                    <Text style={{ color: '#FBBF24', fontSize: 10, fontWeight: '800' }}>PIN</Text>
+                  ) : null}
+                </TouchableOpacity>
+              );
+            })}
+          </View>
 
           {showForm && (
             <View style={{ gap: 12, paddingTop: 4 }}>
+              <Text style={{ color: '#6B7280', fontSize: 12 }}>
+                Up to {MAX_CUSTOM_CHANNELS} custom channels, PIN optional
+              </Text>
               <View style={{ flexDirection: 'row', gap: 10 }}>
                 <TextInput
                   style={{ flex: 2, backgroundColor: '#0D1016', color: '#FFFFFF', paddingHorizontal: 14, paddingVertical: 13, borderRadius: 10, borderWidth: 1, borderColor: '#2A303E', fontSize: 15 }}
@@ -581,7 +705,7 @@ export const HomeScreen: React.FC = () => {
                 />
                 <TextInput
                   style={{ flex: 1, backgroundColor: '#0D1016', color: '#FFFFFF', paddingHorizontal: 14, paddingVertical: 13, borderRadius: 10, borderWidth: 1, borderColor: '#2A303E', fontSize: 15 }}
-                  placeholder="PIN"
+                  placeholder="PIN (4)"
                   placeholderTextColor="#6B7280"
                   keyboardType="number-pad"
                   secureTextEntry
@@ -664,7 +788,7 @@ export const HomeScreen: React.FC = () => {
       presentationStyle="pageSheet"
       onRequestClose={() => setShowDiagnostics(false)}
     >
-      <SafeAreaView style={{ flex: 1, backgroundColor: '#0d1117' }}>
+      <SafeAreaView style={{ flex: 1, backgroundColor: '#000000' }}>
         <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 14, paddingTop: (Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) : 0) + 12, paddingBottom: 10, borderBottomWidth: 1, borderBottomColor: '#21262d' }}>
           <Text style={{ color: '#58a6ff', fontWeight: '700', fontSize: 14 }}>
             Mesh Diagnostics

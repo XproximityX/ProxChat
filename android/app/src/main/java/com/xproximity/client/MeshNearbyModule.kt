@@ -8,6 +8,7 @@ import android.media.*
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.*
+import android.util.Base64
 import com.facebook.react.bridge.*
 import com.livekit.reactnative.LiveKitReactNative
 import livekit.org.webrtc.AudioTrackSink
@@ -27,7 +28,8 @@ import kotlin.random.Random
  *
  * Wire format (byte-identical to iOS):
  *   [0] type 0x01 hello / 0x02 voice   [1] ttl   [2..5] pid UInt32 BE
- *   [6] flags (bit0 = gateway)         [7] gwHops
+ *   [6] flags (bit0 = gateway, bit1 = came over WAN, bit2 = sender must not be bridged to WAN,
+ *              bit3 = flood: a WAN proxy off the gateway route needs it)         [7] gwHops
  *   [8] sLen + sender UTF-8 (<=24)     [.] cLen + channel UTF-8 (<=24)
  *   body: hello = bestParent UTF-8 (<=24)
  *         voice = predHi, predLo, stepIdx, then 80 bytes of IMA-ADPCM nibbles (low nibble first)
@@ -62,6 +64,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         const val WEBRTC_MIC_FRESH_MS = 300L    // WebRTC samples newer than this => WebRTC owns the mic
         const val GW_MIC_GRACE_MS  = 1_500L     // GW: let LiveKit publish first before opening our own recorder
         const val REQ_MTU        = 247
+        const val FLAG_GW = 1
+        const val FLAG_WAN = 2
+        const val FLAG_NO_WAN = 4
+        const val FLAG_FLOOD = 8
+        const val TAP_BATCH      = 2            // 40 ms of voice per JS event: one event per frame floods the JS thread
+        const val TAP_FLUSH_MS   = 60L
+        const val MAX_VOICE_BODY = 128
         /** Manufacturer ID 0xFFFF (reserved for testing) carries a 4-byte per-session node tag in both
          *  the legacy 1M and the extended Coded advertisement, so a scanner that sees one Android node
          *  under two advertising-set addresses connects to it only once. iOS ignores this field. */
@@ -209,6 +218,11 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     /** "channel|GW:identity" (lower-case wire form) already audible over LiveKit — never play twice. */
     @Volatile private var wanSpeakers: Set<String> = emptySet()
     @Volatile private var generation = 0
+    // WAN bridge configuration (see setWanBridge).
+    @Volatile private var tapLocal = false
+    @Volatile private var tapMesh: Set<String> = emptySet()
+    @Volatile private var wanMuted = false
+    @Volatile private var txFlags = 0
 
     // Owned by bleHandler thread:
     private var myGwHops = 255; private var myBestParent = ""
@@ -346,14 +360,14 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     }
 
     private fun buildPacket(type: Byte, ttl: Byte, pid: Int, isGw: Boolean,
-                            sender: String, ch: String, body: ByteArray): ByteArray {
+                            sender: String, ch: String, body: ByteArray, extraFlags: Int = 0): ByteArray {
         recomputeRoute()
         val sb = utf8Prefix(sender, 24); val cb = utf8Prefix(ch, 24)
         val out = ByteArray(10 + sb.size + cb.size + body.size); var o = 0
         out[o++] = type; out[o++] = ttl
         out[o++] = (pid ushr 24).toByte(); out[o++] = (pid ushr 16).toByte()
         out[o++] = (pid ushr 8).toByte();  out[o++] = pid.toByte()
-        out[o++] = (if (isGw) 1 else 0).toByte(); out[o++] = myGwHops.coerceIn(0, 255).toByte()
+        out[o++] = ((if (isGw) FLAG_GW else 0) or extraFlags).toByte(); out[o++] = myGwHops.coerceIn(0, 255).toByte()
         out[o++] = sb.size.toByte(); System.arraycopy(sb, 0, out, o, sb.size); o += sb.size
         out[o++] = cb.size.toByte(); System.arraycopy(cb, 0, out, o, cb.size); o += cb.size
         System.arraycopy(body, 0, out, o, body.size)
@@ -361,7 +375,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     }
 
     private fun floodPacket(pkt: ByteArray, excludeAddr: String? = null) {
-        val isUpstreamVoice = pkt[0] == 0x02.toByte() && !endpointName.startsWith("GW:") && myBestParent.isNotEmpty()
+        // Bridged voice starts or ends at a node that need not be on the gateway route, so it always floods.
+        val mustFlood = (pkt[6].toInt() and (FLAG_WAN or FLAG_FLOOD)) != 0
+        val isUpstreamVoice = pkt[0] == 0x02.toByte() && !mustFlood && !endpointName.startsWith("GW:") && myBestParent.isNotEmpty()
         if (isUpstreamVoice) {
             val p = peers[myBestParent]; val a = p?.bleAddr
             val linked = a != null && (clientLinks[a]?.ready == true || serverLinks[a]?.ready == true)
@@ -413,7 +429,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         if (!markSeen(pid)) return
 
         val self = isSelf(sender)
-        if (sender.isNotEmpty() && !self) {
+        // The talker of a WAN packet is not a radio neighbour: it must not enter the peer or routing tables.
+        val fromWan = (flags and FLAG_WAN) != 0
+        if (sender.isNotEmpty() && !self && !fromWan) {
             val role = if ((flags and 1) != 0 || sender.startsWith("GW:")) "gateway" else "peer"
             val repParent = if (type == 0x01.toByte() && data.size > hdr) String(data, hdr, data.size - hdr, Charsets.UTF_8) else ""
             val existing = peers[sender]
@@ -432,7 +450,10 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             // Never per voice frame (50/s per talker): only when the UI-visible state changed.
             if (existing == null || replaced || existing.channel != ch || existing.role != role) emitPeers()
         }
-        if (type == 0x02.toByte() && !self && data.size > hdr && shouldPlay(sender, ch)) {
+        if (type == 0x02.toByte() && !self && (flags and (FLAG_GW or FLAG_WAN or FLAG_NO_WAN)) == 0 && tapMesh.contains(ch.lowercase())) {
+            tap("mesh", ch, sender, data)
+        }
+        if (type == 0x02.toByte() && !self && data.size > hdr && !(fromWan && wanMuted) && shouldPlay(sender, ch)) {
             emitStat("rx")
             enqueuePlayback(sender, decodeFramedAdpcm(data, hdr, data.size - hdr))
         }
@@ -455,14 +476,59 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         if (!running) return
         val pid = newPid(); markSeen(pid)
         emitStat("tx")
-        floodPacket(buildPacket(0x02, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, adpcm))
+        val pkt = buildPacket(0x02, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, adpcm, txFlags)
+        floodPacket(pkt)
+        if (tapLocal) tap("local", activeChannel, endpointName, pkt)
+    }
+
+    // ───────────────────────────── WAN bridge (bleHandler) ─────────────────────────────
+    // Whole voice packets cross LiveKit data channels with their original pid, so a frame that arrives over both
+    // BLE and WAN, or through two gateways, is dropped by markSeen like any other duplicate.
+    private class TapBuf { val out = java.io.ByteArrayOutputStream(); var n = 0; var scheduled = false }
+    private val taps = HashMap<String, TapBuf>()
+
+    private fun tap(kind: String, ch: String, sender: String, pkt: ByteArray) {
+        if (pkt.size > 255) return
+        val key = "$kind|$ch|$sender"
+        val b = taps.getOrPut(key) { TapBuf() }
+        b.out.write(pkt.size); b.out.write(pkt, 0, pkt.size); b.n++
+        if (b.n >= TAP_BATCH) { flushTap(key, kind, ch, sender); return }
+        if (b.scheduled) return
+        b.scheduled = true
+        postSession(TAP_FLUSH_MS) { b.scheduled = false; if (taps[key] === b) flushTap(key, kind, ch, sender) }
+    }
+
+    private fun flushTap(key: String, kind: String, ch: String, sender: String) {
+        val b = taps.remove(key) ?: return
+        val m = Arguments.createMap()
+        m.putString("kind", kind); m.putString("channel", ch); m.putString("sender", sender)
+        m.putString("data", Base64.encodeToString(b.out.toByteArray(), Base64.NO_WRAP))
+        emit("MeshVoiceTap", m)
+    }
+
+    /** The channel always comes from the LiveKit room, never from the packet a remote client sent. */
+    private fun injectOne(p: ByteArray, channel: String, play: Boolean, flood: Boolean) {
+        if (p.size < 10 || p[0] != 0x02.toByte()) return
+        val pid = ((p[2].toInt() and 0xFF) shl 24) or ((p[3].toInt() and 0xFF) shl 16) or
+                  ((p[4].toInt() and 0xFF) shl 8) or (p[5].toInt() and 0xFF)
+        val sLen = p[8].toInt() and 0xFF
+        if (sLen > 24 || p.size < 10 + sLen) return
+        val sender = String(p, 9, sLen, Charsets.UTF_8)
+        val hdr = 10 + sLen + (p[9 + sLen].toInt() and 0xFF)
+        if (p.size <= hdr + 3 || p.size - hdr > MAX_VOICE_BODY || sender.isEmpty() || isSelf(sender) || !markSeen(pid)) return
+        if (play && !wanMuted && shouldPlay(sender, wireName(channel))) {
+            emitStat("rx")
+            enqueuePlayback(sender, decodeFramedAdpcm(p, hdr, p.size - hdr))
+        }
+        if (flood) floodPacket(buildPacket(0x02, MAX_TTL, pid, false, sender, channel, p.copyOfRange(hdr, p.size), FLAG_WAN))
     }
 
     // ───────────────────────────── Per-link write queue (bleHandler) ─────────────────────────────
     private fun enqueue(link: Link, pkt: ByteArray) {
-        val isVoice = pkt[0] == 0x02.toByte()
+        // Only hellos are rate-limited: a dropped 0x03 is a lost login, sign-up or proxy request.
+        val isHello = pkt[0] == 0x01.toByte()
         val now = SystemClock.uptimeMillis()
-        if (!isVoice) {
+        if (isHello) {
             val until = ctrlUntil[link.key] ?: 0L
             if (now < until) return
             ctrlUntil[link.key] = now + CTRL_GAP_MS
@@ -969,7 +1035,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             while (alive(gen)) {
                 val isGw = endpointName.startsWith("GW:")
                 // A gateway with no mesh neighbours has nobody to send to: leave the mic to LiveKit.
-                val shouldCapture = loopbackActive || (micLive && activeChannel.isNotEmpty() && (!isGw || readyLinks > 0))
+                val shouldCapture = loopbackActive || (micLive && activeChannel.isNotEmpty() && (!isGw || readyLinks > 0 || tapLocal))
                 wantMic = shouldCapture
                 if (!shouldCapture) {
                     closeRec(); fill = 0; wantSince = 0L; webrtcMic.clear()
@@ -1080,7 +1146,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         try { server?.clearServices() } catch (_: Exception) {}
         try { server?.close() } catch (_: Exception) {}
         gattServer = null; meshChar = null
-        ctrlUntil.clear(); addrRssi.clear(); readyLinks = 0
+        ctrlUntil.clear(); addrRssi.clear(); taps.clear(); readyLinks = 0
     }
 
     private fun stopInternal() {
@@ -1140,10 +1206,40 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         for (i in 0 until listen.size()) listen.getString(i)?.let { l.add(wireName(it).lowercase()) }
         for (i in 0 until wan.size()) wan.getString(i)?.let {
             val k = it.lastIndexOf('|')
-            if (k > 0) w.add("${wireName(it.substring(0, k)).lowercase()}|${wireName("GW:" + it.substring(k + 1)).lowercase()}")
+            // Free accounts in LiveKit keep their P2P: name, so both spellings of the talker are the same voice.
+            if (k > 0) for (role in arrayOf("GW:", "P2P:"))
+                w.add("${wireName(it.substring(0, k)).lowercase()}|${wireName(role + it.substring(k + 1)).lowercase()}")
         }
         rxChannels = l; wanSpeakers = w
         p.resolve(true)
+    }
+
+    /** local: emit our own voice frames for remote bridges. mesh: channels whose BLE voice is emitted for uplink.
+     *  muteWan: never play voice that came over WAN. noWan: ask gateways not to bridge our voice.
+     *  flood: our voice is carried by a proxy, so relays must not narrow it to the gateway route. */
+    @ReactMethod
+    fun setWanBridge(local: Boolean, mesh: ReadableArray, muteWan: Boolean, noWan: Boolean, flood: Boolean, p: Promise) {
+        val m = HashSet<String>()
+        for (i in 0 until mesh.size()) mesh.getString(i)?.let { m.add(wireName(it).lowercase()) }
+        tapLocal = local; tapMesh = m; wanMuted = muteWan
+        txFlags = (if (noWan) FLAG_NO_WAN else 0) or (if (flood) FLAG_FLOOD else 0)
+        p.resolve(true)
+    }
+
+    /** data: base64 of [len][voice packet]... as produced by MeshVoiceTap on another phone. */
+    @ReactMethod
+    fun injectWanVoice(data: String, channel: String, play: Boolean, flood: Boolean) {
+        val raw = try { Base64.decode(data, Base64.DEFAULT) } catch (_: IllegalArgumentException) { return }
+        bleHandler.post {
+            if (!running) return@post
+            var o = 0
+            while (o < raw.size) {
+                val n = raw[o].toInt() and 0xFF
+                if (n == 0 || o + 1 + n > raw.size) break
+                injectOne(raw.copyOfRange(o + 1, o + 1 + n), channel, play, flood)
+                o += 1 + n
+            }
+        }
     }
 
     @ReactMethod

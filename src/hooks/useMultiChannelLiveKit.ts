@@ -5,6 +5,8 @@ import { DisconnectReason, RemoteAudioTrack, Room, RoomEvent, Track } from 'live
 import { ChannelState } from '../types/channel';
 import { API_BASE_URL, LIVEKIT_WS_URL } from '../config/serverEndpoints';
 import { applyAudioRoute, AudioRoute } from '../services/audioSession';
+import { LOCAL_TOKENS, MAX_CUSTOM_CHANNELS, Tier, isFreeChannel } from '../types/session';
+import { displayIdentity } from '../utils/participants';
 
 export type { AudioRoute };
 
@@ -13,20 +15,28 @@ interface HookProps {
     serverIp: string;
     username: string;
     authToken: string;
+    tier: Tier;
+    /** False keeps every channel on the BLE mesh: always for relays, for free users unless a pro gateway shares WAN. */
+    wanAllowed: boolean;
     vadThreshold: number;
     noiseCancellation?: boolean;
     onRoomConnectionChange?: () => void;
     /** The server no longer knows our token (restart or expiry) while channels are waiting to reconnect. */
     onAuthExpired?: () => void;
+    /** Mesh bridge packets received in one of our channels. */
+    onMeshData?: (channel: string, payload: Uint8Array, topic?: string, identity?: string) => void;
   };
 }
 
 /** A channel the user is in, independent of whether LiveKit is currently connected for it. */
 interface Membership {
   pin: string;
+  mode: 'join' | 'create';
   connecting: boolean;
   /** Set when the server removed us on purpose: reconnecting would fight it (e.g. same login on two phones). */
   blocked: boolean;
+  /** Server refusals that can clear up by themselves (channel full, minutes used up) are retried after this time. */
+  retryAt: number;
 }
 
 class TokenError extends Error {
@@ -37,7 +47,7 @@ class TokenError extends Error {
 
 const RECOVERY_INTERVAL_MS = 4000;
 const TOKEN_TIMEOUT_MS = 6000;
-const LOCAL_TOKENS = ['', 'offline-authenticated', 'relay-only'];
+const REFUSED_RETRY_MS = 60000;
 const FATAL_DISCONNECTS: (DisconnectReason | undefined)[] = [
   DisconnectReason.DUPLICATE_IDENTITY,
   DisconnectReason.PARTICIPANT_REMOVED,
@@ -78,6 +88,19 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   const configRef = useRef(config);
   configRef.current = config;
 
+  /** Users heard through a WAN proxy: they have no LiveKit track to read a speaking state from. */
+  const meshSpeakers = useRef<Map<string, number>>(new Map());
+  const markMeshSpeaker = useCallback((channel: string, username: string) => {
+    meshSpeakers.current.set(`${channel}|${username}`, Date.now() + 550);
+  }, []);
+
+  const canUseWan = useCallback(
+    () => configRef.current.wanAllowed && !LOCAL_TOKENS.includes(configRef.current.authToken),
+    []
+  );
+  const getRoom = useCallback((name: string) => rooms.current.get(name), []);
+  const getPin = useCallback((name: string) => memberships.current.get(name)?.pin ?? '', []);
+
   const isRoomLive = useCallback((name: string) => rooms.current.get(name)?.state === 'connected', []);
 
   const ensureAudioSession = useCallback(async () => {
@@ -107,7 +130,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   const syncMembers = useCallback((name: string) => {
     const room = rooms.current.get(name);
     const self = configRef.current.username.trim();
-    const members = [self, ...Array.from(room?.remoteParticipants.values() ?? []).map(p => p.identity)];
+    const members = [self, ...Array.from(room?.remoteParticipants.values() ?? []).map(p => displayIdentity(p.identity))];
     updateChannels(prev =>
       prev.map(c => (c.name === name ? { ...c, memberCount: members.length, activeSpeakers: members } : c))
     );
@@ -219,6 +242,11 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
           .on(RoomEvent.ParticipantConnected, refresh)
           .on(RoomEvent.ParticipantDisconnected, refresh)
           .on(RoomEvent.ConnectionStateChanged, refresh)
+          .on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
+            if (rooms.current.get(name) === created) {
+              configRef.current.onMeshData?.(name, payload, topic, participant?.identity);
+            }
+          })
           .on(RoomEvent.TrackPublished, syncRemoteAudio)
           .on(RoomEvent.TrackSubscribed, syncRemoteAudio)
           .on(RoomEvent.TrackUnsubscribed, syncRemoteAudio)
@@ -244,8 +272,8 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
           });
 
         await created.connect(LIVEKIT_WS_URL, token);
-        if (memberships.current.get(name) !== member) {
-          // The user left while we were connecting.
+        if (memberships.current.get(name) !== member || !canUseWan()) {
+          // The user left, or lost WAN access, while we were connecting.
           await created.disconnect();
           return;
         }
@@ -260,7 +288,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
         member.connecting = false;
       }
     },
-    [ensureAudioSession, syncMembers, syncMic, syncRemoteAudio]
+    [canUseWan, ensureAudioSession, syncMembers, syncMic, syncRemoteAudio]
   );
 
   const leaveChannel = useCallback(
@@ -292,9 +320,23 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       const joined = Array.from(memberships.current.keys()).some(n => n.toLowerCase() === name.toLowerCase());
       if (!name || !username.trim() || !serverIp.trim() || !authToken || joined) return false;
 
-      const member: Membership = { pin: rawPin.trim(), connecting: false, blocked: false };
+      const { tier } = configRef.current;
+      const names = Array.from(memberships.current.keys());
+      let refusal = '';
+      if (tier !== 'pro') {
+        if (mode === 'create' || !isFreeChannel(name)) refusal = 'Alpha and Bravo are available without ProxChat Pro.';
+        else if (names.length > 0) refusal = `Leave ${names[0]} first: one channel at a time without ProxChat Pro.`;
+      } else if (!isFreeChannel(name) && names.filter(n => !isFreeChannel(n)).length >= MAX_CUSTOM_CHANNELS) {
+        refusal = `You are already in ${MAX_CUSTOM_CHANNELS} custom channels.`;
+      }
+      if (refusal) {
+        Alert.alert('Channel Notice', refusal);
+        return false;
+      }
+
+      const member: Membership = { pin: rawPin.trim(), mode, connecting: false, blocked: false, retryAt: 0 };
       memberships.current.set(name, member);
-      if (authToken !== 'offline-authenticated') {
+      if (canUseWan()) {
         try {
           await connectRoom(name, mode);
         } catch (err) {
@@ -328,7 +370,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       syncMembers(name);
       return true;
     },
-    [connectRoom, ensureAudioSession, syncMembers, updateChannels]
+    [canUseWan, connectRoom, ensureAudioSession, syncMembers, updateChannels]
   );
 
   // Recovery: rejoin channels whose LiveKit room is gone and re-assert the mic state on live ones.
@@ -347,13 +389,19 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
           }
           continue;
         }
-        if (member.blocked || member.connecting || LOCAL_TOKENS.includes(configRef.current.authToken)) continue;
+        if (member.blocked || member.connecting || !canUseWan() || Date.now() < member.retryAt) continue;
         try {
           await connectRoom(ch.name, 'join');
         } catch (err) {
           if (!(err instanceof TokenError)) return; // still offline
-          if (err.status === 404) await connectRoom(ch.name, 'create').catch(() => {});
-          else if (err.status === 403) member.blocked = true;
+          if (err.status === 404) {
+            // Channels are permanent now: only finish our own offline "Create", never revive a deleted channel.
+            if (member.mode === 'create') await connectRoom(ch.name, 'create').catch(() => {});
+            member.retryAt = Date.now() + REFUSED_RETRY_MS;
+          } else if (err.status === 403) {
+            if (configRef.current.tier === 'free') member.retryAt = Date.now() + REFUSED_RETRY_MS;
+            else member.blocked = true;
+          }
           else if (err.status === 401) {
             configRef.current.onAuthExpired?.();
             return;
@@ -363,13 +411,17 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     } finally {
       recoveringRef.current = false;
     }
-  }, [connectRoom, syncMic]);
+  }, [canUseWan, connectRoom, syncMic]);
 
   useEffect(() => {
-    recover(); // immediately after a token refresh
+    if (!config.wanAllowed) {
+      // Back to pure BLE: the channel stays joined, only its LiveKit connection goes.
+      rooms.current.forEach(room => room.disconnect().catch(() => {}));
+    }
+    recover(); // immediately after a token refresh or once WAN is allowed
     const timer = setInterval(recover, RECOVERY_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [recover, config.authToken]);
+  }, [recover, config.authToken, config.wanAllowed]);
 
   const toggleListen = useCallback((name: string) => {
     updateChannels(prev =>
@@ -470,6 +522,13 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
             const hasLiveAudio = Array.from(p.audioTrackPublications.values()).some(pub => !pub.isMuted);
             if (hasLiveAudio && activeRemoteIds.has(p.identity) && !list.includes(p.identity)) list.push(p.identity);
           });
+          meshSpeakers.current.forEach((until, key) => {
+            if (Date.now() >= until) meshSpeakers.current.delete(key);
+            else if (key.startsWith(`${ch.name}|`)) {
+              const who = key.slice(ch.name.length + 1);
+              if (!list.includes(who)) list.push(who);
+            }
+          });
           nextSpeaking[ch.name] = list;
         }
         // A new object every 150 ms re-rendered the whole screen and reposted the notification 7x per second.
@@ -507,5 +566,8 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     wanAudible,
     audioRoute,
     toggleAudioRoute,
+    getRoom,
+    getPin,
+    markMeshSpeaker,
   };
 };

@@ -122,7 +122,7 @@ export const MiniHudView: React.FC<MiniHudViewProps> = ({
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#090B0E',
+    backgroundColor: '#000000',
     paddingTop: 48,
     paddingHorizontal: 16,
     paddingBottom: 24,

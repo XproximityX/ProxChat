@@ -15,9 +15,12 @@ const utf8Length = (s: string) => {
 };
 
 /** Does the wire field `raw` (whose comparable part is `value`) stand for `full`? */
-const matchesWire = (raw: string, value: string, full: string) =>
+export const matchesWire = (raw: string, value: string, full: string) =>
   norm(value) === norm(full) ||
   (utf8Length(raw) >= WIRE_MAX_BYTES && norm(full).startsWith(norm(value.replace(/�+$/, ''))));
+
+/** A WAN proxy joins LiveKit as `proxy-<user>` on behalf of a user who has no WAN: show the user. */
+export const displayIdentity = (identity: string) => identity.replace(/^proxy-/i, '');
 
 /** Case-insensitive union; the first spelling seen wins. */
 export function mergeNames(...sources: (readonly string[])[]): string[] {

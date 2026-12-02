@@ -16,6 +16,8 @@ import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
 import { VoiceLogo } from '../components/VoiceLogo';
 import { PROXNODE_HOST, API_BASE_URL } from '../config/serverEndpoints';
 import { requestAuthViaGateway } from '../mesh/MeshRelayManager';
+import { AuthResult, authenticate } from '../services/account';
+import { Session, parseTier, utcDay } from '../types/session';
 
 const CREDS_STORE_KEY = 'voice_saved_credentials_v1';
 
@@ -26,10 +28,14 @@ interface SavedCredentials {
   quickPin?: string;
   lastUnlockedDate: string;
   authenticated?: boolean;
+  tier?: 'free' | 'pro';
+  wanRemainingSec?: number | null;
+  /** UTC day wanRemainingSec was valid for. */
+  wanDay?: string;
 }
 
 interface LoginScreenProps {
-  onLoginSuccess: (session: { serverIp: string; username: string; authToken: string }) => void;
+  onLoginSuccess: (session: Session) => void;
 }
 
 const getTodayKey = (): string => {
@@ -50,91 +56,83 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   const [initializing, setInitializing] = useState(true);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [isSignUp, setIsSignUp] = useState(false);
 
   const performServerLogin = useCallback(
-    async (creds: SavedCredentials, updateDate: boolean) => {
+    async (creds: SavedCredentials, updateDate: boolean, register = false) => {
       setError('');
       setLoading(true);
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 4000);
-      try {
-        const res = await fetch(`${API_BASE_URL}/login`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username: creds.username, password: creds.password }),
-          signal: controller.signal,
-        });
-        clearTimeout(timeout);
-        const data = await res.json();
-        if (!res.ok || !data.authToken) {
-          if (res.status === 401 || res.status === 403) {
-            const revoked: SavedCredentials = { ...creds, authenticated: false };
-            await SecureStore.setItemAsync(CREDS_STORE_KEY, JSON.stringify(revoked)).catch(() => {});
-            setSavedCreds((prev) => (prev ? { ...prev, authenticated: false } : null));
-          }
-          setError(data.error || 'Credentials rejected by server');
-          return false;
-        }
+      const accept = async (result: AuthResult) => {
         const nextCreds: SavedCredentials = {
           ...creds,
-          username: data.username || creds.username,
+          username: result.username || creds.username,
           authenticated: true,
           lastUnlockedDate: updateDate ? getTodayKey() : creds.lastUnlockedDate,
+          tier: result.tier ?? 'pro',
+          wanRemainingSec: result.wanRemainingSec ?? null,
+          wanDay: utcDay(),
         };
         await SecureStore.setItemAsync(CREDS_STORE_KEY, JSON.stringify(nextCreds)).catch(() => {});
         onLoginSuccess({
           serverIp: creds.serverIp,
           username: nextCreds.username,
-          authToken: data.authToken,
+          authToken: result.authToken ?? '',
+          tier: result.tier ?? 'pro',
+          wanRemainingSec: result.wanRemainingSec ?? null,
         });
         return true;
-      } catch {
-        clearTimeout(timeout);
-        // Try cached offline credentials first
-        try {
-          const raw = await SecureStore.getItemAsync(CREDS_STORE_KEY);
-          if (raw) {
-            const cached: SavedCredentials = JSON.parse(raw);
-            const isAuthed = cached.authenticated !== false;
-            const userMatch = cached.username.trim().toLowerCase() === creds.username.trim().toLowerCase();
-            const passMatch = cached.password === creds.password;
-            if (isAuthed && userMatch && passMatch) {
-              const updatedOffline: SavedCredentials = {
-                ...cached,
-                serverIp: creds.serverIp || cached.serverIp,
-                authenticated: true,
-                lastUnlockedDate: updateDate ? getTodayKey() : cached.lastUnlockedDate,
-              };
-              await SecureStore.setItemAsync(CREDS_STORE_KEY, JSON.stringify(updatedOffline)).catch(() => {});
-              onLoginSuccess({
-                serverIp: updatedOffline.serverIp,
-                username: updatedOffline.username,
-                authToken: 'offline-authenticated',
-              });
-              return true;
+      };
+      try {
+        const result = await authenticate(creds.username, creds.password, register, register ? 6000 : 4000);
+        if (result.ok) return await accept(result);
+        if (result.status !== 0) {
+          if (!register && (result.status === 401 || result.status === 403)) {
+            const revoked: SavedCredentials = { ...creds, authenticated: false };
+            await SecureStore.setItemAsync(CREDS_STORE_KEY, JSON.stringify(revoked)).catch(() => {});
+            setSavedCreds((prev) => (prev ? { ...prev, authenticated: false } : null));
+          }
+          setError(result.error || 'Credentials rejected by server');
+          return false;
+        }
+        // Server unreachable. Try cached offline credentials first
+        if (!register) {
+          try {
+            const raw = await SecureStore.getItemAsync(CREDS_STORE_KEY);
+            if (raw) {
+              const cached: SavedCredentials = JSON.parse(raw);
+              const isAuthed = cached.authenticated !== false;
+              const userMatch = cached.username.trim().toLowerCase() === creds.username.trim().toLowerCase();
+              const passMatch = cached.password === creds.password;
+              if (isAuthed && userMatch && passMatch) {
+                const updatedOffline: SavedCredentials = {
+                  ...cached,
+                  serverIp: creds.serverIp || cached.serverIp,
+                  authenticated: true,
+                  lastUnlockedDate: updateDate ? getTodayKey() : cached.lastUnlockedDate,
+                };
+                await SecureStore.setItemAsync(CREDS_STORE_KEY, JSON.stringify(updatedOffline)).catch(() => {});
+                onLoginSuccess({
+                  serverIp: updatedOffline.serverIp,
+                  username: updatedOffline.username,
+                  authToken: 'offline-authenticated',
+                  tier: parseTier(cached.tier),
+                  wanRemainingSec: cached.wanDay === utcDay() ? cached.wanRemainingSec ?? null : null,
+                });
+                return true;
+              }
             }
-          }
-        } catch {}
+          } catch {}
+        }
         // Fall back to BLE gateway auth proxy
-        try {
-          const gwResult = await requestAuthViaGateway(creds.username, creds.password, 8000);
-          if (gwResult.ok && gwResult.token) {
-            const nextCreds: SavedCredentials = {
-              ...creds,
-              username: gwResult.username || creds.username,
-              authenticated: true,
-              lastUnlockedDate: updateDate ? getTodayKey() : creds.lastUnlockedDate,
-            };
-            await SecureStore.setItemAsync(CREDS_STORE_KEY, JSON.stringify(nextCreds)).catch(() => {});
-            onLoginSuccess({
-              serverIp: creds.serverIp,
-              username: nextCreds.username,
-              authToken: gwResult.token,
-            });
-            return true;
-          }
-        } catch {}
-        setError(`Offline: No matching cached login found (${API_BASE_URL} unreachable)`);
+        const viaMesh = await requestAuthViaGateway(creds.username, creds.password, { register });
+        if (viaMesh.ok) return await accept(viaMesh);
+        setError(
+          viaMesh.status !== 0
+            ? viaMesh.error || 'Credentials rejected by server'
+            : register
+              ? `Offline: no nearby device could reach ${API_BASE_URL} to sign you up`
+              : `Offline: No matching cached login found (${API_BASE_URL} unreachable)`
+        );
         return false;
       } finally {
         setLoading(false);
@@ -191,14 +189,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
       callsign = `Relay-${String(Math.floor(Math.random() * 9000 + 1000))}`;
       await AsyncStorage.setItem('relay_callsign_v1', callsign).catch(() => {});
     }
-    onLoginSuccess({ serverIp: 'local', username: callsign, authToken: 'relay-only' });
+    onLoginSuccess({ serverIp: 'local', username: callsign, authToken: 'relay-only', tier: 'relay', wanRemainingSec: null });
   };
 
   const canLogin = username.trim().length > 0 && password.length > 0 && (quickPin.length === 0 || quickPin.length === 4) && !loading;
 
   const handleFullLogin = async () => {
     Keyboard.dismiss();
-    await performServerLogin({ serverIp: PROXNODE_HOST, username: username.trim(), password, quickPin: quickPin.length === 4 ? quickPin : undefined, lastUnlockedDate: getTodayKey() }, true);
+    if (isSignUp && !/^[a-zA-Z0-9_-]{3,20}$/.test(username.trim())) { setError('Username: 3-20 letters, digits, _ or -'); return; }
+    if (isSignUp && password.length < 4) { setError('Password: at least 4 characters'); return; }
+    await performServerLogin({ serverIp: PROXNODE_HOST, username: username.trim(), password, quickPin: quickPin.length === 4 ? quickPin : undefined, lastUnlockedDate: getTodayKey() }, true, isSignUp);
   };
 
   const handlePinUnlock = async () => {
@@ -279,7 +279,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
               <VoiceLogo size={46} />
               <View style={{ flex: 1 }}>
                 <Text style={{ color: '#FFFFFF', fontSize: 24, fontWeight: '700' }}>ProxChat</Text>
-                <Text style={{ color: '#9CA3AF', fontSize: 13, marginTop: 2 }}>Sign in once • Offline & Daily Biometric / PIN ready</Text>
+                <Text style={{ color: '#9CA3AF', fontSize: 13, marginTop: 2 }}>{isSignUp ? 'Free account • Alpha & Bravo • 30 min WAN per day' : 'Sign in once • Offline & Daily Biometric / PIN ready'}</Text>
               </View>
             </View>
             <Text style={{ color: '#9CA3AF', fontSize: 12, fontWeight: '600', marginBottom: 6 }}>USERNAME</Text>
@@ -290,7 +290,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
             <TextInput style={{ backgroundColor: '#0F1115', color: '#FFFFFF', padding: 12, borderRadius: 8, marginBottom: 18, borderWidth: 1, borderColor: '#2A2F3A', letterSpacing: 6 }} placeholder="e.g. 1234" placeholderTextColor="#6B7280" keyboardType="number-pad" secureTextEntry maxLength={4} value={quickPin} onChangeText={setQuickPin} />
             {error.length > 0 && <Text style={{ color: '#F87171', fontSize: 13, marginBottom: 14 }}>{error}</Text>}
             <TouchableOpacity disabled={!canLogin} onPress={handleFullLogin} style={{ backgroundColor: canLogin ? '#2563EB' : '#374151', paddingVertical: 15, borderRadius: 10, alignItems: 'center', marginBottom: 12 }}>
-              {loading ? <ActivityIndicator color="#FFFFFF" /> : <Text style={{ color: canLogin ? '#FFFFFF' : '#9CA3AF', fontSize: 16, fontWeight: '700' }}>Sign In & Save</Text>}
+              {loading ? <ActivityIndicator color="#FFFFFF" /> : <Text style={{ color: canLogin ? '#FFFFFF' : '#9CA3AF', fontSize: 16, fontWeight: '700' }}>{isSignUp ? 'Create Free Account' : 'Sign In & Save'}</Text>}
+            </TouchableOpacity>
+            <TouchableOpacity disabled={loading} onPress={() => { setIsSignUp((prev) => !prev); setError(''); }} style={{ backgroundColor: '#000000', borderWidth: 1, borderColor: '#10B981', paddingVertical: 12, borderRadius: 10, alignItems: 'center', marginBottom: 12 }}>
+              <Text style={{ color: '#34D399', fontSize: 14, fontWeight: '700' }}>{isSignUp ? 'I already have an account' : 'Sign Up (Free)'}</Text>
             </TouchableOpacity>
             <TouchableOpacity disabled={loading} onPress={handleRelayOnlyMode} style={{ borderWidth: 1, borderColor: '#4B5563', paddingVertical: 12, borderRadius: 10, alignItems: 'center' }}>
               <Text style={{ color: '#6B7280', fontSize: 13, fontWeight: '600' }}>Relay Only Mode (No Login)</Text>

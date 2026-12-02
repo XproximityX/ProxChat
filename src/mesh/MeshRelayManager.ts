@@ -1,5 +1,8 @@
 import { NativeEventEmitter, NativeModules, PermissionsAndroid, Platform } from 'react-native';
 import { API_BASE_URL } from '../config/serverEndpoints';
+import { AuthResult, authenticate } from '../services/account';
+import { parseTier } from '../types/session';
+import { ControlDecoder, ControlMessage, encodeControl } from './meshControl';
 
 const { MeshNearbyModule } = NativeModules;
 
@@ -67,78 +70,89 @@ export async function checkServerReachability(_serverIp: string): Promise<boolea
   }
 }
 
+/** Sends a type-0x03 message to the whole mesh, in parts if it does not fit one BLE packet. */
+export function sendControl(msg: ControlMessage): Promise<boolean> {
+  const parts = encodeControl(msg);
+  if (!MeshNearbyModule?.sendControlMessage || parts.length === 0) return Promise.resolve(false);
+  return Promise.all(parts.map((p) => MeshNearbyModule.sendControlMessage(p)))
+    .then(() => true)
+    .catch(() => false);
+}
+
+export function subscribeControl(handler: (msg: ControlMessage, sender: string) => void): () => void {
+  if (!MeshNearbyModule) return () => {};
+  const decoder = new ControlDecoder();
+  const sub = new NativeEventEmitter(MeshNearbyModule).addListener(
+    'MeshControlMessage',
+    (evt: { sender?: string; json?: string }) => {
+      const msg = decoder.push(evt.sender ?? '', evt.json ?? '');
+      if (msg) handler(msg, evt.sender ?? '');
+    },
+  );
+  return () => sub.remove();
+}
+
+const AUTH_RESEND_MS = 2500;
+
+/** Login or sign-up through any nearby device that can reach the server. */
 export async function requestAuthViaGateway(
   username: string,
   password: string,
-  timeoutMs = 8000,
-): Promise<{ ok: boolean; token?: string; username?: string; error?: string }> {
+  options: { register?: boolean; timeoutMs?: number } = {},
+): Promise<AuthResult> {
+  if (!MeshNearbyModule?.sendControlMessage) {
+    return { ok: false, status: 0, error: 'No mesh control channel available' };
+  }
   return new Promise((resolve) => {
-    if (!MeshNearbyModule?.sendControlMessage) {
-      resolve({ ok: false, error: 'No mesh control channel available' });
-      return;
-    }
-    const reqId = Math.random().toString(36).slice(2) + Date.now().toString(36);
-    let settled = false;
-    let sub: ReturnType<InstanceType<typeof NativeEventEmitter>['addListener']> | null = null;
-
-    const done = (result: { ok: boolean; token?: string; username?: string; error?: string }) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      sub?.remove();
+    const reqId = Math.random().toString(36).slice(2, 12);
+    const msg: ControlMessage = { type: 'AUTH_REQ', ...(options.register ? { register: true } : {}), reqId, username, password };
+    const done = (result: AuthResult) => {
+      clearTimeout(timeout);
+      clearInterval(resend);
+      unsubscribe();
       resolve(result);
     };
-
-    const timer = setTimeout(() => done({ ok: false, error: 'Gateway auth timeout' }), timeoutMs);
-
-    const emitter = new NativeEventEmitter(MeshNearbyModule);
-    sub = emitter.addListener('MeshControlMessage', (evt: { json?: string }) => {
-      try {
-        const msg = JSON.parse(evt.json ?? '{}');
-        if (msg.type === 'AUTH_RES' && msg.reqId === reqId) {
-          done({ ok: msg.ok === true, token: msg.token, username: msg.username, error: msg.error });
-        }
-      } catch {}
+    const unsubscribe = subscribeControl((res) => {
+      if (res.type !== 'AUTH_RES' || res.reqId !== reqId) return;
+      const ok = res.ok === true && typeof res.token === 'string';
+      // Status 0: that gateway lost its own WAN. Another one, or the next try, may still succeed.
+      if (!ok && res.status === 0) return;
+      done({
+        ok,
+        status: typeof res.status === 'number' ? res.status : ok ? 200 : 401,
+        authToken: ok ? String(res.token) : undefined,
+        username: typeof res.username === 'string' ? res.username : username,
+        tier: parseTier(res.tier),
+        wanRemainingSec: typeof res.wanRemainingSec === 'number' ? res.wanRemainingSec : null,
+        error: typeof res.error === 'string' ? res.error : undefined,
+      });
     });
-
-    MeshNearbyModule.sendControlMessage(
-      JSON.stringify({ type: 'AUTH_REQ', reqId, username, password }),
-    ).catch(() => done({ ok: false, error: 'Failed to send auth request over mesh' }));
+    const timeout = setTimeout(() => done({ ok: false, status: 0, error: 'Gateway auth timeout' }), options.timeoutMs ?? 12000);
+    // Mesh control packets are not acknowledged; gateways answer a repeated reqId from memory.
+    const resend = setInterval(() => sendControl(msg), AUTH_RESEND_MS);
+    sendControl(msg);
   });
 }
 
+/** Answers AUTH_REQ from nearby devices without WAN. */
 export function startAuthGatewayProxy(): () => void {
-  if (!MeshNearbyModule?.sendControlMessage) return () => {};
-  const emitter = new NativeEventEmitter(MeshNearbyModule);
-  const sub = emitter.addListener('MeshControlMessage', async (evt: { json?: string }) => {
-    let reqId = '';
-    try {
-      const msg = JSON.parse(evt.json ?? '{}');
-      if (msg.type !== 'AUTH_REQ' || !msg.reqId || !msg.username || !msg.password) return;
-      reqId = msg.reqId;
-      const { username, password } = msg;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 6000);
-      try {
-        const res = await fetch(`${API_BASE_URL}/login`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, password }),
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-        const data = await res.json();
-        const response = res.ok && data.authToken
-          ? { type: 'AUTH_RES', reqId, ok: true, token: data.authToken, username: data.username || username }
-          : { type: 'AUTH_RES', reqId, ok: false, error: data.error || 'Invalid credentials' };
-        await MeshNearbyModule.sendControlMessage(JSON.stringify(response)).catch(() => {});
-      } catch {
-        clearTimeout(timer);
-        await MeshNearbyModule.sendControlMessage(
-          JSON.stringify({ type: 'AUTH_RES', reqId, ok: false, error: 'Gateway auth failed' }),
-        ).catch(() => {});
-      }
-    } catch {}
+  const answers = new Map<string, Promise<AuthResult>>();
+  return subscribeControl(async (msg) => {
+    const { type, reqId, username, password } = msg;
+    if (type !== 'AUTH_REQ' || typeof reqId !== 'string' || typeof username !== 'string' || typeof password !== 'string') return;
+    if (!reqId || !username || !password) return;
+    let answer = answers.get(reqId);
+    if (!answer) {
+      answer = authenticate(username, password, msg.register === true);
+      answers.set(reqId, answer);
+      setTimeout(() => answers.delete(reqId), 60000);
+    }
+    const r = await answer;
+    if (r.status === 0) answers.delete(reqId);
+    sendControl(
+      r.ok
+        ? { type: 'AUTH_RES', reqId, ok: true, token: r.authToken, username: r.username, tier: r.tier, wanRemainingSec: r.wanRemainingSec }
+        : { type: 'AUTH_RES', reqId, ok: false, status: r.status, error: r.error },
+    );
   });
-  return () => sub.remove();
 }

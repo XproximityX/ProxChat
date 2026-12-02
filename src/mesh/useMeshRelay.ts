@@ -19,6 +19,8 @@ export function useMeshRelay(
   isMicLive: boolean = false,
   listenChannels: readonly string[] = [],
   wanAudible: readonly string[] = [],
+  /** Only pro accounts bridge WAN. Everyone else stays a P2P node, or gateway routing would lead nowhere. */
+  canBeGateway: boolean = true,
 ) {
   const [manualOverride, setManualOverride] =
     useState<'auto' | 'gateway' | 'offline_p2p' | 'off'>('auto');
@@ -105,9 +107,9 @@ export function useMeshRelay(
   }, [serverIp]);
 
   const gatewayEnabled =
-    manualOverride === 'gateway' || (manualOverride === 'auto' && stableReachable);
+    canBeGateway && (manualOverride === 'gateway' || (manualOverride === 'auto' && stableReachable));
   const offlineP2pEnabled =
-    manualOverride === 'offline_p2p' || (manualOverride === 'auto' && !stableReachable);
+    manualOverride === 'offline_p2p' || (manualOverride !== 'off' && !gatewayEnabled);
 
   useEffect(() => {
     if (!MeshNearbyModule) return;
@@ -120,8 +122,7 @@ export function useMeshRelay(
       MeshNearbyModule.stopMeshNode?.().catch((e: Error) => meshLogger.err('MeshRelay', `stop err: ${e.message}`));
       return;
     }
-    const isGw = manualOverride === 'gateway' || (manualOverride === 'auto' && stableReachable);
-    const endpointName = isGw ? `GW:${username || 'Host'}` : `P2P:${username || 'Node'}`;
+    const endpointName = gatewayEnabled ? `GW:${username || 'Host'}` : `P2P:${username || 'Node'}`;
     // Cancel first: a pending switch must not fire after the state has already flipped back.
     if (restartDebounceRef.current) clearTimeout(restartDebounceRef.current);
     if (endpointName === activeNodeNameRef.current) return;
@@ -161,12 +162,12 @@ export function useMeshRelay(
     ).catch((e: Error) => meshLogger.err('MeshRelay', `rxFilter err: ${e.message}`));
   }, [listenKey, wanKey]);
 
-  // Start auth gateway proxy when acting as GW node so nearby P2P-only peers can authenticate.
+  // Any device that reaches the server, whatever its tier, lets nearby offline phones sign in or sign up.
+  const authProxyEnabled = stableReachable && manualOverride !== 'off';
   useEffect(() => {
-    if (!gatewayEnabled) return;
-    const cleanup = startAuthGatewayProxy();
-    return cleanup;
-  }, [gatewayEnabled]);
+    if (!authProxyEnabled) return;
+    return startAuthGatewayProxy();
+  }, [authProxyEnabled]);
 
   const toggleGateway = useCallback(async () => {
     if (!(await requestMeshPermissions())) return;
