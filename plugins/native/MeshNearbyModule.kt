@@ -353,6 +353,11 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             emitStat("rx")
             enqueuePlayback(decodeFramedAdpcm(data, hdr, data.size - hdr))
         }
+        if (type == 0x03.toByte() && sender != endpointName && data.size > hdr) {
+            val json = String(data, hdr, data.size - hdr, Charsets.UTF_8)
+            val m = Arguments.createMap(); m.putString("sender", sender); m.putString("json", json)
+            emit("MeshControlMessage", m)
+        }
         if (ttl > 1) { val rel = data.copyOf(); rel[1] = (ttl - 1).toByte(); floodPacket(rel, srcAddr) }
     }
 
@@ -837,6 +842,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                         fill = 0
                         if (loopbackActive) enqueuePlayback(frame.copyOf())
                         else if (micLive && activeChannel.isNotEmpty()) {
+                            var sum = 0.0
+                            for (s in 0 until FRAME_SAMPLES) { val f = frame[s].toDouble() / 32768.0; sum += f * f }
+                            val rms = kotlin.math.sqrt(sum / FRAME_SAMPLES).toFloat()
+                            if (rms > 0.012f) {
+                                val lm = Arguments.createMap(); lm.putDouble("rms", rms.toDouble())
+                                emit("MeshAudioLevel", lm)
+                            }
                             val adpcm = encodeFramedAdpcm(frame, FRAME_SAMPLES)
                             bleHandler.post { sendVoiceFrame(adpcm) }
                         }
@@ -959,6 +971,17 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         loopbackActive = enabled
         if (!enabled) rxLock.withLock { rxQueue.clear() }
         p.resolve(true)
+    }
+
+    @ReactMethod
+    fun sendControlMessage(json: String, p: Promise) {
+        val body = json.toByteArray(Charsets.UTF_8)
+        bleHandler.post {
+            if (!running) { p.reject("MESH_ERR", "mesh not running"); return@post }
+            val pid = newPid(); markSeen(pid)
+            floodPacket(buildPacket(0x03, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, body))
+            p.resolve(true)
+        }
     }
 
     @ReactMethod
