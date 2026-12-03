@@ -555,5 +555,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     getRoom,
     getPin,
     markMeshSpeaker,
+    /** Reconnect channels without a live room now instead of at the next recovery tick. */
+    reconnectNow: recover,
   };
 };

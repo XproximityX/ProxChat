@@ -3,6 +3,7 @@ import { FREE_CHANNELS, LOCAL_TOKENS, Tier, isFreeChannel } from '../types/sessi
 import { matchesWire } from '../utils/participants';
 import type { ControlMessage } from './meshControl';
 import type { MeshPeer } from './MeshRelayManager';
+import { pinEntries, pinTag } from './pinTag';
 
 /**
  * Carries mesh voice between BLE and LiveKit. Voice packets cross LiveKit as data, not as audio tracks, and keep
@@ -31,6 +32,11 @@ const AUTH_RETRY_MS = 5000;
 const MAX_PROXIES = 3;
 const MAX_VOICE_PAYLOAD = 1200;
 const PROXY_PREFIX = 'proxy-';
+/** WAN is back but our own room is not connected yet: stay on the proxy and ask for the connection again this often. */
+const HANDOFF_RETRY_MS = 10000;
+
+/** ask: find a carrier. keep: WAN is back, hold the working proxy until our own room is connected (make-before-break). */
+type ProxyNeed = 'none' | 'ask' | 'keep';
 
 export interface BridgeConfig {
   username: string;
@@ -46,6 +52,8 @@ export interface BridgeConfig {
   peers: readonly MeshPeer[];
   /** False once a free account has used its WAN minutes for today. */
   wanLeft: boolean;
+  /** PIN typed for each channel we are in ('' = none); its tag gates BLE voice of that channel. */
+  pins: Record<string, string>;
 }
 
 export interface BridgeState {
@@ -72,7 +80,11 @@ export interface BridgeDeps {
   native: {
     setWanBridge(local: boolean, mesh: string[], muteWan: boolean, noWan: boolean, flood: boolean): void;
     injectWanVoice(data: string, channel: string, play: boolean, flood: boolean): void;
+    /** "channel|tag" for every PIN-protected channel we send, play, bridge or carry. */
+    setMeshPins(entries: string[]): void;
   };
+  /** Connect our own LiveKit room for this channel now (WAN came back while a proxy carries us). */
+  connectDirect?(channel: string): void;
   send(msg: ControlMessage): void;
   getRoom(channel: string): Room | undefined;
   getPin(channel: string): string;
@@ -99,6 +111,8 @@ interface PeerStatus {
 interface Proxy {
   t2: string;
   channel: string;
+  /** PIN the server accepted for this channel: frames we bridge for it carry its tag. */
+  pin: string;
   reqId: string;
   room: Room | null;
   since: number;
@@ -144,8 +158,11 @@ const talkerOf = (data: string): string => {
 export class WanBridge {
   private cfg: BridgeConfig = {
     username: '', tier: null, authToken: '', channels: [], activeChannel: '', micChannels: [],
-    reachable: false, meshOn: false, isGateway: false, peers: [], wanLeft: true,
+    reachable: false, meshOn: false, isGateway: false, peers: [], wanLeft: true, pins: {},
   };
+  /** Set while WAN is back and we wait for our own room before letting the proxy go. */
+  private handoff: { since: number; askedAt: number } | null = null;
+  private pinsSig = '';
   private statuses = new Map<string, PeerStatus>();
   private wanters = new Map<string, Map<string, number>>();
   private wantSent = new Map<string, number>();
@@ -164,6 +181,7 @@ export class WanBridge {
     const tokenChanged = cfg.authToken !== this.cfg.authToken;
     this.cfg = cfg;
     if (tokenChanged) this.askBlockedUntil = 0;
+    this.pushPins(); // at once: the first frames after joining a PIN channel must already carry its tag
   }
 
   dispose() {
@@ -188,17 +206,20 @@ export class WanBridge {
     if (!c.tier || !c.meshOn) {
       this.statuses.clear();
       this.request = null;
+      this.handoff = null;
       for (const key of Array.from(this.proxies.keys())) this.closeProxy(key, 'mesh off', false);
+      this.pushPins();
       this.pushNative(false, [], false, false, false);
       this.pushState({ proBridgeHere: false, carrier: null, carrying: [] });
       return;
     }
 
     const bridged = this.bridgedChannels();
-    const needsWanProxy = this.needsProxy();
-    this.sendStatus(now, needsWanProxy, bridged);
-    this.manageRequest(now, needsWanProxy);
+    const need = this.proxyNeed();
+    this.sendStatus(now, need, bridged);
+    this.manageRequest(now, need);
     this.checkProxies(now);
+    this.pushPins();
 
     for (const name of bridged) this.sendWant(now, name, this.deps.getRoom(name));
     for (const p of this.proxies.values()) this.sendWant(now, `${PROXY_PREFIX}${p.t2}`, p.room);
@@ -270,13 +291,15 @@ export class WanBridge {
     return to !== '' && matchesWire(`P2P:${to}`, to, this.cfg.username);
   }
 
-  private sendStatus(now: number, needsWanProxy: boolean, bridged: string[]) {
+  private sendStatus(now: number, need: ProxyNeed, bridged: string[]) {
     const c = this.cfg;
     const status: ControlMessage = {
       type: 'STATUS',
       tier: c.tier,
-      wan: c.reachable && c.tier !== 'relay',
-      needsWanProxy,
+      // While a proxy still carries us we do not offer to carry others, and a carrier (also an older build, which
+      // drops a proxy whose user reports WAN) keeps carrying us until our own room is connected.
+      wan: c.reachable && c.tier !== 'relay' && need !== 'keep',
+      needsWanProxy: need !== 'none',
       activeChannel: c.activeChannel,
       br: bridged.filter(isFreeChannel).map((b) => b[0].toUpperCase()).join(''),
     };
@@ -357,33 +380,71 @@ export class WanBridge {
 
   // ───────────── Pro user without WAN: find a carrier ─────────────
 
-  private needsProxy(): boolean {
+  private proxyNeed(): ProxyNeed {
     const c = this.cfg;
-    if (c.tier !== 'pro' || c.reachable || c.isGateway || !c.activeChannel || isFreeChannel(c.activeChannel)) return false;
-    if (isLive(this.deps.getRoom(c.activeChannel))) return false;
+    if (c.tier !== 'pro' || !c.activeChannel || isFreeChannel(c.activeChannel)) return 'none';
+    // The proxy goes only once our own room is connected (rooms are only listed after RoomEvent Connected).
+    if (isLive(this.deps.getRoom(c.activeChannel))) return 'none';
+    if (c.reachable || c.isGateway) {
+      // Make-before-break: WAN is back, but until the room connects the proxy is our only path. Tearing it down
+      // here left a gap of up to one recovery interval plus the token fetch and connect.
+      const r = this.request;
+      return r?.on && r.channel === c.activeChannel ? 'keep' : 'none';
+    }
     // A gateway on the same channel already bridges us.
-    return !c.peers.some((p) => p.role === 'gateway' && Boolean(p.channel) && sameName(p.channel ?? '', c.activeChannel));
+    const bridged = c.peers.some((p) => p.role === 'gateway' && Boolean(p.channel) && sameName(p.channel ?? '', c.activeChannel));
+    return bridged ? 'none' : 'ask';
   }
 
-  private manageRequest(now: number, needed: boolean) {
+  /** Keeps a carried request alive: ping the carrier, give up if it went silent or lost WAN. */
+  private keepAlive(cur: ProxyRequest, now: number) {
+    // Missing STATUS is not a reason to leave: a carrier with its screen off still answers our pings.
+    if (now - cur.heardAt > PROXY_SILENCE_MS || this.statuses.get(norm(cur.carrier))?.wan === false) {
+      this.giveUp(now, cur.carrier);
+    } else if (now - cur.sentAt > PING_MS) {
+      cur.sentAt = now;
+      this.deps.send({ type: 'PROXY_WAN_PING', reqId: cur.id, to: cur.carrier });
+    }
+  }
+
+  /** WAN is back while a proxy carries us: connect our own room, and if that stalls keep the proxy and retry. */
+  private superviseHandoff(now: number, cur: ProxyRequest) {
+    const channel = this.cfg.activeChannel;
+    if (!this.handoff) {
+      this.handoff = { since: now, askedAt: now };
+      this.deps.log(`WAN back: connecting ${channel} directly, staying on ${cur.carrier} until it is up`);
+      this.deps.connectDirect?.(channel);
+    } else if (now - this.handoff.askedAt >= HANDOFF_RETRY_MS) {
+      this.handoff.askedAt = now;
+      const s = Math.round((now - this.handoff.since) / 1000);
+      this.deps.log(`${channel} not connected after ${s}s: staying on ${cur.carrier}, trying again`);
+      this.deps.connectDirect?.(channel);
+    }
+  }
+
+  private manageRequest(now: number, need: ProxyNeed) {
     const c = this.cfg;
     const r = this.request;
-    if (r && (!needed || r.channel !== c.activeChannel)) {
+    if (r && (need === 'none' || r.channel !== c.activeChannel)) {
+      if (this.handoff && need === 'none') this.deps.log(`${c.activeChannel} connected directly: releasing ${r.carrier}`);
       this.deps.send({ type: 'PROXY_WAN_END', reqId: r.id, to: r.carrier });
       this.request = null;
     }
-    if (!needed || now < this.askBlockedUntil) return;
+    if (need !== 'keep') this.handoff = null;
+    if (need === 'keep') {
+      const kept = this.request;
+      if (kept) {
+        this.keepAlive(kept, now);
+        if (this.request) this.superviseHandoff(now, kept);
+      }
+      return;
+    }
+    if (need === 'none' || now < this.askBlockedUntil) return;
 
     const cur = this.request;
     if (cur) {
       if (cur.on) {
-        // Missing STATUS is not a reason to leave: a carrier with its screen off still answers our pings.
-        if (now - cur.heardAt > PROXY_SILENCE_MS || this.statuses.get(norm(cur.carrier))?.wan === false) {
-          this.giveUp(now, cur.carrier);
-        } else if (now - cur.sentAt > PING_MS) {
-          cur.sentAt = now;
-          this.deps.send({ type: 'PROXY_WAN_PING', reqId: cur.id, to: cur.carrier });
-        }
+        this.keepAlive(cur, now);
       } else if (now - cur.sentAt > ASK_RETRY_MS) {
         if (cur.tries >= ASK_TRIES) this.giveUp(now, cur.carrier, AVOID_SILENT_MS);
         else this.ask(cur, now);
@@ -474,12 +535,20 @@ export class WanBridge {
       this.reply(msg.reqId, new ProxyError(503, 'Busy'));
       return;
     }
+    // We are in this channel ourselves under another PIN (or none): one tag per channel on this phone, so the
+    // carried voice could not reach the mesh. Another carrier can help (409 is not a final refusal).
+    const own = Object.entries(c.pins).find(([name]) => norm(name) === norm(channel));
+    if (own && pinTag(channel, own[1]) !== pinTag(channel, String(msg.pin ?? ''))) {
+      this.reply(msg.reqId, new ProxyError(409, 'In this channel with another PIN'));
+      return;
+    }
 
-    const p: Proxy = { t2: bare(sender), channel, reqId: String(msg.reqId), room: null, since: this.now() };
+    const pin = String(msg.pin ?? '');
+    const p: Proxy = { t2: bare(sender), channel, pin, reqId: String(msg.reqId), room: null, since: this.now() };
     this.proxies.set(key, p);
     let opened: Room | null = null;
     try {
-      const { room, username } = await this.deps.openProxy(msg.t2AuthToken, channel, String(msg.pin ?? ''), {
+      const { room, username } = await this.deps.openProxy(msg.t2AuthToken, channel, pin, {
         onData: (payload, topic) => {
           if (this.proxies.get(key) !== p || (topic !== TOPIC_DOWN && topic !== TOPIC_UP)) return;
           if (payload.length > MAX_VOICE_PAYLOAD) return;
@@ -543,6 +612,25 @@ export class WanBridge {
   }
 
   // ───────────── Outputs, only on change ─────────────
+
+  /**
+   * PIN tags for native: channels we are in, plus channels we carry (the server accepted that PIN when it opened the
+   * proxy), so carried WAN audio goes onto BLE tagged and only matching BLE voice goes up to WAN.
+   */
+  private pushPins() {
+    const c = this.cfg;
+    const byChannel = new Map<string, readonly [string, string]>();
+    if (c.tier && c.meshOn) {
+      for (const p of this.proxies.values()) if (p.room) byChannel.set(norm(p.channel), [p.channel, p.pin]);
+      // Our own membership decides what we play, also "no PIN": a carried PIN must never open a channel to us.
+      for (const [name, pin] of Object.entries(c.pins)) byChannel.set(norm(name), [name, pin]);
+    }
+    const entries = pinEntries(byChannel.values());
+    const sig = entries.join('\n');
+    if (sig === this.pinsSig) return;
+    this.pinsSig = sig;
+    this.deps.native.setMeshPins(entries);
+  }
 
   private pushNative(local: boolean, mesh: string[], muteWan: boolean, noWan: boolean, flood: boolean) {
     const sig = JSON.stringify([local, mesh, muteWan, noWan, flood]);

@@ -32,10 +32,11 @@ import kotlin.random.Random
  * BLE GATT voice mesh — Android counterpart of MeshNearbyModule.swift.
  *
  * Wire format (byte-identical to iOS):
- *   [0] type 0x01 hello / 0x02 voice   [1] ttl   [2..5] pid UInt32 BE
+ *   [0] type 0x01 hello / 0x02 voice / 0x03 control / 0x04 PIN-tagged voice   [1] ttl   [2..5] pid UInt32 BE
  *   [6] flags (bit0 = gateway, bit1 = came over WAN, bit2 = sender must not be bridged to WAN,
  *              bit3 = flood: a WAN proxy off the gateway route needs it)         [7] gwHops
  *   [8] sLen + sender UTF-8 (<=24)     [.] cLen + channel UTF-8 (<=24)
+ *   0x04 only: [.] 4-byte PIN tag, big-endian (src/mesh/pinTag.ts)
  *   body: hello = bestParent UTF-8 (<=24)
  *         voice = predHi, predLo, stepIdx, then 80 bytes of IMA-ADPCM nibbles (low nibble first)
  *
@@ -73,6 +74,11 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         const val FLAG_WAN = 2
         const val FLAG_NO_WAN = 4
         const val FLAG_FLOOD = 8
+        /** Voice of a PIN-protected channel: the 0x02 layout plus a 4-byte PIN tag after the channel name.
+         *  Older builds do not play an unknown type, so they stay silent instead of decoding the tag as audio. */
+        const val TYPE_VOICE: Byte = 0x02
+        const val TYPE_VOICE_PIN: Byte = 0x04
+        const val PIN_TAG_LEN = 4
         const val TAP_BATCH      = 2            // 40 ms of voice per JS event: one event per frame floods the JS thread
         const val TAP_FLUSH_MS   = 60L
         const val MAX_VOICE_BODY = 128
@@ -231,6 +237,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     @Volatile private var tapMesh: Set<String> = emptySet()
     @Volatile private var wanMuted = false
     @Volatile private var txFlags = 0
+    /** Lower-cased wire channel name -> PIN tag (see src/mesh/pinTag.ts). A channel that is not listed has no PIN. */
+    @Volatile private var pinTags: Map<String, Int> = emptyMap()
 
     // Owned by bleHandler thread:
     private var myGwHops = 255; private var myBestParent = ""
@@ -367,25 +375,39 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         val b = s.toByteArray(Charsets.UTF_8); return if (b.size <= max) b else b.copyOf(max)
     }
 
+    /** pinTag != 0 turns a voice packet (0x02) into PIN-tagged voice (0x04). */
     private fun buildPacket(type: Byte, ttl: Byte, pid: Int, isGw: Boolean,
-                            sender: String, ch: String, body: ByteArray, extraFlags: Int = 0): ByteArray {
+                            sender: String, ch: String, body: ByteArray, extraFlags: Int = 0, pinTag: Int = 0): ByteArray {
         recomputeRoute()
+        val tagged = type == TYPE_VOICE && pinTag != 0
         val sb = utf8Prefix(sender, 24); val cb = utf8Prefix(ch, 24)
-        val out = ByteArray(10 + sb.size + cb.size + body.size); var o = 0
-        out[o++] = type; out[o++] = ttl
+        val out = ByteArray(10 + sb.size + cb.size + (if (tagged) PIN_TAG_LEN else 0) + body.size); var o = 0
+        out[o++] = if (tagged) TYPE_VOICE_PIN else type; out[o++] = ttl
         out[o++] = (pid ushr 24).toByte(); out[o++] = (pid ushr 16).toByte()
         out[o++] = (pid ushr 8).toByte();  out[o++] = pid.toByte()
         out[o++] = ((if (isGw) FLAG_GW else 0) or extraFlags).toByte(); out[o++] = myGwHops.coerceIn(0, 255).toByte()
         out[o++] = sb.size.toByte(); System.arraycopy(sb, 0, out, o, sb.size); o += sb.size
         out[o++] = cb.size.toByte(); System.arraycopy(cb, 0, out, o, cb.size); o += cb.size
+        if (tagged) {
+            out[o++] = (pinTag ushr 24).toByte(); out[o++] = (pinTag ushr 16).toByte()
+            out[o++] = (pinTag ushr 8).toByte();  out[o++] = pinTag.toByte()
+        }
         System.arraycopy(body, 0, out, o, body.size)
         return out
     }
 
+    private fun isVoice(type: Byte) = type == TYPE_VOICE || type == TYPE_VOICE_PIN
+    /** Our tag for a channel; [ch] may already be a wire name. */
+    private fun pinTagOf(ch: String) = pinTags[wireName(ch).lowercase()] ?: 0
+    /** Big-endian 4-byte PIN tag at [tagAt] (right after the channel name of a 0x04 packet). */
+    private fun readPinTag(p: ByteArray, tagAt: Int): Int =
+        ((p[tagAt].toInt() and 0xFF) shl 24) or ((p[tagAt + 1].toInt() and 0xFF) shl 16) or
+        ((p[tagAt + 2].toInt() and 0xFF) shl 8) or (p[tagAt + 3].toInt() and 0xFF)
+
     private fun floodPacket(pkt: ByteArray, excludeAddr: String? = null) {
         // Bridged voice starts or ends at a node that need not be on the gateway route, so it always floods.
         val mustFlood = (pkt[6].toInt() and (FLAG_WAN or FLAG_FLOOD)) != 0
-        val isUpstreamVoice = pkt[0] == 0x02.toByte() && !mustFlood && !endpointName.startsWith("GW:") && myBestParent.isNotEmpty()
+        val isUpstreamVoice = isVoice(pkt[0]) && !mustFlood && !endpointName.startsWith("GW:") && myBestParent.isNotEmpty()
         if (isUpstreamVoice) {
             val p = peers[myBestParent]; val a = p?.bleAddr
             val linked = a != null && (clientLinks[a]?.ready == true || serverLinks[a]?.ready == true)
@@ -413,12 +435,15 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         readyLinks = clientLinks.values.count { it.ready } + serverLinks.values.count { it.ready }
     }
 
-    /** Listen gate + WAN de-duplication: a gateway we already hear through LiveKit must not play twice. */
-    private fun shouldPlay(sender: String, ch: String): Boolean {
+    /** Listen gate + PIN gate + WAN de-duplication: a gateway we already hear through LiveKit must not play twice.
+     *  [tag] is the frame's PIN tag (0 = none); it must equal ours for the channel, so no PIN or a wrong PIN hears
+     *  nothing of a PIN-protected channel, and a PIN channel does not play untagged frames of the same name. */
+    private fun shouldPlay(sender: String, ch: String, tag: Int): Boolean {
         val c = ch.lowercase()
         val listen = rxChannels
         if (listen == null) { if (!ch.equals(activeChannel, ignoreCase = true)) return false }
         else if (!listen.contains(c)) return false
+        if (tag != (pinTags[c] ?: 0)) return false
         return !wanSpeakers.contains("$c|${sender.lowercase()}")
     }
 
@@ -431,9 +456,12 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         val sLen = data[8].toInt() and 0xFF
         if (data.size < 10 + sLen) return
         val sender = String(data, 9, sLen, Charsets.UTF_8)
-        val cLen = data[9 + sLen].toInt() and 0xFF; val hdr = 10 + sLen + cLen
+        val cLen = data[9 + sLen].toInt() and 0xFF
+        val tagged = type == TYPE_VOICE_PIN
+        val hdr = 10 + sLen + cLen + (if (tagged) PIN_TAG_LEN else 0)
         if (data.size < hdr) return
         val ch = String(data, 10 + sLen, cLen, Charsets.UTF_8)
+        val tag = if (tagged) readPinTag(data, 10 + sLen + cLen) else 0
         if (!markSeen(pid)) return
 
         val self = isSelf(sender)
@@ -458,10 +486,15 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             // Never per voice frame (50/s per talker): only when the UI-visible state changed.
             if (existing == null || replaced || existing.channel != ch || existing.role != role) emitPeers()
         }
-        if (type == 0x02.toByte() && !self && (flags and (FLAG_GW or FLAG_WAN or FLAG_NO_WAN)) == 0 && tapMesh.contains(ch.lowercase())) {
+        // Uplink to WAN only BLE voice that is not already there, and only with our PIN tag for that channel, so
+        // nobody without the PIN can talk into a PIN room through us. A GW: talker riding a proxy (FLAG_FLOOD) while
+        // its own room connects is still carried (make-before-break).
+        val onWanAlready = (flags and (FLAG_WAN or FLAG_NO_WAN)) != 0 ||
+            ((flags and FLAG_GW) != 0 && (flags and FLAG_FLOOD) == 0)
+        if (isVoice(type) && !self && !onWanAlready && tapMesh.contains(ch.lowercase()) && tag == pinTagOf(ch)) {
             tap("mesh", ch, sender, data)
         }
-        if (type == 0x02.toByte() && !self && data.size > hdr && !(fromWan && wanMuted) && shouldPlay(sender, ch)) {
+        if (isVoice(type) && !self && data.size > hdr && !(fromWan && wanMuted) && shouldPlay(sender, ch, tag)) {
             emitStat("rx")
             enqueuePlayback(sender, decodeFramedAdpcm(data, hdr, data.size - hdr))
         }
@@ -484,7 +517,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         if (!running) return
         val pid = newPid(); markSeen(pid)
         emitStat("tx")
-        val pkt = buildPacket(0x02, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, adpcm, txFlags)
+        val pkt = buildPacket(TYPE_VOICE, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, adpcm,
+                              txFlags, pinTagOf(activeChannel))
         floodPacket(pkt)
         if (tapLocal) tap("local", activeChannel, endpointName, pkt)
     }
@@ -514,21 +548,23 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         emit("MeshVoiceTap", m)
     }
 
-    /** The channel always comes from the LiveKit room, never from the packet a remote client sent. */
+    /** The channel always comes from the LiveKit room, never from the packet a remote client sent. The room checked
+     *  the PIN, so the frame's own tag is ignored and it goes onto BLE with ours for that channel. */
     private fun injectOne(p: ByteArray, channel: String, play: Boolean, flood: Boolean) {
-        if (p.size < 10 || p[0] != 0x02.toByte()) return
+        if (p.size < 10 || !isVoice(p[0])) return
         val pid = ((p[2].toInt() and 0xFF) shl 24) or ((p[3].toInt() and 0xFF) shl 16) or
                   ((p[4].toInt() and 0xFF) shl 8) or (p[5].toInt() and 0xFF)
         val sLen = p[8].toInt() and 0xFF
         if (sLen > 24 || p.size < 10 + sLen) return
         val sender = String(p, 9, sLen, Charsets.UTF_8)
-        val hdr = 10 + sLen + (p[9 + sLen].toInt() and 0xFF)
+        val hdr = 10 + sLen + (p[9 + sLen].toInt() and 0xFF) + (if (p[0] == TYPE_VOICE_PIN) PIN_TAG_LEN else 0)
         if (p.size <= hdr + 3 || p.size - hdr > MAX_VOICE_BODY || sender.isEmpty() || isSelf(sender) || !markSeen(pid)) return
-        if (play && !wanMuted && shouldPlay(sender, wireName(channel))) {
+        val tag = pinTagOf(channel)
+        if (play && !wanMuted && shouldPlay(sender, wireName(channel), tag)) {
             emitStat("rx")
             enqueuePlayback(sender, decodeFramedAdpcm(p, hdr, p.size - hdr))
         }
-        if (flood) floodPacket(buildPacket(0x02, MAX_TTL, pid, false, sender, channel, p.copyOfRange(hdr, p.size), FLAG_WAN))
+        if (flood) floodPacket(buildPacket(TYPE_VOICE, MAX_TTL, pid, false, sender, channel, p.copyOfRange(hdr, p.size), FLAG_WAN, tag))
     }
 
     // ───────────────────────────── Per-link write queue (bleHandler) ─────────────────────────────
@@ -1334,6 +1370,19 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         for (i in 0 until mesh.size()) mesh.getString(i)?.let { m.add(wireName(it).lowercase()) }
         tapLocal = local; tapMesh = m; wanMuted = muteWan
         txFlags = (if (noWan) FLAG_NO_WAN else 0) or (if (flood) FLAG_FLOOD else 0)
+        p.resolve(true)
+    }
+
+    /** entries: "channel|tag" with tag as 8 hex digits, one per PIN-protected channel (src/mesh/pinTag.ts). */
+    @ReactMethod
+    fun setMeshPins(entries: ReadableArray, p: Promise) {
+        val m = HashMap<String, Int>()
+        for (i in 0 until entries.size()) entries.getString(i)?.let {
+            val k = it.lastIndexOf('|')
+            val tag = if (k > 0) it.substring(k + 1).toLongOrNull(16)?.toInt() ?: 0 else 0
+            if (tag != 0) m[wireName(it.substring(0, k)).lowercase()] = tag
+        }
+        pinTags = m
         p.resolve(true)
     }
 

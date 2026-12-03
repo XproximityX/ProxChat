@@ -25,6 +25,9 @@ RCT_EXTERN_METHOD(setWanBridge:(BOOL)local
                   flood:(BOOL)flood
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(setMeshPins:(NSArray *)entries
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject)
 RCT_EXTERN_METHOD(injectWanVoice:(NSString *)data
                   channel:(NSString *)channel
                   play:(BOOL)play

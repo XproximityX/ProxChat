@@ -38,7 +38,7 @@ async function openProxy(token: string, channel: string, pin: string, on: ProxyH
   return { room, username: data.username ?? '' };
 }
 
-type HookDeps = Pick<BridgeDeps, 'getRoom' | 'getPin' | 'onProxyAuthNeeded' | 'onMeshSpeaker'>;
+type HookDeps = Pick<BridgeDeps, 'getRoom' | 'getPin' | 'onProxyAuthNeeded' | 'onMeshSpeaker' | 'connectDirect'>;
 
 export function useWanBridge(config: BridgeConfig, hookDeps: HookDeps) {
   const [state, setState] = useState<BridgeState>({ proBridgeHere: false, carrier: null, carrying: [] });
@@ -54,7 +54,13 @@ export function useWanBridge(config: BridgeConfig, hookDeps: HookDeps) {
           );
         },
         injectWanVoice: (data, channel, play, flood) => MeshNearbyModule?.injectWanVoice?.(data, channel, play, flood),
+        setMeshPins: (entries) => {
+          MeshNearbyModule?.setMeshPins?.(entries).catch((e: Error) =>
+            meshLogger.err('WanBridge', `setMeshPins err: ${e.message}`),
+          );
+        },
       },
+      connectDirect: (channel) => depsRef.current.connectDirect?.(channel),
       send: (msg) => { sendControl(msg); },
       getRoom: (name) => depsRef.current.getRoom(name),
       getPin: (name) => depsRef.current.getPin(name),

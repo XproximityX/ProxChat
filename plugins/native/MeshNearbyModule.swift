@@ -238,6 +238,12 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private let flagWan: UInt8 = 2         // came over WAN
   private let flagNoWan: UInt8 = 4       // sender must not be bridged to WAN
   private let flagFlood: UInt8 = 8       // carried by a proxy: Android relays must not narrow it to the gateway route
+  // Voice of a PIN-protected channel: the 0x02 layout plus a 4-byte PIN tag after the channel name (src/mesh/pinTag.ts).
+  // Older builds do not play an unknown type, so they stay silent instead of decoding the tag as audio.
+  private let typeVoice: UInt8 = 0x02
+  private let typeVoicePin: UInt8 = 0x04
+  private let pinTagLen = 4
+  private var pinTags: [String: UInt32] = [:]   // bleQueue: lower-cased wire channel -> tag; unlisted = no PIN
   private let tapBatch = 2               // 40 ms of voice per JS event: one event per frame floods the JS thread
   private let maxVoiceBody = 128
   private var tapLocal = false
@@ -396,7 +402,8 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let pid = UInt32.random(in: 1...UInt32.max); _ = markSeen(pid)
     emitStat("tx")
     let body = encodeFramedAdpcm(chunk)
-    let pkt = buildPacket(type: 0x02, ttl: maxTTL, pid: pid, isGw: isGateway, sender: endpointName, ch: activeChannel, body: body, extraFlags: txFlags)
+    let pkt = buildPacket(type: typeVoice, ttl: maxTTL, pid: pid, isGw: isGateway, sender: endpointName, ch: activeChannel,
+                          body: body, extraFlags: txFlags, pinTag: pinTagOf(activeChannel))
     floodPacket(pkt)
     if tapLocal { tap("local", activeChannel, endpointName, pkt) }
   }
@@ -429,22 +436,25 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     DispatchQueue.main.async { self.sendEvent(withName: "MeshVoiceTap", body: payload) }
   }
 
-  /// The channel always comes from the LiveKit room, never from the packet a remote client sent.
+  /// The channel always comes from the LiveKit room, never from the packet a remote client sent. The room checked
+  /// the PIN, so the frame's own tag is ignored and it goes onto BLE with ours for that channel.
   private func injectOne(_ p: [UInt8], channel: String, play: Bool, flood: Bool) {
-    guard p.count >= 10, p[0] == 0x02 else { return }
+    guard p.count >= 10, isVoiceType(p[0]) else { return }
     let pid = (UInt32(p[2]) << 24) | (UInt32(p[3]) << 16) | (UInt32(p[4]) << 8) | UInt32(p[5])
     let sLen = Int(p[8])
     guard sLen > 0, sLen <= 24, p.count >= 10 + sLen else { return }
     let sender = String(decoding: p[9..<(9 + sLen)], as: UTF8.self)
-    let hdr = 10 + sLen + Int(p[9 + sLen])
+    let hdr = 10 + sLen + Int(p[9 + sLen]) + (p[0] == typeVoicePin ? pinTagLen : 0)
     guard p.count > hdr + 3, p.count - hdr <= maxVoiceBody, !isSelf(sender), markSeen(pid) else { return }
     let body = Data(p[hdr..<p.count])
-    if play && !wanMuted && shouldPlay(sender, wire(channel)) {
+    let tag = pinTagOf(channel)
+    if play && !wanMuted && shouldPlay(sender, wire(channel), tag) {
       emitStat("rx")
       enqueuePlaybackSamples(sender, decodeFramedAdpcm(body))
     }
     if flood {
-      floodPacket(buildPacket(type: 0x02, ttl: maxTTL, pid: pid, isGw: false, sender: sender, ch: channel, body: body, extraFlags: flagWan))
+      floodPacket(buildPacket(type: typeVoice, ttl: maxTTL, pid: pid, isGw: false, sender: sender, ch: channel, body: body,
+                              extraFlags: flagWan, pinTag: tag))
     }
   }
 
@@ -658,18 +668,26 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     DispatchQueue.main.async { self.sendEvent(withName: "MeshPeersChanged", body: ["peers": list]) }
   }
 
-  private func buildPacket(type: UInt8, ttl: UInt8, pid: UInt32, isGw: Bool, sender: String, ch: String, body: Data, extraFlags: UInt8 = 0) -> Data {
+  /// pinTag != 0 turns a voice packet (0x02) into PIN-tagged voice (0x04).
+  private func buildPacket(type: UInt8, ttl: UInt8, pid: UInt32, isGw: Bool, sender: String, ch: String, body: Data,
+                           extraFlags: UInt8 = 0, pinTag: UInt32 = 0) -> Data {
     recomputeRoute()
+    let tagged = type == typeVoice && pinTag != 0
     let sb = Data(sender.utf8.prefix(24)); let cb = Data(ch.utf8.prefix(24))
-    var d = Data(capacity: 10 + sb.count + cb.count + body.count)
-    d.append(type); d.append(ttl)
+    var d = Data(capacity: 10 + sb.count + cb.count + (tagged ? pinTagLen : 0) + body.count)
+    d.append(tagged ? typeVoicePin : type); d.append(ttl)
     var bePid = pid.bigEndian; d.append(Data(bytes: &bePid, count: 4))
     d.append((isGw ? 1 : 0) | extraFlags); d.append(UInt8(max(0, min(255, myGwHops))))
     d.append(UInt8(sb.count)); d.append(sb)
     d.append(UInt8(cb.count)); d.append(cb)
+    if tagged { var beTag = pinTag.bigEndian; d.append(Data(bytes: &beTag, count: 4)) }
     d.append(body)
     return d
   }
+
+  private func isVoiceType(_ type: UInt8) -> Bool { type == typeVoice || type == typeVoicePin }
+  /// Our tag for a channel (bleQueue); `ch` may already be a wire name.
+  private func pinTagOf(_ ch: String) -> UInt32 { pinTags[wire(ch).lowercased()] ?? 0 }
 
   // Voice bypasses the 100 ms hello/control de-dup window. Every packet goes through a short per-link queue:
   // CoreBluetooth silently drops writeWithoutResponse / updateValue when its own buffer is full.
@@ -720,7 +738,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private func floodPacket(_ packet: Data, exclude: Source? = nil) {
     let bytes = [UInt8](packet); let now = Date().timeIntervalSince1970
     let excludeId = exclude?.bleId; let excludeMc = exclude?.mcName
-    let isVoice = (bytes.first == 0x02)
+    let isVoice = bytes.first.map { isVoiceType($0) } ?? false
     let isUpstreamVoice = isVoice && !endpointName.hasPrefix("GW:") && !myBestParent.isEmpty
 
     // Track which target received the upstream send so we skip it in the fan-out below,
@@ -781,11 +799,14 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     hasLinks = !subscribedCentrals.isEmpty || !peripheralChars.isEmpty || !mcConnected.isEmpty
   }
 
-  /// Listen gate + WAN de-duplication: a gateway we already hear through LiveKit must not play twice.
-  private func shouldPlay(_ sender: String, _ ch: String) -> Bool {
+  /// Listen gate + PIN gate + WAN de-duplication: a gateway we already hear through LiveKit must not play twice.
+  /// `tag` is the frame's PIN tag (0 = none); it must equal ours for the channel, so no PIN or a wrong PIN hears
+  /// nothing of a PIN-protected channel, and a PIN channel does not play untagged frames of the same name.
+  private func shouldPlay(_ sender: String, _ ch: String, _ tag: UInt32) -> Bool {
     let c = ch.lowercased()
     if let listen = rxChannels { if !listen.contains(c) { return false } }
     else if c != activeChannel.lowercased() { return false }
+    if tag != (pinTags[c] ?? 0) { return false }
     return !wanSpeakers.contains("\(c)|\(sender.lowercased())")
   }
 
@@ -798,9 +819,13 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let flags = bytes[6]; let gwHops = Int(bytes[7]); let sLen = Int(bytes[8])
     guard bytes.count >= 10 + sLen else { return }
     let sender = String(decoding: bytes[9..<(9 + sLen)], as: UTF8.self)
-    let cLen = Int(bytes[9 + sLen]); let hdr = 10 + sLen + cLen
+    let cLen = Int(bytes[9 + sLen]); let chEnd = 10 + sLen + cLen
+    let tagged = type == typeVoicePin
+    let hdr = chEnd + (tagged ? pinTagLen : 0)
     guard bytes.count >= hdr else { return }
-    let ch = String(decoding: bytes[(10 + sLen)..<hdr], as: UTF8.self)
+    let ch = String(decoding: bytes[(10 + sLen)..<chEnd], as: UTF8.self)
+    var tag: UInt32 = 0
+    if tagged { for i in 0..<pinTagLen { tag = (tag << 8) | UInt32(bytes[chEnd + i]) } }
     guard markSeen(pid) else { return }
     let fromSelf = isSelf(sender)
     // The talker of a WAN packet is not a radio neighbour: it must not enter the peer or routing tables.
@@ -832,10 +857,14 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       if existing == nil || replaced || existing?.channel != ch || existing?.role != role { emitPeers() }
     }
     if case .mc = source { mcRx += 1 }
-    if type == 0x02 && !fromSelf && (flags & (1 | flagWan | flagNoWan)) == 0 && tapMesh.contains(ch.lowercased()) {
+    // Uplink to WAN only BLE voice that is not already there, and only with our PIN tag for that channel, so nobody
+    // without the PIN can talk into a PIN room through us. A GW: talker riding a proxy (flagFlood) while its own room
+    // connects is still carried (make-before-break).
+    let onWanAlready = (flags & (flagWan | flagNoWan)) != 0 || ((flags & 1) != 0 && (flags & flagFlood) == 0)
+    if isVoiceType(type) && !fromSelf && !onWanAlready && tapMesh.contains(ch.lowercased()) && tag == pinTagOf(ch) {
       tap("mesh", ch, sender, Data(bytes))
     }
-    if type == 0x02 && !fromSelf && bytes.count > hdr && !(fromWan && wanMuted) && shouldPlay(sender, ch) {
+    if isVoiceType(type) && !fromSelf && bytes.count > hdr && !(fromWan && wanMuted) && shouldPlay(sender, ch, tag) {
       emitStat("rx")
       enqueuePlaybackSamples(sender, decodeFramedAdpcm(Data(bytes[hdr..<bytes.count])))
     }
@@ -1182,6 +1211,17 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       self.txFlags = (noWan ? self.flagNoWan : 0) | (flood ? self.flagFlood : 0)
     }
     audioQueue.async { [weak self] in self?.reconcileAudio() }
+    resolver(true)
+  }
+
+  /// entries: "channel|tag" with tag as 8 hex digits, one per PIN-protected channel (src/mesh/pinTag.ts).
+  @objc func setMeshPins(_ entries: NSArray, resolve resolver: RCTPromiseResolveBlock, reject rejecter: RCTPromiseRejectBlock) {
+    var m: [String: UInt32] = [:]
+    for case let entry as String in entries {
+      guard let bar = entry.lastIndex(of: "|"), let tag = UInt32(entry[entry.index(after: bar)...], radix: 16), tag != 0 else { continue }
+      m[wire(String(entry[..<bar])).lowercased()] = tag
+    }
+    bleQueue.sync { self.pinTags = m }
     resolver(true)
   }
 

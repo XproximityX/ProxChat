@@ -93,6 +93,7 @@ export const HomeScreen: React.FC = () => {
     getRoom,
     getPin,
     markMeshSpeaker,
+    reconnectNow,
   } = useMultiChannelLiveKit({
     config: {
       serverIp: session?.serverIp ?? '10.0.2.2',
@@ -137,11 +138,13 @@ export const HomeScreen: React.FC = () => {
       isGateway: meshState.gatewayEnabled,
       peers: meshState.peers,
       wanLeft,
+      pins: Object.fromEntries(channels.map((c) => [c.name, getPin(c.name)])),
     },
     {
       getRoom,
       getPin,
       onMeshSpeaker: markMeshSpeaker,
+      connectDirect: () => { reconnectNow(); },
       // Started offline from cached credentials: get a real session through a nearby device, then ask again.
       onProxyAuthNeeded: async () => {
         if (proxyAuthBusyRef.current) return;
