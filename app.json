@@ -1,5 +1,7 @@
 ﻿{
     "expo":  {
+                 "name":  "ProxChat",
+                 "slug":  "client",
                  "ios":  {
                              "infoPlist":  {
                                                "NSMicrophoneUsageDescription":  "LiveKit voice chat requires microphone access.",

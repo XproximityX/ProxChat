@@ -37,9 +37,15 @@ jobs:
         working-directory: android
         run: ./gradlew assembleRelease
 
-      - name: Upload APK Artifact
+      - name: Rename APK to ProxChat.apk
+        run: |
+          APK_PATH=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          test -n "$APK_PATH"
+          cp "$APK_PATH" ProxChat.apk
+
+      - name: Upload ProxChat.apk Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: standalone-android-apk
-          path: android/app/build/outputs/apk/release/*.apk
+          name: ProxChat-Android-APK
+          path: ProxChat.apk
           if-no-files-found: error
