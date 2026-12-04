@@ -53,6 +53,7 @@ export const AccountModal: React.FC<Props> = ({ visible, tier, onClose, onUpgrad
   const pro = account ? leaseTier(account) === 'pro' : false;
   const plan = !pro ? 'FREE' : trusted?.planType === 'MONTHLY' ? 'PRO MONTHLY' : 'PRO LIFETIME';
   const slot = trusted ? trusted.allowedDeviceIds.indexOf(deviceId) + 1 : 0;
+  const canRedeem = plan !== 'PRO LIFETIME';
 
   const redeem = async () => {
     if (!account) return;
@@ -116,36 +117,38 @@ export const AccountModal: React.FC<Props> = ({ visible, tier, onClose, onUpgrad
           )}
 
           {!pro && showUpgrade && (
-            <>
-              <View style={box}>
-                <Text style={{ color: '#FFFFFF', fontSize: 15, fontWeight: '700' }}>Pro Monthly • 2 devices</Text>
-                <TouchableOpacity onPress={subscribe} style={{ backgroundColor: '#2563EB', paddingVertical: 14, borderRadius: 10, alignItems: 'center' }}>
-                  <Text style={{ color: '#FFFFFF', fontSize: 15, fontWeight: '700' }}>Subscribe with {STORE_NAME}</Text>
-                </TouchableOpacity>
-              </View>
-              <View style={box}>
-                <Text style={{ color: '#FFFFFF', fontSize: 15, fontWeight: '700' }}>Redeem Voucher Code</Text>
-                <TextInput
-                  style={{ backgroundColor: '#000000', color: '#FFFFFF', padding: 12, borderRadius: 8, borderWidth: 1, borderColor: '#2A2F3A', fontSize: 15 }}
-                  placeholder="VCH-XXXX-XXXX"
-                  placeholderTextColor="#6B7280"
-                  autoCapitalize="characters"
-                  autoCorrect={false}
-                  maxLength={13}
-                  value={code}
-                  onChangeText={setCode}
-                />
-                <TouchableOpacity
-                  disabled={busy || !code.trim()}
-                  onPress={redeem}
-                  style={{ backgroundColor: code.trim() ? '#10B981' : '#252B37', paddingVertical: 14, borderRadius: 10, alignItems: 'center' }}
-                >
-                  {busy ? <ActivityIndicator color="#FFFFFF" /> : (
-                    <Text style={{ color: code.trim() ? '#FFFFFF' : '#6B7280', fontSize: 15, fontWeight: '700' }}>Redeem</Text>
-                  )}
-                </TouchableOpacity>
-              </View>
-            </>
+            <View style={box}>
+              <Text style={{ color: '#FFFFFF', fontSize: 15, fontWeight: '700' }}>Pro Monthly • 2 devices</Text>
+              <TouchableOpacity onPress={subscribe} style={{ backgroundColor: '#2563EB', paddingVertical: 14, borderRadius: 10, alignItems: 'center' }}>
+                <Text style={{ color: '#FFFFFF', fontSize: 15, fontWeight: '700' }}>Subscribe with {STORE_NAME}</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+
+          {/* Monthly accounts can redeem a Lifetime code without downgrading first. */}
+          {canRedeem && (
+            <View style={box}>
+              <Text style={{ color: '#FFFFFF', fontSize: 15, fontWeight: '700' }}>Redeem Voucher Code</Text>
+              <TextInput
+                style={{ backgroundColor: '#000000', color: '#FFFFFF', padding: 12, borderRadius: 8, borderWidth: 1, borderColor: '#2A2F3A', fontSize: 15 }}
+                placeholder="VCH-XXXX-XXXX"
+                placeholderTextColor="#6B7280"
+                autoCapitalize="characters"
+                autoCorrect={false}
+                maxLength={13}
+                value={code}
+                onChangeText={setCode}
+              />
+              <TouchableOpacity
+                disabled={busy || !code.trim()}
+                onPress={redeem}
+                style={{ backgroundColor: code.trim() ? '#10B981' : '#252B37', paddingVertical: 14, borderRadius: 10, alignItems: 'center' }}
+              >
+                {busy ? <ActivityIndicator color="#FFFFFF" /> : (
+                  <Text style={{ color: code.trim() ? '#FFFFFF' : '#6B7280', fontSize: 15, fontWeight: '700' }}>Redeem</Text>
+                )}
+              </TouchableOpacity>
+            </View>
           )}
 
           {message !== '' && <Text style={{ color: '#FCD34D', fontSize: 13 }}>{message}</Text>}
