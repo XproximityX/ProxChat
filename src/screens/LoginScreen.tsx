@@ -30,6 +30,7 @@ import {
 } from '../services/account';
 import { checkClock } from '../services/lease';
 import { verifyPinHash } from '../services/pinHash';
+import { deviceTag } from '../utils/identity';
 import { Session, utcDay } from '../types/session';
 
 const MAX_PIN_TRIES = 5;
@@ -111,7 +112,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice
       }
       const next = { ...checkClock(account), locked: false, lastUnlockedDay: utcDay() };
       await updateAccount(() => next);
-      onLoginSuccess(sessionFrom(next));
+      onLoginSuccess(sessionFrom(next, deviceTag(deviceId)));
     },
     [onLoginSuccess]
   );
@@ -222,7 +223,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice
       relay = `Relay-${String(Math.floor(Math.random() * 9000 + 1000))}`;
       await AsyncStorage.setItem('relay_callsign_v1', relay).catch(() => {});
     }
-    onLoginSuccess({ serverIp: 'local', username: relay, authToken: 'relay-only', tier: 'relay', wanRemainingSec: null });
+    const { deviceId } = await getDevice();
+    onLoginSuccess({ serverIp: 'local', username: relay, authToken: 'relay-only', tier: 'relay', wanRemainingSec: null, deviceTag: deviceTag(deviceId) });
   };
 
   const relayButton = <LinkButton disabled={loading} label="Relay Only Mode (No Login)" onPress={handleRelayOnlyMode} />;

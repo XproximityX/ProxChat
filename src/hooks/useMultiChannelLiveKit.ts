@@ -6,6 +6,7 @@ import { API_BASE_URL, LIVEKIT_WS_URL } from '../config/serverEndpoints';
 import { applyAudioRoute, AudioRoute, holdAudioSession, releaseAudioSession } from '../services/audioSession';
 import { LOCAL_TOKENS, MAX_CUSTOM_CHANNELS, Tier, isFreeChannel } from '../types/session';
 import { displayIdentity, matchesWire } from '../utils/participants';
+import { callsignOf, sameNode, wireIdentity } from '../utils/identity';
 import { pinTag } from '../mesh/pinTag';
 
 export type { AudioRoute };
@@ -112,7 +113,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   /** Users heard through a WAN proxy: they have no LiveKit track to read a speaking state from. */
   const meshSpeakers = useRef<Map<string, number>>(new Map());
   const markMeshSpeaker = useCallback((channel: string, username: string) => {
-    meshSpeakers.current.set(`${channel}|${username}`, Date.now() + WAN_PROXY_SPEAKER_HOLD_MS);
+    meshSpeakers.current.set(`${channel}|${callsignOf(username)}`, Date.now() + WAN_PROXY_SPEAKER_HOLD_MS);
   }, []);
 
   /** A free account on a pro channel uses its own WAN while minutes last; elsewhere `wanAllowed` decides. */
@@ -174,7 +175,8 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
           if (track instanceof RemoteAudioTrack) {
             const volume = play ? 1 : 0;
             if (track.getVolume() !== volume) track.setVolume(volume);
-            if (live && room.state === 'connected') audible.push(`${ch.name}|${participant.identity}`);
+            // As the mesh names that device, so native can drop its BLE copy.
+            if (live && room.state === 'connected') audible.push(`${ch.name}|${wireIdentity(participant.identity)}`);
           }
         });
       });
@@ -575,7 +577,8 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       if (localGated && !ch.isMuted) list.push(user);
       rooms.current.get(ch.name)?.remoteParticipants.forEach(p => {
         const hasLiveAudio = Array.from(p.audioTrackPublications.values()).some(pub => !pub.isMuted);
-        if (hasLiveAudio && activeRemoteIds.has(p.identity) && !list.includes(p.identity)) list.push(p.identity);
+        const who = displayIdentity(p.identity);
+        if (hasLiveAudio && activeRemoteIds.has(p.identity) && !list.includes(who)) list.push(who);
       });
       meshSpeakers.current.forEach((_until, key) => {
         if (!key.startsWith(`${ch.name}|`)) return;
@@ -599,7 +602,8 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       const ch = channelsRef.current.find(c => matchesWire(raw, raw, c.name));
       const who = (evt?.sender ?? '').replace(/^(GW|P2P):/, '');
       if (!ch || !who) return;
-      const key = `${ch.name}|${who}`;
+      // A long callsign arrives cut off: show it as the member list spells it.
+      const key = `${ch.name}|${ch.activeSpeakers.find(m => sameNode(who, m)) ?? callsignOf(who)}`;
       const now = Date.now();
       const rising = (meshSpeakers.current.get(key) ?? 0) <= now;
       meshSpeakers.current.set(key, Math.max(meshSpeakers.current.get(key) ?? 0, now + BLE_SPEAKER_HOLD_MS));

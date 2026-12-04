@@ -1,5 +1,6 @@
 import type { Room } from 'livekit-client';
 import { FREE_CHANNELS, LOCAL_TOKENS, Tier, isFreeChannel } from '../types/session';
+import { callsignOf, sameNode } from '../utils/identity';
 import { matchesWire } from '../utils/participants';
 import type { ControlMessage } from './meshControl';
 import type { MeshPeer } from './MeshRelayManager';
@@ -39,6 +40,7 @@ const HANDOFF_RETRY_MS = 10000;
 type ProxyNeed = 'none' | 'ask' | 'keep';
 
 export interface BridgeConfig {
+  /** This device's mesh name, `callsign:xxxx`. */
   username: string;
   tier: Tier | null;
   authToken: string;
@@ -56,8 +58,8 @@ export interface BridgeConfig {
   pins: Record<string, string>;
   /** Channels we are in whose PIN is verified: a pro advertises the custom ones to nearby devices. */
   advertise: string[];
-  /** Our account in presence announcements: 4-byte hash of its ID and when this phone signed in. */
-  account?: { tag: string; issuedAt: number } | null;
+  /** Our account in presence announcements: 4-byte hash of its ID, when this phone signed in and the device limit. */
+  account?: { tag: string; issuedAt: number; maxDevices: number } | null;
 }
 
 /** A pro channel heard over BLE. `tags` holds its PIN tag(s); 0 = no PIN. The PIN itself is never sent. */
@@ -104,7 +106,7 @@ export interface BridgeDeps {
   /** We need a WAN proxy but hold no session the server accepts. */
   onProxyAuthNeeded(): void;
   onMeshSpeaker(channel: string, username: string): void;
-  /** Offline, and a later sign-in of our own account is nearby: this phone must give up Pro. */
+  /** Offline, more devices of our account are nearby than it allows and ours signed in first: give up Pro. */
   onDuplicateAccount?(): void;
   onState(state: BridgeState): void;
   log(msg: string): void;
@@ -177,6 +179,8 @@ export class WanBridge {
   private handoff: { since: number; askedAt: number } | null = null;
   private pinsSig = '';
   private statuses = new Map<string, PeerStatus>();
+  /** Other Pro devices of our own account heard over BLE. */
+  private siblings = new Map<string, { issuedAt: number; maxDevices: number; at: number }>();
   /** CHAN beacons heard, one per channel and tag. */
   private beacons = new Map<string, { name: string; tag: number; at: number }>();
   private beaconSent = new Map<string, number>();
@@ -222,6 +226,7 @@ export class WanBridge {
 
     if (!c.tier || !c.meshOn) {
       this.statuses.clear();
+      this.siblings.clear();
       this.beacons.clear();
       this.beaconSent.clear();
       this.request = null;
@@ -259,8 +264,8 @@ export class WanBridge {
         Array.from(this.statuses.values()).some(
           (s) => s.tier === 'pro' && s.bridges.some((b) => norm(b) === norm(c.activeChannel)),
         ),
-      carrier: this.request?.on ? this.request.carrier : null,
-      carrying: Array.from(this.proxies.values()).filter((p) => p.room).map((p) => p.t2),
+      carrier: this.request?.on ? callsignOf(this.request.carrier) : null,
+      carrying: Array.from(this.proxies.values()).filter((p) => p.room).map((p) => callsignOf(p.t2)),
       nearby: this.nearbyChannels(),
     });
   }
@@ -295,7 +300,7 @@ export class WanBridge {
   onControl(msg: ControlMessage, sender: string) {
     const c = this.cfg;
     if (!c.tier || !sender) return;
-    // A second phone on our account has our name: it is no neighbour to bridge, only a duplicate to detect.
+    // Another device of our account is an ordinary neighbour, and also counts against the device limit.
     if (msg.type === 'STATUS' && this.checkDuplicate(msg, sender)) return;
     switch (msg.type) {
       case 'STATUS': {
@@ -341,19 +346,34 @@ export class WanBridge {
     }
   }
 
-  /** True if the STATUS comes from our own account or name. */
+  /** Applies the device limit; true if the STATUS carries our own mesh name. */
   private checkDuplicate(msg: ControlMessage, sender: string): boolean {
     const c = this.cfg;
     const mine = c.account;
-    if (!mine || msg.a !== mine.tag) return sameName(bare(sender), c.username);
-    const bothOffline = !c.reachable && msg.wan !== true;
-    if (bothOffline && c.tier === 'pro' && msg.tier === 'pro' && Number(msg.i) > mine.issuedAt) this.deps.onDuplicateAccount?.();
-    return true;
+    const who = norm(bare(sender));
+    if (mine && msg.a === mine.tag) {
+      const now = this.now();
+      if (msg.tier === 'pro') {
+        this.siblings.set(who, { issuedAt: Number(msg.i) || 0, maxDevices: Number(msg.m) || 0, at: now });
+      } else {
+        this.siblings.delete(who);
+      }
+      for (const [key, s] of this.siblings) if (now - s.at >= PEER_TTL_MS) this.siblings.delete(key);
+      // Online, the server decides which devices stay.
+      if (!c.reachable && c.tier === 'pro') {
+        const others = Array.from(this.siblings.values());
+        // The latest sign-in knows the current plan.
+        const latest = others.reduce((a, b) => (b.issuedAt > a.issuedAt && b.maxDevices > 0 ? b : a), { ...mine, at: now });
+        const excess = others.length + 1 - latest.maxDevices;
+        if (others.filter((s) => s.issuedAt < mine.issuedAt).length < excess) this.deps.onDuplicateAccount?.();
+      }
+    }
+    return who === norm(c.username);
   }
 
   private isForMe(msg: ControlMessage) {
     const to = String(msg.to ?? '');
-    return to !== '' && matchesWire(`P2P:${to}`, to, this.cfg.username);
+    return to !== '' && sameNode(to, this.cfg.username);
   }
 
   private sendStatus(now: number, need: ProxyNeed, bridged: string[]) {
@@ -367,7 +387,7 @@ export class WanBridge {
       needsWanProxy: need !== 'none',
       activeChannel: c.activeChannel,
       br: bridged.filter(isFreeChannel).map((b) => b[0].toUpperCase()).join(''),
-      ...(c.account ? { a: c.account.tag, i: c.account.issuedAt } : {}),
+      ...(c.account ? { a: c.account.tag, i: c.account.issuedAt, m: c.account.maxDevices } : {}),
     };
     const sig = JSON.stringify(status);
     if (sig === this.statusSent && now - this.statusAt < STATUS_MS) return;
@@ -392,7 +412,7 @@ export class WanBridge {
     }
     // Anyone on a carried channel goes out once: through their own proxy if they have one, else through any.
     const carriers = Array.from(this.proxies.values()).filter((p) => isLive(p.room) && sameName(evt.channel, p.channel));
-    const via = carriers.find((p) => matchesWire(evt.sender, bare(evt.sender), p.t2)) ?? carriers[0];
+    const via = carriers.find((p) => sameNode(bare(evt.sender), p.t2)) ?? carriers[0];
     if (via) this.publish(via.room, TOPIC_UP, evt.data, false);
   }
 
@@ -413,7 +433,7 @@ export class WanBridge {
       // A proxy also carries its owner's neighbours on the same channel.
       const owner = identity.slice(PROXY_PREFIX.length);
       const talker = talkerOf(data);
-      this.deps.onMeshSpeaker(channel, !talker || matchesWire(`P2P:${talker}`, talker, owner) ? owner : talker);
+      this.deps.onMeshSpeaker(channel, !talker || sameNode(talker, owner) ? owner : talker);
     }
   }
 
@@ -629,7 +649,7 @@ export class WanBridge {
       });
       opened = room;
       // The token must belong to whoever is asking: control messages are readable by the whole mesh.
-      if (!matchesWire(sender, bare(sender), username)) throw new ProxyError(403, 'Token does not match sender');
+      if (!sameNode(bare(sender), username)) throw new ProxyError(403, 'Token does not match sender');
       if (this.proxies.get(key) !== p) {
         room.disconnect().catch(() => {});
         return;
@@ -655,7 +675,7 @@ export class WanBridge {
       else if (!s) {
         // Native hellos continue while the other phone's screen is off and its STATUS timer sleeps.
         const near = this.cfg.peers.some(
-          (n) => n.role !== 'gateway' && matchesWire(n.name, bare(n.name), p.t2) && sameName(n.channel ?? '', p.channel),
+          (n) => n.role !== 'gateway' && sameNode(bare(n.name), p.t2) && sameName(n.channel ?? '', p.channel),
         );
         if (!near && now - p.since > PEER_TTL_MS) this.closeProxy(key, 'out of BLE range', true);
       }

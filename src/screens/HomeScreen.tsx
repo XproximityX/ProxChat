@@ -17,7 +17,9 @@ import { initLockScreenComms, syncLockScreenNotification, LockActionId } from '.
 import { API_BASE_URL } from '../config/serverEndpoints';
 import { mergeParticipants } from '../utils/participants';
 import { authRequest, AuthResult, readAccount, refreshBody, renewLease, touchClock, updateAccount } from '../services/account';
-import { isLease, leaseTier } from '../services/lease';
+import { isLease, leaseMaxDevices, leaseTier } from '../services/lease';
+import { AccountModal } from './AccountModal';
+import { nodeId } from '../utils/identity';
 import { accountTag } from '../mesh/pinTag';
 import { requestAuthViaGateway } from '../mesh/MeshRelayManager';
 import { useWanBridge } from '../mesh/useWanBridge';
@@ -90,16 +92,24 @@ export const HomeScreen: React.FC = () => {
     setSession((s) => (s && s.tier !== 'relay' && s.tier !== newTier ? { ...s, tier: newTier, wanRemainingSec } : s));
     updateAccount((a) => ({ ...a, wanRemainingSec, wanDay: utcDay() }));
   }, []);
+  /** The plan's device limit, announced over BLE, follows the stored lease. */
+  const syncDeviceLimit = useCallback(async () => {
+    const account = await readAccount();
+    if (!account) return;
+    const maxDevices = leaseMaxDevices(account.lease);
+    setSession((s) => (s && s.tier !== 'relay' && s.maxDevices !== maxDevices ? { ...s, maxDevices } : s));
+  }, []);
   /** A server session from a refresh, direct or through a gateway: adopt its token and lease. */
   const adoptRefresh = useCallback(async (r: AuthResult) => {
     if (r.ok && r.authToken && r.lease) {
       const tier = await renewLease(r.lease);
       const { authToken, lease, wanRemainingSec = null } = r;
       setSession((s) => (s && s.tier !== 'relay' ? { ...s, authToken, tier, wanRemainingSec, issuedAt: lease.issuedAt } : s));
+      await syncDeviceLimit();
     } else if (r.status === 401 && r.code) {
       forceLogoutRef.current(r.code);
     }
-  }, []);
+  }, [syncDeviceLimit]);
   // Offline the lease still runs out, and a clock set back still counts.
   const proSession = session?.tier === 'pro';
   useEffect(() => {
@@ -113,6 +123,7 @@ export const HomeScreen: React.FC = () => {
   // fetchServerRooms logs back in with the saved credentials for this marker token.
   const handleAuthExpired = () => setSession((s) => (s && s.tier !== 'relay' ? { ...s, authToken: 'offline-authenticated' } : s));
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [showAccount, setShowAccount] = useState(false);
   const [diagLogs, setDiagLogs] = useState<LogEntry[]>([]);
   const [audioDiag, setAudioDiag] = useState<MeshAudioDiag | null>(null);
 
@@ -162,9 +173,11 @@ export const HomeScreen: React.FC = () => {
   const activeMeshChannel = channels.find((c) => !c.isMuted)?.name ?? channels.at(0)?.name ?? '';
   const isMeshMicLive = channels.some((c) => !c.isMuted);
   const meshListenChannels = channels.filter((c) => c.isListening).map((c) => c.name);
+  // The on-air name of this device; the callsign alone is what people see.
+  const meshName = nodeId(session?.username ?? '', session?.deviceTag);
   const { meshState, toggleGateway, toggleOfflineP2p, forceMeshOff, toggleLoopback, forceReachabilityCheck } = useMeshRelay(
     session?.serverIp ?? '',
-    session?.username ?? '',
+    meshName,
     activeMeshChannel,
     isMeshMicLive,
     meshListenChannels,
@@ -176,7 +189,7 @@ export const HomeScreen: React.FC = () => {
   const proxyAuthBusyRef = useRef(false);
   const { proBridgeHere, carrier, carrying, nearby, onRoomData, freeDevicesOn } = useWanBridge(
     {
-      username: session?.username ?? '',
+      username: meshName,
       tier: session ? tier : null,
       authToken: session?.authToken ?? '',
       channels: channels.map((c) => c.name),
@@ -190,7 +203,7 @@ export const HomeScreen: React.FC = () => {
       pins: Object.fromEntries(channels.map((c) => [c.name, getPin(c.name)])),
       advertise: channels.map((c) => c.name).filter(isVerified),
       account: session?.accountId && session.issuedAt
-        ? { tag: accountTag(session.accountId), issuedAt: session.issuedAt }
+        ? { tag: accountTag(session.accountId), issuedAt: session.issuedAt, maxDevices: session.maxDevices ?? 1 }
         : null,
     },
     {
@@ -325,6 +338,7 @@ export const HomeScreen: React.FC = () => {
       setNotice(LOGOUT_NOTICES[code] ?? LOGOUT_NOTICES.sign_in);
       for (const ch of channels) await leaveChannel(ch.name);
       setIsMiniMode(false);
+      setShowAccount(false);
       setServerRooms([]);
       setSession(null);
     } finally {
@@ -365,6 +379,7 @@ export const HomeScreen: React.FC = () => {
         setRosterFresh(true);
         if (sentToken && (data.tier === 'free' || data.tier === 'pro')) {
           const granted = isLease(data.lease) ? await renewLease(data.lease) : data.tier;
+          if (isLease(data.lease)) await syncDeviceLimit();
           if (granted !== session.tier) {
             applyTier(granted, typeof data.wanRemainingSec === 'number' ? data.wanRemainingSec : null);
           }
@@ -382,7 +397,7 @@ export const HomeScreen: React.FC = () => {
       clearTimeout(timeout);
       isFetchingRef.current = false;
     }
-  }, [session?.serverIp, session?.username, session?.authToken, session?.tier, applyTier, adoptRefresh]);
+  }, [session?.serverIp, session?.username, session?.authToken, session?.tier, applyTier, adoptRefresh, syncDeviceLimit]);
 
   useEffect(() => {
     if (!session?.serverIp) return;
@@ -541,7 +556,12 @@ export const HomeScreen: React.FC = () => {
       >
         <View style={{ gap: 12 }}>
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}>
+            <TouchableOpacity
+              disabled={isRelayOnly}
+              onPress={() => setShowAccount(true)}
+              accessibilityLabel="Open Account"
+              style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}
+            >
               <VoiceLogo isActive={isSpeaking} size={36} />
               <View style={{ flex: 1, minWidth: 0 }}>
                 <Text
@@ -556,10 +576,10 @@ export const HomeScreen: React.FC = () => {
                   ellipsizeMode="tail"
                   style={{ color: '#9CA3AF', fontSize: 12, marginTop: 1 }}
                 >
-                  @{session.username}{isRelayOnly ? '' : isPro ? ' • PRO' : ' • FREE'}
+                  @{session.username}{isRelayOnly ? '' : isPro ? ' • PRO ›' : ' • FREE ›'}
                 </Text>
               </View>
-            </View>
+            </TouchableOpacity>
 
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
     {(() => {
@@ -646,6 +666,14 @@ export const HomeScreen: React.FC = () => {
                 RELAY ONLY MODE — {session.username}
               </Text>
             </View>
+          )}
+          {tier === 'free' && (
+            <TouchableOpacity
+              onPress={() => setShowAccount(true)}
+              style={{ backgroundColor: '#000000', borderWidth: 1, borderColor: '#2563EB', borderRadius: 10, paddingVertical: 9, alignItems: 'center' }}
+            >
+              <Text style={{ color: '#93C5FD', fontSize: 13, fontWeight: '800' }}>Upgrade to Pro</Text>
+            </TouchableOpacity>
           )}
           {tier === 'free' && wanRemaining !== null && (
             <View style={{ backgroundColor: '#000000', borderWidth: 1, borderColor: wanRemaining > 0 ? '#3B82F6' : '#F59E0B', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 7 }}>
@@ -947,6 +975,13 @@ export const HomeScreen: React.FC = () => {
 
       </ScrollView>
     </SafeAreaView>
+
+    <AccountModal
+      visible={showAccount && !isRelayOnly}
+      tier={isPro ? 'pro' : 'free'}
+      onClose={() => setShowAccount(false)}
+      onUpgraded={(granted) => { applyTier(granted, null); syncDeviceLimit(); }}
+    />
 
     <Modal
       visible={showDiagnostics}

@@ -11,6 +11,9 @@ export interface Session {
   /** PX account and sign-in time from the lease; absent for a relay. */
   accountId?: string;
   issuedAt?: number;
+  maxDevices?: number;
+  /** Suffix that tells this device apart on air from others with the same callsign. */
+  deviceTag?: string;
 }
 
 export const FREE_WAN_SEC = 1800;

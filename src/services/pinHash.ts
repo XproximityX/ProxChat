@@ -18,7 +18,7 @@ const K = [
 const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
 
 /** SHA-256 of a string holding one byte per char, as hex. */
-function sha256Bytes(text: string): string {
+export function sha256Hex(text: string): string {
   const blocks = (((text.length + 8) >> 6) + 1) * 16;
   const words = new Array<number>(blocks).fill(0);
   for (let i = 0; i < text.length; i++) words[i >> 2] |= text.charCodeAt(i) << (24 - (i % 4) * 8);
@@ -46,13 +46,13 @@ function sha256Bytes(text: string): string {
 }
 
 /** UTF-8 bytes as one char each: an older account's password, used as its PIN, need not be ASCII. */
-const utf8Binary = (text: string) =>
+export const utf8Binary = (text: string) =>
   encodeURIComponent(text).replace(/%([0-9A-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
 
 export function verifyPinHash(pin: string, stored: string): boolean {
   const [, salt, expected] = stored.split('$');
   if (!salt || !expected) return false;
-  let h = sha256Bytes(utf8Binary(`${salt}:${pin}`));
-  for (let i = 1; i < PIN_ROUNDS; i++) h = sha256Bytes(`${h}:${salt}`);
+  let h = sha256Hex(utf8Binary(`${salt}:${pin}`));
+  for (let i = 1; i < PIN_ROUNDS; i++) h = sha256Hex(`${h}:${salt}`);
   return h === expected;
 }

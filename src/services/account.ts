@@ -2,7 +2,7 @@ import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import { API_BASE_URL, PROXNODE_HOST } from '../config/serverEndpoints';
 import { Session, parseTier, utcDay } from '../types/session';
-import { Lease, LeaseState, checkClock, isLease, leaseTier } from './lease';
+import { Lease, LeaseState, checkClock, isLease, leaseMaxDevices, leaseTier, verifyLease } from './lease';
 
 const ACCOUNT_KEY = 'proxchat_account_v2';
 const DEVICE_KEY = 'proxchat_device_id_v1';
@@ -56,6 +56,8 @@ export function parseAuth(status: number, data: Record<string, unknown>): AuthRe
       error: typeof data.error === 'string' ? data.error : 'Rejected by server',
     };
   }
+  // Also checks replies relayed by a nearby device, which is not the server.
+  if (!verifyLease(data.lease)) return { ok: false, status, error: 'Server lease signature is not valid' };
   return {
     ok: true,
     status,
@@ -82,6 +84,29 @@ export async function authRequest(op: AuthOp, body: object, timeoutMs = 6000): P
     return parseAuth(res.status, await res.json());
   } catch {
     return { ok: false, status: 0, error: 'Server unreachable' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export type RedeemResult = { ok: true; lease?: Lease } | { ok: false; error: string };
+
+/** Spends a voucher on this account. The server returns a new lease because we prove this device is signed in. */
+export async function redeemVoucher(account: StoredAccount, code: string): Promise<RedeemResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(`${API_BASE_URL}/auth/redeem-voucher`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...(await refreshBody(account)), code }),
+      signal: controller.signal,
+    });
+    const data = await res.json();
+    if (!res.ok) return { ok: false, error: String(data.error ?? 'Rejected by server') };
+    return { ok: true, lease: isLease(data.lease) ? data.lease : undefined };
+  } catch {
+    return { ok: false, error: 'Redeeming a voucher needs an internet connection' };
   } finally {
     clearTimeout(timer);
   }
@@ -154,18 +179,22 @@ export const saveSignIn = (result: AuthResult) =>
     return account;
   });
 
-const essence = (l: Lease) => JSON.stringify([l.tier, l.planType, l.pinHash, l.allowedDeviceIds, l.issuedAt]);
+/** A Lifetime lease's expiry moves with every renewal, so only a Monthly one counts as a change. */
+const essence = (l: Lease) => JSON.stringify([l.tier, l.planType, l.maxDevices, l.pinHash, l.allowedDeviceIds,
+  l.issuedAt, l.planType === 'MONTHLY' ? l.tierExpiresAt : 0]);
 
 /** A lease from the server: it also lifts a clock or duplicate step-down. Returns the tier it grants. */
 export async function renewLease(lease: Lease): Promise<'free' | 'pro'> {
   const state: LeaseState = { lease, clockHigh: Date.now(), clockBad: false, demoted: false };
-  await updateAccount((a) => {
+  const stored = await updateAccount((a) => {
     if (a.lease.accountId !== lease.accountId) return a;
     const same = !a.clockBad && !a.demoted && essence(a.lease) === essence(lease) &&
       lease.renewedAt - a.lease.renewedAt < RENEWAL_WRITE_MS;
-    return same ? a : { ...a, ...state };
+    // The signature is only checked when the lease would be stored. An older one cannot replace a newer one.
+    if (same || !verifyLease(lease) || (verifyLease(a.lease) && lease.renewedAt < a.lease.renewedAt)) return a;
+    return { ...a, ...state };
   });
-  return leaseTier(state);
+  return stored ? leaseTier(stored) : 'free';
 }
 
 /** Advances the clock high-water mark and returns the account as it stands now. */
@@ -175,7 +204,7 @@ export const touchClock = () =>
     return next.clockBad !== Boolean(a.clockBad) || next.clockHigh - a.clockHigh > 5 * 60 * 1000 ? next : a;
   });
 
-export const refreshBody = async (account: StoredAccount) => ({
+export const refreshBody = async (account: StoredAccount): Promise<object> => ({
   ...(await getDevice()),
   accountId: account.lease.accountId,
   deviceKey: account.deviceKey,
@@ -198,7 +227,7 @@ export async function legacyUsername(): Promise<string> {
 }
 
 /** A session from the stored lease, without the network; HomeScreen gets a server token afterwards. */
-export function sessionFrom(account: StoredAccount): Session {
+export function sessionFrom(account: StoredAccount, deviceTag: string): Session {
   return {
     serverIp: PROXNODE_HOST,
     username: account.username,
@@ -207,5 +236,7 @@ export function sessionFrom(account: StoredAccount): Session {
     wanRemainingSec: account.wanDay === utcDay() ? account.wanRemainingSec ?? null : null,
     accountId: account.lease.accountId,
     issuedAt: account.lease.issuedAt,
+    maxDevices: leaseMaxDevices(account.lease),
+    deviceTag,
   };
 }

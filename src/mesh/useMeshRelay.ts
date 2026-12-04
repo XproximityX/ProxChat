@@ -11,6 +11,7 @@ import {
 import { meshLogger } from './meshDebugLogger';
 import { meshAudioDiag, MeshAudioDiag } from './meshAudioDiag';
 import { holdAudioSession, releaseAudioSession } from '../services/audioSession';
+import { callsignOf } from '../utils/identity';
 
 const { MeshNearbyModule } = NativeModules;
 
@@ -238,7 +239,7 @@ export function useMeshRelay(
     statusText = 'BLE Mesh Off (Long-Press)';
   } else if (gatewayEnabled) {
     activeMode = 'gateway';
-    statusText = `BLE Gateway [${tag}] (${username})${suffix || ' - Ready to bridge'}`;
+    statusText = `BLE Gateway [${tag}] (${callsignOf(username)})${suffix || ' - Ready to bridge'}`;
   } else if (manualOverride === 'gateway' && canBeGateway) {
     activeMode = 'relay_client';
     statusText = 'Gateway Waiting - BLE Mesh Active';
