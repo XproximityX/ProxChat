@@ -28,7 +28,7 @@ import { useWanQuota } from '../hooks/useWanQuota';
 import { useServerMemory } from '../hooks/useServerMemory';
 import { BrowserJoinResult, ServerBrowser } from '../components/ServerBrowser';
 import { VoiceServer, parseServers, roomLabel, serverNameOf } from '../services/servers';
-import { LOCAL_TOKENS, FREE_CHANNELS, MAX_CUSTOM_CHANNELS, MAX_FREE_PER_CHANNEL, Session, isFreeChannel, utcDay } from '../types/session';
+import { LOCAL_TOKENS, FREE_CHANNELS, MAX_FREE_PER_CHANNEL, Session, isFreeChannel, utcDay } from '../types/session';
 
 const LOGOUT_NOTICES: Record<string, string> = {
   device_limit: 'Logged out: device limit reached',
@@ -54,16 +54,14 @@ export const HomeScreen: React.FC = () => {
   /** Why the server logged us out, shown on the PIN screen. */
   const [notice, setNotice] = useState('');
   const forceLogoutRef = useRef<(code: string) => void>(() => {});
-  const [channelCode, setChannelCode] = useState('');
-  const [channelPin, setChannelPin] = useState('');
   const [noiseCancellation, setNoiseCancellation] = useState(true);
   const [micTrimDb, setMicTrimDb] = useMicTrim();
-  const [isFormExpanded, setIsFormExpanded] = useState(true);
   const [isVadExpanded, setIsVadExpanded] = useState(false);
   const [isMiniMode, setIsMiniMode] = useState(false);
   const [serverRooms, setServerRooms] = useState<ServerRoom[]>([]);
   const isFetchingRef = useRef(false);
   const [serverTree, setServerTree] = useState<VoiceServer[]>([]);
+  const [ownedServers, setOwnedServers] = useState<string[]>([]);
   const [showBrowser, setShowBrowser] = useState(false);
   const [rosterFresh, setRosterFresh] = useState(false);
   const rosterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -311,7 +309,7 @@ export const HomeScreen: React.FC = () => {
     (async () => {
       try {
         await leaveChannel(guestChannel);
-        await joinChannel(freeHomeRef.current, 'join', '');
+        await joinChannel(freeHomeRef.current);
         Alert.alert('Channel Notice', `Your 30 free WAN minutes are used up. Moved from ${guestChannel} to ${freeHomeRef.current}.`);
       } finally {
         evictingRef.current = false;
@@ -375,6 +373,7 @@ export const HomeScreen: React.FC = () => {
       setShowAccount(false);
       setServerRooms([]);
       setServerTree([]);
+      setOwnedServers([]);
       setSession(null);
     } finally {
       loggingOutRef.current = false;
@@ -418,6 +417,10 @@ export const HomeScreen: React.FC = () => {
           const json = JSON.stringify(tree);
           setServerTree((prev) => (JSON.stringify(prev) === json ? prev : tree));
           AsyncStorage.setItem(SERVER_TREE_CACHE_KEY, json).catch(() => {});
+        }
+        if (Array.isArray(data.ownedServers)) {
+          const names: string[] = data.ownedServers.map(String);
+          setOwnedServers((prev) => (JSON.stringify(prev) === JSON.stringify(names) ? prev : names));
         }
         // Before the lease: one signed after the list stands.
         if (data.revocations) await applyRevocationList(data.revocations);
@@ -510,8 +513,6 @@ export const HomeScreen: React.FC = () => {
       />
     );
   }
-  const canSubmit = channelCode.trim().length > 0;
-  const showForm = isPro && (isFormExpanded || channels.length === 0);
   // Alpha and Bravo are always offered, also offline. Pro channels heard over BLE are offered to free accounts
   // too; pro accounts also see the whole server list. A relay only gets Alpha and Bravo.
   const listedRooms = isPro ? serverRooms.filter((r) => !isFreeChannel(r.name)) : [];
@@ -530,33 +531,17 @@ export const HomeScreen: React.FC = () => {
   const isAllAudioMuted = channels.length > 0 && channels.every((c) => !c.isListening);
   const isAllMicsMuted = channels.length > 0 && channels.every((c) => c.isMuted);
 
-  const handleAction = async (mode: 'join' | 'create', targetCode = channelCode, targetPin = channelPin): Promise<JoinResult> => {
-    if (mode === 'create' && targetPin.trim() && !/^\d{4}$/.test(targetPin.trim())) {
-      Alert.alert('Channel Notice', 'The PIN must be 4 digits, or leave it empty.');
-      return 'failed';
-    }
-    const name = targetCode.trim();
+  /** Joins only: servers and sub-channels are created in the server browser. */
+  const enterChannel = async (target: string, targetPin: string): Promise<JoinResult> => {
+    const name = target.trim();
     if (tier === 'free' && !isFreeChannel(name)) guestRef.current.add(name.toLowerCase());
-    const result = await joinChannel(name, mode, targetPin);
+    const result = await joinChannel(name, targetPin);
     if (result === 'joined') {
-      setChannelCode('');
-      setChannelPin('');
       setPinPrompt(null);
       setPromptPin('');
-      setIsFormExpanded(false);
       await fetchServerRooms();
-    } else if (result === 'missing' && name.includes(' / ')) {
-      // Sub-channels are added from the server browser, not created as channels.
-      Alert.alert('Channel not found', `"${name}" no longer exists.`);
     } else if (result === 'missing') {
-      // Join never creates: that takes a second, explicit tap.
-      Alert.alert(
-        'Channel not found',
-        isPro ? `"${name}" does not exist. Create it?` : `"${name}" does not exist.`,
-        isPro
-          ? [{ text: 'Cancel', style: 'cancel' }, { text: 'Create Channel', onPress: () => { handleAction('create', name, targetPin); } }]
-          : undefined,
-      );
+      Alert.alert('Channel not found', `"${name}" does not exist.`);
     } else if (result === 'badpin') {
       memory.setPin(name, '');
     }
@@ -573,14 +558,14 @@ export const HomeScreen: React.FC = () => {
     const locked = room.hasPin || heard?.tags.some((t) => t !== 0);
     // A server unlocked before is not asked for its PIN again.
     const cached = locked ? memory.pinOf(room.name) : '';
-    if (cached && (await handleAction('join', room.name, cached)) !== 'badpin') return;
+    if (cached && (await enterChannel(room.name, cached)) !== 'badpin') return;
     if (locked) {
       setPinPrompt(room.name);
       setPromptPin('');
       setPinFocusRequest((n) => n + 1);
     } else {
       setPinPrompt(null);
-      await handleAction('join', room.name, '');
+      await enterChannel(room.name, '');
     }
   };
 
@@ -593,7 +578,7 @@ export const HomeScreen: React.FC = () => {
     // Like TeamSpeak, moving within a server leaves the channel you were in (free accounts hold one anyway).
     const server = serverNameOf(room).toLowerCase();
     const siblings = channels.map((c) => c.name).filter((n) => serverNameOf(n).toLowerCase() === server);
-    const result = await handleAction('join', room, hasPin ? pin : '');
+    const result = await enterChannel(room, hasPin ? pin : '');
     if (result === 'badpin') return 'locked';
     if (result !== 'joined') return 'failed';
     for (const name of siblings) await leaveChannel(name);
@@ -612,6 +597,7 @@ export const HomeScreen: React.FC = () => {
     await updateAccount((a) => ({ ...a, locked: true }));
     setServerRooms([]);
     setServerTree([]);
+    setOwnedServers([]);
     setSession(null);
   };
 
@@ -897,13 +883,6 @@ export const HomeScreen: React.FC = () => {
               <TouchableOpacity onPress={fetchServerRooms}>
                 <Text style={{ color: '#60A5FA', fontSize: 12, fontWeight: '600' }}>Refresh</Text>
               </TouchableOpacity>
-              {isPro && channels.length > 0 && (
-                <TouchableOpacity onPress={() => setIsFormExpanded((prev) => !prev)}>
-                  <Text style={{ color: '#34D399', fontSize: 12, fontWeight: '700' }}>
-                    {showForm ? 'Hide Form' : '+ New / Join'}
-                  </Text>
-                </TouchableOpacity>
-              )}
             </View>
           </View>
 
@@ -961,55 +940,13 @@ export const HomeScreen: React.FC = () => {
                 />
                 <TouchableOpacity
                   disabled={!promptPin.trim()}
-                  onPress={() => handleAction('join', pinPrompt, promptPin)}
+                  onPress={() => enterChannel(pinPrompt, promptPin)}
                   style={{ backgroundColor: promptPin.trim() ? '#2563EB' : '#252B37', paddingHorizontal: 18, borderRadius: 10, justifyContent: 'center' }}
                 >
                   <Text style={{ color: promptPin.trim() ? '#FFFFFF' : '#6B7280', fontSize: 15, fontWeight: '700' }}>Join</Text>
                 </TouchableOpacity>
                 <TouchableOpacity onPress={() => setPinPrompt(null)} style={{ justifyContent: 'center', paddingHorizontal: 4 }}>
                   <Text style={{ color: '#9CA3AF', fontSize: 13, fontWeight: '600' }}>Cancel</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          )}
-
-          {showForm && (
-            <View style={{ gap: 12, paddingTop: 4 }}>
-              <Text style={{ color: '#6B7280', fontSize: 12 }}>
-                Up to {MAX_CUSTOM_CHANNELS} custom channels, PIN optional
-              </Text>
-              <View style={{ flexDirection: 'row', gap: 10 }}>
-                <TextInput
-                  style={{ flex: 2, backgroundColor: '#0D1016', color: '#FFFFFF', paddingHorizontal: 14, paddingVertical: 13, borderRadius: 10, borderWidth: 1, borderColor: '#2A303E', fontSize: 15 }}
-                  placeholder="Channel name"
-                  placeholderTextColor="#6B7280"
-                  value={channelCode}
-                  onChangeText={setChannelCode}
-                />
-                <TextInput
-                  style={{ flex: 1, backgroundColor: '#0D1016', color: '#FFFFFF', paddingHorizontal: 14, paddingVertical: 13, borderRadius: 10, borderWidth: 1, borderColor: '#2A303E', fontSize: 15 }}
-                  placeholder="PIN (4)"
-                  placeholderTextColor="#6B7280"
-                  keyboardType="number-pad"
-                  secureTextEntry
-                  value={channelPin}
-                  onChangeText={setChannelPin}
-                />
-              </View>
-              <View style={{ flexDirection: 'row', gap: 10 }}>
-                <TouchableOpacity
-                  disabled={!canSubmit}
-                  style={{ backgroundColor: canSubmit ? '#2563EB' : '#252B37', paddingVertical: 14, borderRadius: 10, flex: 1 }}
-                  onPress={() => handleAction('join')}
-                >
-                  <Text style={{ color: canSubmit ? '#FFFFFF' : '#6B7280', textAlign: 'center', fontSize: 15, fontWeight: '700' }}>Join</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  disabled={!canSubmit}
-                  style={{ backgroundColor: canSubmit ? '#10B981' : '#252B37', paddingVertical: 14, borderRadius: 10, flex: 1 }}
-                  onPress={() => handleAction('create')}
-                >
-                  <Text style={{ color: canSubmit ? '#FFFFFF' : '#6B7280', textAlign: 'center', fontSize: 15, fontWeight: '700' }}>Create Channel</Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -1072,6 +1009,7 @@ export const HomeScreen: React.FC = () => {
       tier={tier}
       authToken={session.authToken}
       servers={serverTree}
+      ownedServers={ownedServers}
       online={rosterFresh}
       history={memory.history}
       nearby={(tier === 'relay' ? [] : nearby).map((n) => ({

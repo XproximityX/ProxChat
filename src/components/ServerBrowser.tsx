@@ -5,6 +5,8 @@ import {
   Category,
   HistoryEntry,
   MAIN,
+  MAX_SERVERS_PER_USER,
+  MAX_SUBCHANNELS_PER_SERVER,
   Visibility,
   VoiceServer,
   createServer,
@@ -29,6 +31,8 @@ interface Props {
   tier: Tier;
   authToken: string;
   servers: VoiceServer[];
+  /** Names of this account's own servers, listed or not; empty until the server has said. */
+  ownedServers: string[];
   /** False while the tree shown is a cached one. */
   online: boolean;
   history: HistoryEntry[];
@@ -74,6 +78,8 @@ const Section: React.FC<{ title: string; children: React.ReactNode }> = ({ title
 export const ServerBrowser: React.FC<Props> = (props) => {
   const { visible, tier, authToken, servers, joinedRooms, countOf, cachedPin } = props;
   const isPro = tier === 'pro';
+  const owned = props.ownedServers.length;
+  const atServerLimit = owned >= MAX_SERVERS_PER_USER;
   const [query, setQuery] = useState('');
   const [openCategories, setOpenCategories] = useState<Record<string, boolean>>({});
   const [openServers, setOpenServers] = useState<Record<string, boolean>>({});
@@ -227,6 +233,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     const open = q.length > 0 || openServers[s.id] === true;
     const needsPin = s.hasPin && !cachedPin(s.name);
     const key = `${scope}:${s.id}`;
+    const full = s.subChannelCount >= MAX_SUBCHANNELS_PER_SERVER;
     return (
       <View key={key} style={{ gap: 4 }}>
         <View style={styles.row}>
@@ -235,13 +242,14 @@ export const ServerBrowser: React.FC<Props> = (props) => {
               {open ? '▾' : '▸'} {s.hasPin ? (needsPin ? '🔒' : '🔓') : '🔓'} {s.name}
             </Text>
             <Text style={styles.rowDetail}>
-              {users(serverUsers(s))} online{s.visibility === 'unlisted' ? ' · unlisted' : ''}
+              {s.subChannelCount} / {MAX_SUBCHANNELS_PER_SERVER} sub-channels · {users(serverUsers(s))} online{s.visibility === 'unlisted' ? ' · unlisted' : ''}
             </Text>
           </TouchableOpacity>
           {star(s.name, s.hasPin)}
           <Button
             label="+ Sub-Channel"
             color="#1F2430"
+            disabled={full}
             onPress={() => {
               setSubFor(subFor === key ? null : key);
               setSubName('');
@@ -251,7 +259,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
             }}
           />
         </View>
-        {subFor === key && (
+        {subFor === key && !full && (
           <View style={styles.formCard}>
             <Field placeholder="Sub-channel name" maxLength={24} value={subName} onChangeText={setSubName} autoFocus />
             {needsPin && <Field placeholder="Server PIN" keyboardType="number-pad" secureTextEntry value={subPin} onChangeText={setSubPin} />}
@@ -298,8 +306,13 @@ export const ServerBrowser: React.FC<Props> = (props) => {
                 returnKeyType="search"
                 onSubmitEditing={() => { if (q) search(); }}
               />
-              <Button label="+ New Server" color="#047857" onPress={() => { setCreating(!creating); setMessage(''); }} />
+              <Button label="+ New Server" color="#047857" disabled={atServerLimit} onPress={() => { setCreating(!creating); setMessage(''); }} />
             </View>
+          )}
+          {isPro && atServerLimit && (
+            <Text style={[styles.empty, { paddingHorizontal: 14 }]}>
+              {owned} of {MAX_SERVERS_PER_USER} server used · {props.ownedServers.join(', ')}
+            </Text>
           )}
           <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 14, gap: 18, paddingBottom: 48 }}>
             {!isPro ? (
@@ -318,7 +331,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
               </>
             ) : (
               <>
-                {creating && (
+                {creating && !atServerLimit && (
                   <View style={styles.formCard}>
                     <Text style={styles.formTitle}>New server</Text>
                     <Field placeholder="Server name" maxLength={32} value={newName} onChangeText={setNewName} />

@@ -11,6 +11,9 @@ export type Category = (typeof CATEGORIES)[number];
 export type Visibility = 'public' | 'unlisted';
 
 export const MAIN = 'Main';
+/** Plan limits, enforced by the server. Sub-channels include Main. */
+export const MAX_SERVERS_PER_USER = 1;
+export const MAX_SUBCHANNELS_PER_SERVER = 8;
 export const RECENT_MS = 72 * 3600_000;
 const SEPARATOR = ' / ';
 const REQUEST_TIMEOUT_MS = 6000;
@@ -29,6 +32,8 @@ export interface VoiceServer {
   category: Category;
   visibility: Visibility;
   hasPin: boolean;
+  /** Including those not listed because they are empty. */
+  subChannelCount: number;
   subChannels: SubChannel[];
 }
 
@@ -54,6 +59,7 @@ export function parseServers(raw: unknown): VoiceServer[] {
     category: CATEGORIES.find((c) => c === s?.category) ?? 'General',
     visibility: s?.visibility === 'unlisted' ? 'unlisted' : 'public',
     hasPin: Boolean(s?.hasPin),
+    subChannelCount: Number(s?.subChannelCount ?? s?.subChannels?.length ?? 0),
     subChannels: (Array.isArray(s?.subChannels) ? s.subChannels : []).map((c: Partial<SubChannel>): SubChannel => ({
       id: String(c.id ?? ''),
       name: String(c.name ?? ''),

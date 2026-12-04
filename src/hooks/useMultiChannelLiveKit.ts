@@ -24,7 +24,7 @@ export interface ChannelInfo {
   knownPin?: string;
 }
 
-/** 'missing': no such channel anywhere we can see, so only an explicit Create may make it. */
+/** 'missing': no such channel anywhere we can see. */
 export type JoinResult = 'joined' | 'missing' | 'badpin' | 'failed';
 
 interface HookProps {
@@ -50,9 +50,8 @@ interface HookProps {
 /** A channel the user is in, independent of whether LiveKit is currently connected for it. */
 interface Membership {
   pin: string;
-  mode: 'join' | 'create';
   connecting: boolean;
-  /** The server or a BLE beacon accepted the PIN (or we create the channel): safe to advertise. */
+  /** The server or a BLE beacon accepted the PIN: safe to advertise. */
   verified: boolean;
   /** Set when the server removed us on purpose: reconnecting would fight it (e.g. same login on two phones). */
   blocked: boolean;
@@ -235,7 +234,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
 
   /** Throws TokenError for a server refusal, anything else for "WAN not usable right now". */
   const connectRoom = useCallback(
-    async (name: string, mode: 'join' | 'create'): Promise<void> => {
+    async (name: string): Promise<void> => {
       const member = memberships.current.get(name);
       if (!member || member.connecting || rooms.current.has(name)) return;
       member.connecting = true;
@@ -251,7 +250,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${configRef.current.authToken}`,
             },
-            body: JSON.stringify({ roomName: name, mode, pin: member.pin }),
+            body: JSON.stringify({ roomName: name, mode: 'join', pin: member.pin }),
             signal: controller.signal,
           });
           const data = await res.json();
@@ -348,7 +347,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   );
 
   const joinChannel = useCallback(
-    async (rawName: string, mode: 'join' | 'create' = 'join', rawPin: string = ''): Promise<JoinResult> => {
+    async (rawName: string, rawPin: string = ''): Promise<JoinResult> => {
       const typed = rawName.trim();
       const info = configRef.current.lookupChannel(typed);
       const name = info?.name ?? typed;
@@ -364,16 +363,14 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       const nearby = (info?.tags.length ?? 0) > 0;
       const custom = !isFreeChannel(name);
       if (tier !== 'pro') {
-        if (mode === 'create') return refuse('Creating channels needs ProxChat Pro.');
         if (custom && tier === 'relay') return refuse('Alpha and Bravo are available without an account.');
         if (custom && !nearby) return refuse(`Free accounts can join ${name} only while it is detected nearby over BLE.`);
         if (custom && !wanLeft) return refuse('Your 30 free WAN minutes for today are used up. Alpha and Bravo stay free.');
       } else if (custom && Array.from(memberships.current.keys()).filter(n => !isFreeChannel(n)).length >= MAX_CUSTOM_CHANNELS) {
         return refuse(`You are already in ${MAX_CUSTOM_CHANNELS} custom channels.`);
       }
-      if (mode === 'create' && info && !info.remembered) return refuse(`Channel "${name}" already exists. Use Join instead.`);
 
-      const member: Membership = { pin: rawPin.trim(), mode, connecting: false, verified: false, blocked: false, retryAt: 0 };
+      const member: Membership = { pin: rawPin.trim(), connecting: false, verified: false, blocked: false, retryAt: 0 };
       memberships.current.set(name, member);
       const reject = (message: string, title?: string): JoinResult => {
         if (memberships.current.get(name) === member) memberships.current.delete(name);
@@ -388,13 +385,13 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       // The server decides first, whenever it can be asked.
       if (canUseWan(name)) {
         try {
-          await connectRoom(name, mode);
+          await connectRoom(name);
         } catch (err) {
           if (err instanceof TokenError) {
-            if (err.status !== 404 || mode !== 'join') {
+            if (err.status !== 404) {
               return reject(err.message, /\bPIN\b/.test(err.message) ? 'Invalid PIN' : undefined);
             }
-            // The server does not know it, but it may be a channel created offline and heard nearby.
+            // The server does not know it, but it may be a channel heard nearby.
             if (!nearby) return missing();
           }
           // WAN unusable: continue over the mesh; the recovery timer moves the channel to LiveKit later.
@@ -402,7 +399,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       }
       // No server answer: check the PIN against what the channel advertises over BLE.
       if (!member.verified) {
-        if (mode === 'create' || !custom) {
+        if (!custom) {
           member.verified = true;
         } else if (info && nearby) {
           const locked = info.tags.filter(t => t !== 0);
@@ -466,12 +463,10 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
         }
         if (member.blocked || member.connecting || !canUseWan(ch.name) || Date.now() < member.retryAt) continue;
         try {
-          await connectRoom(ch.name, 'join');
+          await connectRoom(ch.name);
         } catch (err) {
           if (!(err instanceof TokenError)) return; // still offline
           if (err.status === 404) {
-            // Channels are permanent now: only finish our own offline "Create", never revive a deleted channel.
-            if (member.mode === 'create') await connectRoom(ch.name, 'create').catch(() => {});
             member.retryAt = Date.now() + REFUSED_RETRY_MS;
           } else if (err.status === 403 && /\bPIN\b/.test(err.message)) {
             // Joined offline with a PIN the server does not accept: out, not left sitting muted.
