@@ -19,6 +19,7 @@ import { mergeParticipants } from '../utils/participants';
 import { authRequest, AuthResult, readAccount, refreshBody, renewLease, touchClock, updateAccount } from '../services/account';
 import { isLease, leaseMaxDevices, leaseTier } from '../services/lease';
 import { AccountModal } from './AccountModal';
+import { applyRevocationList, enforceRevocations, onSteppedDown } from '../services/revocation';
 import { nodeId } from '../utils/identity';
 import { accountTag } from '../mesh/pinTag';
 import { requestAuthViaGateway } from '../mesh/MeshRelayManager';
@@ -96,7 +97,7 @@ export const HomeScreen: React.FC = () => {
   const syncDeviceLimit = useCallback(async () => {
     const account = await readAccount();
     if (!account) return;
-    const maxDevices = leaseMaxDevices(account.lease);
+    const maxDevices = leaseMaxDevices(account);
     setSession((s) => (s && s.tier !== 'relay' && s.maxDevices !== maxDevices ? { ...s, maxDevices } : s));
   }, []);
   /** A server session from a refresh, direct or through a gateway: adopt its token and lease. */
@@ -110,6 +111,17 @@ export const HomeScreen: React.FC = () => {
       forceLogoutRef.current(r.code);
     }
   }, [syncDeviceLimit]);
+  // A signed revocation list named our account, from the server or from a BLE neighbour.
+  useEffect(() => onSteppedDown(async () => {
+    const account = await readAccount();
+    if (account && leaseTier(account) === 'free') applyTier('free', null);
+    await syncDeviceLimit();
+  }), [applyTier, syncDeviceLimit]);
+  // The cached list also applies to an account that signs in after it arrived.
+  const signedInAs = session?.accountId;
+  useEffect(() => {
+    if (signedInAs) enforceRevocations();
+  }, [signedInAs]);
   // Offline the lease still runs out, and a clock set back still counts.
   const proSession = session?.tier === 'pro';
   useEffect(() => {
@@ -377,6 +389,8 @@ export const HomeScreen: React.FC = () => {
         }));
         setServerRooms((prev) => (JSON.stringify(prev) === JSON.stringify(mapped) ? prev : mapped));
         setRosterFresh(true);
+        // Before the lease: one signed after the list stands.
+        if (data.revocations) await applyRevocationList(data.revocations);
         if (sentToken && (data.tier === 'free' || data.tier === 'pro')) {
           const granted = isLease(data.lease) ? await renewLease(data.lease) : data.tier;
           if (isLease(data.lease)) await syncDeviceLimit();

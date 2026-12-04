@@ -112,6 +112,36 @@ export async function redeemVoucher(account: StoredAccount, code: string): Promi
   }
 }
 
+export type EscrowResult = { ok: true; key: string } | { ok: false; error: string };
+
+/** The Perpetual Escrow Key of a T3 account, to keep for use without any server. */
+export async function fetchEscrowKey(account: StoredAccount): Promise<EscrowResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(`${API_BASE_URL}/auth/escrow-key`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(await refreshBody(account)),
+      signal: controller.signal,
+    });
+    const data = await res.json();
+    if (!res.ok) return { ok: false, error: String(data.error ?? 'Rejected by server') };
+    if (data.released && typeof data.escrowKey === 'string') return { ok: true, key: data.escrowKey };
+    const until = Number(data.holdUntil);
+    return {
+      ok: false,
+      error: until > 0
+        ? `Your escrow key is held until ${new Date(until).toLocaleDateString()} (card payment clearing).`
+        : 'Your escrow key has not been approved yet. Contact support.',
+    };
+  } catch {
+    return { ok: false, error: 'Getting your escrow key needs an internet connection' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function getDevice(): Promise<{ deviceId: string; deviceLabel: string }> {
   let deviceId = await SecureStore.getItemAsync(DEVICE_KEY).catch(() => null);
   if (!deviceId) {
@@ -164,7 +194,13 @@ export const updateAccount = (change: (a: StoredAccount) => StoredAccount) =>
 export const saveSignIn = (result: AuthResult) =>
   serial(async () => {
     const lease = result.lease!;
+    const previous = await readAccount();
+    // Signing in again must not lose a redeemed escrow key.
+    const kept = previous?.lease.accountId === lease.accountId
+      ? { perpetual: previous.perpetual, perpetualKey: previous.perpetualKey, voidBefore: previous.voidBefore }
+      : {};
     const account: StoredAccount = {
+      ...kept,
       username: result.username || lease.callsign || lease.accountId,
       deviceKey: result.deviceKey ?? '',
       lease,
@@ -188,7 +224,9 @@ export async function renewLease(lease: Lease): Promise<'free' | 'pro'> {
   const state: LeaseState = { lease, clockHigh: Date.now(), clockBad: false, demoted: false };
   const stored = await updateAccount((a) => {
     if (a.lease.accountId !== lease.accountId) return a;
-    const same = !a.clockBad && !a.demoted && essence(a.lease) === essence(lease) &&
+    // A lease voided by a revocation list is replaced at once.
+    const voided = a.lease.renewedAt <= (a.voidBefore ?? 0);
+    const same = !voided && !a.clockBad && !a.demoted && essence(a.lease) === essence(lease) &&
       lease.renewedAt - a.lease.renewedAt < RENEWAL_WRITE_MS;
     // The signature is only checked when the lease would be stored. An older one cannot replace a newer one.
     if (same || !verifyLease(lease) || (verifyLease(a.lease) && lease.renewedAt < a.lease.renewedAt)) return a;
@@ -236,7 +274,7 @@ export function sessionFrom(account: StoredAccount, deviceTag: string): Session 
     wanRemainingSec: account.wanDay === utcDay() ? account.wanRemainingSec ?? null : null,
     accountId: account.lease.accountId,
     issuedAt: account.lease.issuedAt,
-    maxDevices: leaseMaxDevices(account.lease),
+    maxDevices: leaseMaxDevices(account),
     deviceTag,
   };
 }

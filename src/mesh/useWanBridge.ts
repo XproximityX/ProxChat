@@ -4,6 +4,15 @@ import { Room, RoomEvent } from 'livekit-client';
 import { API_BASE_URL, LIVEKIT_WS_URL } from '../config/serverEndpoints';
 import { sendControl, subscribeControl } from './MeshRelayManager';
 import { meshLogger } from './meshDebugLogger';
+import {
+  applyRevocationList,
+  currentList,
+  enforceRevocations,
+  flushAcks,
+  pendingAcks,
+  relayAck,
+  revocationVersion,
+} from '../services/revocation';
 import { BridgeConfig, BridgeDeps, BridgeState, ProxyError, ProxyHandlers, WanBridge } from './WanBridge';
 
 const { MeshNearbyModule } = NativeModules;
@@ -69,6 +78,13 @@ export function useWanBridge(config: BridgeConfig, hookDeps: HookDeps) {
       onMeshSpeaker: (channel, username) => depsRef.current.onMeshSpeaker(channel, username),
       onDuplicateAccount: () => depsRef.current.onDuplicateAccount?.(),
       onState: setState,
+      revocations: {
+        version: revocationVersion,
+        list: currentList,
+        receive: (list) => { applyRevocationList(list); },
+        pendingAcks,
+        relayAck: (ack) => { relayAck(ack); },
+      },
       log: (msg) => meshLogger.info('WanBridge', msg),
     });
   }
@@ -79,6 +95,8 @@ export function useWanBridge(config: BridgeConfig, hookDeps: HookDeps) {
   useEffect(() => {
     const timer = setInterval(() => bridge.tick(), 1000);
     const unsubscribe = subscribeControl((msg, sender) => bridge.onControl(msg, sender));
+    enforceRevocations(); // also loads the cached list
+    const acks = setInterval(() => { flushAcks(); }, 30000);
     const tap = MeshNearbyModule
       ? new NativeEventEmitter(MeshNearbyModule).addListener(
           'MeshVoiceTap',
@@ -88,6 +106,7 @@ export function useWanBridge(config: BridgeConfig, hookDeps: HookDeps) {
       : null;
     return () => {
       clearInterval(timer);
+      clearInterval(acks);
       unsubscribe();
       tap?.remove();
       bridge.dispose();

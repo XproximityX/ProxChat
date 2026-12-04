@@ -3,6 +3,7 @@ import { FREE_CHANNELS, LOCAL_TOKENS, Tier, isFreeChannel } from '../types/sessi
 import { callsignOf, sameNode } from '../utils/identity';
 import { matchesWire } from '../utils/participants';
 import type { ControlMessage } from './meshControl';
+import type { RevocationAck, RevocationList } from '../services/revocation';
 import type { MeshPeer } from './MeshRelayManager';
 import { pinEntries, pinTag } from './pinTag';
 
@@ -33,6 +34,8 @@ const AUTH_RETRY_MS = 5000;
 const MAX_PROXIES = 3;
 const MAX_VOICE_PAYLOAD = 1200;
 const PROXY_PREFIX = 'proxy-';
+/** The revocation list and our receipts are repeated this seldom. */
+const GOSSIP_MS = 30000;
 /** WAN is back but our own room is not connected yet: stay on the proxy and ask for the connection again this often. */
 const HANDOFF_RETRY_MS = 10000;
 
@@ -109,6 +112,15 @@ export interface BridgeDeps {
   /** Offline, more devices of our account are nearby than it allows and ours signed in first: give up Pro. */
   onDuplicateAccount?(): void;
   onState(state: BridgeState): void;
+  /** The signed revocation list this phone gossips, and the receipts for it. */
+  revocations?: {
+    version(): number;
+    list(): RevocationList | null;
+    /** Unverified: the receiver checks the signature. */
+    receive(list: RevocationList): void;
+    pendingAcks(): RevocationAck[];
+    relayAck(ack: RevocationAck): void;
+  };
   log(msg: string): void;
 }
 
@@ -186,6 +198,8 @@ export class WanBridge {
   private beaconSent = new Map<string, number>();
   private wanters = new Map<string, Map<string, number>>();
   private wantSent = new Map<string, number>();
+  private listSentAt = 0;
+  private acksSentAt = 0;
   private proxies = new Map<string, Proxy>();
   private request: ProxyRequest | null = null;
   private avoid = new Map<string, number>();
@@ -242,6 +256,7 @@ export class WanBridge {
     const need = this.proxyNeed();
     this.sendStatus(now, need, bridged);
     this.sendBeacons(now);
+    this.sendAcks(now);
     this.manageRequest(now, need);
     this.checkProxies(now);
     this.pushPins();
@@ -295,11 +310,30 @@ export class WanBridge {
     }
   }
 
+  /** Our own revocation receipts, for any neighbour with internet to pass on. */
+  private sendAcks(now: number) {
+    const acks = this.deps.revocations?.pendingAcks() ?? [];
+    if (acks.length === 0 || now - this.acksSentAt < GOSSIP_MS) return;
+    this.acksSentAt = now;
+    for (const a of acks) this.deps.send({ type: 'REV_ACK', h: a.accountHash, d: a.deviceId, t: a.ackedAt });
+  }
+
+  /** A neighbour announced an older revocation list than ours: send ours. */
+  private offerList(theirs: number) {
+    const list = this.deps.revocations?.list();
+    const now = this.now();
+    if (!list || !(theirs < list.version) || now - this.listSentAt < GOSSIP_MS) return;
+    this.listSentAt = now;
+    // The hashes travel joined, so that about 100 of them fit the parts of one control message.
+    this.deps.send({ type: 'CRL', v: list.version, h: list.revokedHashes.join(''), s: list.signature });
+  }
+
   // ───────────── Mesh control messages ─────────────
 
   onControl(msg: ControlMessage, sender: string) {
     const c = this.cfg;
     if (!c.tier || !sender) return;
+    if (msg.type === 'STATUS' && typeof msg.rv === 'number') this.offerList(msg.rv);
     // Another device of our account is an ordinary neighbour, and also counts against the device limit.
     if (msg.type === 'STATUS' && this.checkDuplicate(msg, sender)) return;
     switch (msg.type) {
@@ -323,6 +357,22 @@ export class WanBridge {
         const tag = Number(msg.t);
         if (!name || isFreeChannel(name) || !Number.isInteger(tag) || tag < 0 || tag > 0xffffffff) break;
         this.beacons.set(`${norm(name)}|${tag}`, { name, tag, at: this.now() });
+        break;
+      }
+      case 'CRL':
+        this.deps.revocations?.receive({
+          version: Number(msg.v),
+          revokedHashes: String(msg.h ?? '').match(/.{8}/g) ?? [],
+          signature: String(msg.s ?? ''),
+        });
+        break;
+      case 'REV_ACK': {
+        const accountHash = String(msg.h ?? '');
+        const deviceId = String(msg.d ?? '');
+        const ackedAt = Number(msg.t);
+        if (/^[0-9a-f]{8}$/.test(accountHash) && /^[a-zA-Z0-9_-]{8,40}$/.test(deviceId) && Number.isFinite(ackedAt)) {
+          this.deps.revocations?.relayAck({ accountHash, deviceId, ackedAt });
+        }
         break;
       }
       case 'PROXY_WAN_REQ':
@@ -364,7 +414,7 @@ export class WanBridge {
         const others = Array.from(this.siblings.values());
         // The latest sign-in knows the current plan.
         const latest = others.reduce((a, b) => (b.issuedAt > a.issuedAt && b.maxDevices > 0 ? b : a), { ...mine, at: now });
-        const excess = others.length + 1 - latest.maxDevices;
+        const excess = others.length + 1 - Math.min(8, Math.max(1, latest.maxDevices || 1));
         if (others.filter((s) => s.issuedAt < mine.issuedAt).length < excess) this.deps.onDuplicateAccount?.();
       }
     }
@@ -387,6 +437,7 @@ export class WanBridge {
       needsWanProxy: need !== 'none',
       activeChannel: c.activeChannel,
       br: bridged.filter(isFreeChannel).map((b) => b[0].toUpperCase()).join(''),
+      ...(this.deps.revocations ? { rv: this.deps.revocations.version() } : {}),
       ...(c.account ? { a: c.account.tag, i: c.account.issuedAt, m: c.account.maxDevices } : {}),
     };
     const sig = JSON.stringify(status);

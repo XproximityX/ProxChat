@@ -32,12 +32,17 @@ export interface LeaseState {
   clockBad?: boolean;
   /** More devices of this account than its plan allows were heard over BLE, and this one signed in first. */
   demoted?: boolean;
+  /** A Perpetual Escrow Key was redeemed: T3 with no expiry, for as long as the key verifies. */
+  perpetual?: boolean;
+  perpetualKey?: string;
+  /** A revocation list of this server time voided every lease signed before it. */
+  voidBefore?: number;
 }
 
 const CLOCK_SLACK_MS = 24 * 60 * 60 * 1000;
 
-const toBytes = (binary: string) => Uint8Array.from(binary, (c) => c.charCodeAt(0));
-const fromBase64 = (text: string) => toBytes(atob(text));
+export const toBytes = (binary: string) => Uint8Array.from(binary, (c) => c.charCodeAt(0));
+export const fromBase64 = (text: string) => toBytes(atob(text));
 
 /** Must match leasePayload in Server src/accounts.ts. */
 const payload = (l: Lease) =>
@@ -68,11 +73,55 @@ export function checkClock<T extends LeaseState>(state: T, now = Date.now()): T 
   return { ...state, clockBad, clockHigh: Math.max(state.clockHigh, now) };
 }
 
-export function leaseTier({ lease, clockBad, demoted }: LeaseState, now = Date.now()): 'free' | 'pro' {
-  return verifyLease(lease) && lease.tier === 'PRO' && !clockBad && !demoted && now < lease.tierExpiresAt ? 'pro' : 'free';
+export interface PerpetualKey {
+  accountId: string;
+  maxDevices: number;
 }
 
-export const leaseMaxDevices = (lease: Lease) => (verifyLease(lease) ? lease.maxDevices : 1);
+const parsedKeys = new Map<string, PerpetualKey | null>();
+
+/** `PX-PERP:<accountId>:<maxDevices>:<base64url signature>`, as made by escrowKey in Server src/escrow.ts. */
+export function parsePerpetualKey(key: string, publicKey = LEASE_PUBLIC_KEY): PerpetualKey | null {
+  const cacheKey = `${publicKey}|${key}`;
+  let result = parsedKeys.get(cacheKey);
+  if (result !== undefined) return result;
+  result = null;
+  const m = /^(PX-PERP:(PX-\d{6}):([1-8])):([A-Za-z0-9_-]{86})$/.exec(key);
+  if (m) {
+    try {
+      const signature = fromBase64(`${m[4].replace(/-/g, '+').replace(/_/g, '/')}==`);
+      if (nacl.sign.detached.verify(toBytes(m[1]), signature, fromBase64(publicKey))) {
+        result = { accountId: m[2], maxDevices: Number(m[3]) };
+      }
+    } catch {}
+  }
+  if (parsedKeys.size >= 16) parsedKeys.clear();
+  parsedKeys.set(cacheKey, result);
+  return result;
+}
+
+/** The redeemed escrow key, if it is genuine and made for the stored account. */
+export function perpetualOf({ lease, perpetualKey }: LeaseState): PerpetualKey | null {
+  const key = perpetualKey ? parsePerpetualKey(perpetualKey) : null;
+  return key && verifyLease(lease) && key.accountId === lease.accountId ? key : null;
+}
+
+/** The signed lease itself grants Pro, apart from its expiry date and the clock. */
+const leaseGrants = ({ lease, voidBefore = 0 }: LeaseState) =>
+  verifyLease(lease) && lease.tier === 'PRO' && lease.renewedAt > voidBefore;
+
+export function leaseTier(state: LeaseState, now = Date.now()): 'free' | 'pro' {
+  if (state.demoted) return 'free';
+  if (perpetualOf(state)) return 'pro'; // no expiry, so the clock does not matter
+  return leaseGrants(state) && !state.clockBad && now < state.lease.tierExpiresAt ? 'pro' : 'free';
+}
+
+/** Concurrent devices the account allows, 1-8. The server's lease knows the current number of seats. */
+export function leaseMaxDevices(state: LeaseState): number {
+  const key = perpetualOf(state);
+  const seats = key && !leaseGrants(state) ? key.maxDevices : verifyLease(state.lease) ? state.lease.maxDevices : 1;
+  return Math.min(8, Math.max(1, Math.floor(seats) || 1));
+}
 
 /** Shape only; verifyLease decides whether it can be trusted. */
 export const isLease = (value: unknown): value is Lease => {
