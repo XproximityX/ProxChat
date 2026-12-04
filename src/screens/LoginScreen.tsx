@@ -286,7 +286,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice
 
   if (mode === 'create') {
     return (
-      <Card title="Create Account" subtitle="Free • Alpha & Bravo • 30 min WAN per day">
+      <Card title="Create Account" subtitle="Free • Local Alpha & Bravo • 30 min WAN per day">
         <Field label="CALLSIGN (OPTIONAL)" placeholder="Shown to others" autoCapitalize="none" maxLength={20} value={callsign} onChangeText={setCallsign} />
         <Field label="PIN (4–6 DIGITS)" placeholder="••••" keyboardType="number-pad" maxLength={6} {...pinProps} />
         {errorText}

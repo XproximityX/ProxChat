@@ -17,13 +17,12 @@ interface Quota {
 }
 
 /**
- * Daily WAN allowance of a free account. It runs while a pro gateway shares WAN on our channel, however many
- * gateways there are, and all the time on a pro channel. It is kept per user and UTC day so a restart or an offline day cannot refill it.
+ * Daily WAN allowance of a free account. It runs all the time on a pro channel; Alpha and Bravo are BLE only and
+ * cost nothing. It is kept per user and UTC day so a restart or an offline day cannot refill it.
  * The server measures `direct` (LiveKit) time by itself; only BLE-bridged time is reported through /usage.
  */
 export function useWanQuota(
   session: Session | null,
-  bridged: boolean,
   direct: boolean,
   /** On a pro channel: every second there is charged, also over BLE alone. */
   guest: boolean,
@@ -33,8 +32,8 @@ export function useWanQuota(
   const user = session?.username ?? '';
   const tier = session?.tier;
   const [remaining, setRemaining] = useState<number | null>(null);
-  const live = useRef({ bridged, direct, guest, token: '', onTier, onAuthExpired });
-  live.current = { bridged, direct, guest, token: session?.authToken ?? '', onTier, onAuthExpired };
+  const live = useRef({ direct, guest, token: '', onTier, onAuthExpired });
+  live.current = { direct, guest, token: session?.authToken ?? '', onTier, onAuthExpired };
   const initial = session?.wanRemainingSec ?? null;
 
   useEffect(() => {
@@ -94,7 +93,7 @@ export function useWanQuota(
       const now = Date.now();
       const step = Math.min(MAX_STEP_SEC, Math.max(0, (now - lastTick) / 1000));
       lastTick = now;
-      const active = tier === 'free' && (live.current.bridged || live.current.direct || live.current.guest);
+      const active = tier === 'free' && (live.current.direct || live.current.guest);
       if (tier === 'free' && q.day !== utcDay()) {
         q.day = utcDay();
         q.remaining = FREE_WAN_SEC;

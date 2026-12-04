@@ -1,23 +1,28 @@
 import React, { useEffect, useState } from 'react';
-import { KeyboardAvoidingView, Modal, Platform, SafeAreaView, ScrollView, StatusBar, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { KeyboardAvoidingView, Modal, Platform, SafeAreaView, ScrollView, StatusBar, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import {
   CATEGORIES,
-  Category,
   HistoryEntry,
   MAIN,
   MAX_SERVERS_PER_USER,
   MAX_SERVER_NAME,
+  MAX_SUBCHANNELS_PER_HUB,
   MAX_SUBCHANNELS_PER_SERVER,
+  REGIONS,
+  Region,
   Visibility,
   VoiceServer,
   createServer,
   createSubChannel,
   lookupServer,
   roomLabel,
+  serverKeyOf,
   serverNameOf,
   subNameOf,
 } from '../services/servers';
-import { LOCAL_TOKENS, Tier, isFreeChannel } from '../types/session';
+import { LOCAL_TOKENS, Tier, isLocalChannel } from '../types/session';
+import { utf8Length } from '../utils/identity';
+import { localRegion } from '../utils/region';
 
 /** 'locked': a PIN is needed (or the one given was wrong). */
 export type BrowserJoinResult = 'joined' | 'locked' | 'failed';
@@ -43,8 +48,8 @@ interface Props {
   online: boolean;
   history: HistoryEntry[];
   nearby: NearbyRoom[];
-  /** Alpha and Bravo, for T1 FREE and relays. */
-  freeRooms: NearbyRoom[];
+  /** Alpha and Bravo: BLE mesh only. */
+  localRooms: NearbyRoom[];
   wanRemainingSec: number | null;
   joinedRooms: string[];
   countOf: (room: string, serverCount: number) => number;
@@ -56,6 +61,8 @@ interface Props {
 }
 
 const lower = (s: string) => s.toLowerCase();
+const RESERVED = 'Alpha and Bravo are local Bluetooth channels: choose another name.';
+const isReserved = (name: string) => isLocalChannel(name.replace(/ {2,}/g, ' '));
 
 function ago(at: number) {
   if (!at) return 'not joined yet';
@@ -87,7 +94,8 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   const owned = props.ownedServers.length;
   const atServerLimit = Math.max(owned, props.myServers.length) >= MAX_SERVERS_PER_USER;
   const [query, setQuery] = useState('');
-  const [openCategories, setOpenCategories] = useState<Record<string, boolean>>({});
+  const [openRegions, setOpenRegions] = useState<Record<string, boolean>>({});
+  const [homeRegion] = useState(localRegion);
   const [openServers, setOpenServers] = useState<Record<string, boolean>>({});
   const [found, setFound] = useState<VoiceServer | null>(null);
   /** Channel waiting for its PIN; `at` is the row the field appears under. */
@@ -95,7 +103,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   const [pin, setPin] = useState('');
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
-  const [newCategory, setNewCategory] = useState<Category>('General');
+  const [newRegion, setNewRegion] = useState<Region>(homeRegion);
   const [newVisibility, setNewVisibility] = useState<Visibility>('public');
   /** Recent servers are open unless closed here. */
   const [closedRecent, setClosedRecent] = useState<Record<string, boolean>>({});
@@ -153,7 +161,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
 
   const openCreate = () => {
     setNewName('');
-    setNewCategory('General');
+    setNewRegion(homeRegion);
     setNewVisibility('public');
     setNewPin('');
     setSubFor(null);
@@ -167,7 +175,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   };
 
   const submitServer = () => request(async () => {
-    const server = await createServer(authToken, { name: newName, category: newCategory, visibility: newVisibility, pin: newPin });
+    const server = await createServer(authToken, { name: newName, region: newRegion, visibility: newVisibility, pin: newPin });
     const room = server.name;
     if (newPin) props.onPinUnlocked(room, newPin);
     setCreating(false);
@@ -235,7 +243,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
               {hasPin && <Text style={styles.lock}>🔒</Text>}
               {detail !== undefined && <Text numberOfLines={1} style={styles.detail}>{detail}</Text>}
             </View>
-            {names.length > 0 && <Text style={styles.people}>● {names.join(', ')}</Text>}
+            {names.map((n) => <Text key={n} numberOfLines={1} style={styles.people}>● {n}</Text>)}
           </TouchableOpacity>
           {isJoined && <Text style={styles.joinedTag}>JOINED</Text>}
           {online > 0 && <Text style={styles.count}>{online} online</Text>}
@@ -264,40 +272,36 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     </View>
   );
 
-  /** "+ Add Sub-Channel (X/8)", which turns into its form. */
-  const addSubRow = (s: VoiceServer, key: string, depth: number) => {
-    const full = s.subChannelCount >= MAX_SUBCHANNELS_PER_SERVER;
+  const addSubForm = (s: VoiceServer, depth: number) => {
     const needsPin = s.hasPin && !cachedPin(s.name);
-    if (subFor === key && !full) {
-      return (
-        <View style={[styles.formCard, { marginLeft: depth * INDENT }]}>
-          <Field placeholder="Sub-channel name" maxLength={24} value={subName} onChangeText={setSubName} autoFocus />
-          {needsPin && <Field placeholder="Server PIN" keyboardType="number-pad" secureTextEntry value={subPin} onChangeText={setSubPin} />}
-          {message !== '' && <Text style={styles.error}>{message}</Text>}
-          <View style={styles.formRow}>
-            <Button label="Add" color="#047857" disabled={busy || subName.trim().length < 2 || (needsPin && !subPin.trim())} onPress={() => submitSubChannel(s)} />
-            <Button label="Cancel" color="#1F2430" onPress={() => { setSubFor(null); setMessage(''); }} />
-          </View>
-        </View>
-      );
-    }
+    const reserved = isReserved(subName);
     return (
-      <TouchableOpacity
-        disabled={full}
-        onPress={() => { setSubFor(key); setSubName(''); setSubPin(''); setMessage(''); }}
-        style={[styles.node, styles.action, { paddingLeft: depth * INDENT }]}
-      >
-        <Text style={[styles.actionText, full && { color: '#6B7280' }]}>
-          + Add Sub-Channel ({s.subChannelCount}/{MAX_SUBCHANNELS_PER_SERVER})
-        </Text>
-      </TouchableOpacity>
+      <View style={[styles.formCard, { marginLeft: depth * INDENT }]}>
+        <Field placeholder="Sub-channel name" maxLength={24} value={subName} onChangeText={setSubName} autoFocus />
+        {needsPin && <Field placeholder="Server PIN" keyboardType="number-pad" secureTextEntry value={subPin} onChangeText={setSubPin} />}
+        {(reserved || message !== '') && <Text style={styles.error}>{reserved ? RESERVED : message}</Text>}
+        <View style={styles.formRow}>
+          <Button label="Add" color="#047857" disabled={busy || reserved || subName.trim().length < 2 || (needsPin && !subPin.trim())} onPress={() => submitSubChannel(s)} />
+          <Button label="Cancel" color="#1F2430" onPress={() => { setSubFor(null); setMessage(''); }} />
+        </View>
+      </View>
     );
   };
 
-  /** A server with its channels, open until closed. */
-  const serverNode = (s: VoiceServer, scope: string, depth = 0) => {
+  /** A server with its channels. Unless opened or closed by hand, open while someone (or we) are on it. */
+  const serverNode = (s: VoiceServer, scope: string, depth = 0, openByDefault = false) => {
     const key = `${scope}:${s.id}`;
-    const open = q.length > 0 || (openServers[s.id] ?? true);
+    const users = serverUsers(s);
+    const active = users > 0 || s.subChannels.some((c) => joined.has(lower(c.roomKey)));
+    const open = q.length > 0 || (openServers[s.id] ?? (openByDefault || active));
+    const full = s.subChannelCount >= (s.isLandingHub ? MAX_SUBCHANNELS_PER_HUB : MAX_SUBCHANNELS_PER_SERVER);
+    const addChannel = () => {
+      setOpenServers((o) => ({ ...o, [s.id]: true }));
+      setSubFor(key);
+      setSubName('');
+      setSubPin('');
+      setMessage('');
+    };
     return (
       <View key={key}>
         {serverLine(
@@ -305,9 +309,14 @@ export const ServerBrowser: React.FC<Props> = (props) => {
           open,
           () => setOpenServers((o) => ({ ...o, [s.id]: !open })),
           depth,
-          `${serverUsers(s)} online${s.visibility === 'unlisted' ? ' · unlisted' : ''}`,
+          `${users > 0 ? `${users} online` : ''}${s.visibility === 'unlisted' ? ' · unlisted' : ''}`,
           s.hasPin,
-          star(s.name, s.hasPin),
+          <>
+            <TouchableOpacity disabled={full} onPress={addChannel} style={[styles.addButton, full && { opacity: 0.4 }]} accessibilityLabel={`Add a sub-channel to ${s.name}`}>
+              <Text style={styles.addText}>+ Ch</Text>
+            </TouchableOpacity>
+            {s.isLandingHub ? <View style={styles.star} /> : star(s.name, s.hasPin)}
+          </>,
         )}
         {open && s.subChannels.map((c) => channelRow({
           room: c.roomKey,
@@ -316,9 +325,9 @@ export const ServerBrowser: React.FC<Props> = (props) => {
           at: `${key}:${c.id}`,
           count: countOf(c.roomKey, c.activeCount),
           depth: depth + 1,
-          extra: c.name === MAIN ? undefined : star(c.roomKey, s.hasPin),
+          extra: c.name === MAIN && !s.isLandingHub ? undefined : star(c.roomKey, s.hasPin),
         }))}
-        {open && addSubRow(s, key, depth + 1)}
+        {open && subFor === key && !full && addSubForm(s, depth + 1)}
       </View>
     );
   };
@@ -326,34 +335,32 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   const q = lower(query.trim());
   /** A server whose name matches shows all its channels, otherwise only the matching ones. */
   const matching = (s: VoiceServer): VoiceServer | null => {
-    if (!q || lower(s.name).includes(q) || lower(s.category).includes(q)) return s;
+    if (!q || lower(serverKeyOf(s)).includes(q) || lower(s.category).includes(q)) return s;
     const subs = s.subChannels.filter((c) => lower(c.name).includes(q) || lower(c.roomKey).includes(q));
     return subs.length > 0 ? { ...s, subChannels: subs } : null;
   };
 
   const ownedNames = new Set(props.ownedServers.map(lower));
   // A server without `myServers` only gives the names: take what the public tree has of them.
-  const mine = (props.myServers.length > 0 ? props.myServers : servers.filter((s) => ownedNames.has(lower(s.name))))
-    .filter((s) => !isFreeChannel(s.name));
+  const mine = props.myServers.length > 0
+    ? props.myServers
+    : servers.filter((s) => !s.isLandingHub && ownedNames.has(lower(s.name)));
   const mineNames = new Set(mine.map((s) => lower(s.name)));
-  /** Servers of their own already shown above are left out below. */
-  const community = servers
-    .filter((s) => !isFreeChannel(s.name) && !mineNames.has(lower(s.name)))
-    .map(matching)
-    .filter((s): s is VoiceServer => s !== null);
+  const hubKeys = new Set(servers.filter((s) => s.isLandingHub).map((s) => lower(serverKeyOf(s))));
 
   /** Remembered channels grouped by server: pinned first, then the latest. */
   const recent = new Map<string, HistoryEntry[]>();
   for (const e of [...props.history].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.lastJoinedAt - a.lastJoinedAt)) {
     const key = lower(serverNameOf(e.room));
-    if (isFreeChannel(serverNameOf(e.room)) || mineNames.has(key) || (q && !lower(e.room).includes(q))) continue;
+    // Landing servers are always listed under their region: only pinned channels of theirs are repeated here.
+    if (isLocalChannel(e.room) || mineNames.has(key) || (hubKeys.has(key) && !e.pinned) || (q && !lower(e.room).includes(q))) continue;
     recent.set(key, [...(recent.get(key) ?? []), e]);
   }
 
   const recentNode = (key: string, entries: HistoryEntry[]) => {
     const name = serverNameOf(entries[0].room);
     const open = q.length > 0 || !closedRecent[key];
-    const listed = servers.find((s) => lower(s.name) === key);
+    const listed = servers.find((s) => lower(serverKeyOf(s)) === key);
     const hasPin = entries.some((e) => e.hasPin);
     return (
       <View key={key}>
@@ -373,22 +380,47 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   };
 
   /** Alpha and Bravo stay above the scrolling tree, one tap away. */
-  const quickAccess = (
+  const localSection = (
     <View style={styles.quick}>
-      <Text style={styles.sectionTitle}>QUICK ACCESS</Text>
-      {props.freeRooms.map((r) => {
-        const server = isPro ? servers.find((s) => lower(s.name) === lower(r.name)) : undefined;
+      <Text style={styles.sectionTitle}>LOCAL CHANNELS (BLUETOOTH MESH ONLY)</Text>
+      {props.localRooms.map((r) => {
+        const isJoined = joined.has(lower(r.name));
         return (
-          <View key={r.name}>
-            {channelRow({ room: r.name, label: r.name, hasPin: false, at: `free:${r.name}`, count: r.count, detail: '(Default)' })}
-            {server?.subChannels.filter((c) => c.name !== MAIN).map((c) => channelRow({
-              room: c.roomKey, label: c.name, hasPin: false, at: `free:${c.id}`, count: countOf(c.roomKey, c.activeCount), depth: 1,
-            }))}
-          </View>
+          <TouchableOpacity key={r.name} disabled={isJoined} onPress={() => join(r.name, false, `local:${r.name}`)} style={[styles.node, isJoined && styles.nodeJoined]}>
+            <Text style={[styles.hash, isJoined && styles.joinedText]}>#</Text>
+            <Text numberOfLines={1} style={[styles.channelName, { flex: 1 }, isJoined && styles.joinedText]}>{roomLabel(r.name)}</Text>
+            {isJoined && <Text style={styles.joinedTag}>JOINED</Text>}
+            {r.count > 0 && <Text style={styles.count}>{r.count} online</Text>}
+            <Text style={styles.bleBadge}>BLE</Text>
+          </TouchableOpacity>
         );
       })}
     </View>
   );
+
+  const regionNode = (region: Region) => {
+    const inRegion = servers.filter((s) => s.region === region);
+    // Landing servers first, in their fixed order; then user servers not already shown above.
+    const hubs = CATEGORIES.flatMap((c) => inRegion.filter((s) => s.isLandingHub && s.name === c));
+    const custom = inRegion.filter(
+      (s) => !s.isLandingHub && !mineNames.has(lower(s.name)) && !recent.has(lower(s.name)),
+    );
+    const listed = [...hubs, ...custom].map(matching).filter((s): s is VoiceServer => s !== null);
+    if (q && listed.length === 0) return null;
+    const online = inRegion.reduce((sum, s) => sum + serverUsers(s), 0);
+    const here = inRegion.some((s) => s.subChannels.some((c) => joined.has(lower(c.roomKey))));
+    const open = q.length > 0 || (openRegions[region] ?? (region === homeRegion || online > 0 || here));
+    return (
+      <View key={region}>
+        <TouchableOpacity onPress={() => setOpenRegions((o) => ({ ...o, [region]: !open }))} style={styles.region} accessibilityState={{ expanded: open }}>
+          <Text style={styles.regionText}>{open ? '▾' : '▸'} {region}</Text>
+          {online > 0 && <Text style={styles.detail}>{online} online</Text>}
+        </TouchableOpacity>
+        {open && listed.map((s) => serverNode(s, 'tree', 1))}
+        {open && inRegion.length === 0 && <Text style={styles.empty}>Connect to the server to load this region.</Text>}
+      </View>
+    );
+  };
 
   const nearby = props.nearby.filter((n) => !q || lower(n.name).includes(q));
   const nearbySection = (
@@ -399,38 +431,40 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   );
 
   const badPin = newPin.length > 0 && !/^\d{4}$/.test(newPin);
+  const reservedName = isReserved(newName);
+  const longName = utf8Length(newName.trim()) > MAX_SERVER_NAME;
+  const chip = (label: string, on: boolean, onPress: () => void) => (
+    <TouchableOpacity key={label} onPress={onPress} style={[styles.chip, on && styles.chipOn]} accessibilityState={{ selected: on }}>
+      <Text style={styles.chipText}>{label}</Text>
+    </TouchableOpacity>
+  );
   const createModal = (
     <Modal visible={creating} transparent animationType="fade" onRequestClose={closeCreate}>
       <KeyboardAvoidingView style={styles.backdrop} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
         <View style={styles.card}>
           <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 18, gap: 12 }}>
             <Text style={styles.heading}>New Server</Text>
+            <Text style={styles.label}>Region</Text>
+            <View style={styles.chips}>{REGIONS.map((r) => chip(r, newRegion === r, () => setNewRegion(r)))}</View>
             <Text style={styles.label}>Server name</Text>
             <Field placeholder="e.g. Dig Crew" maxLength={MAX_SERVER_NAME} value={newName} onChangeText={setNewName} />
-            <Text style={styles.label}>Category</Text>
+            {reservedName && <Text style={styles.error}>{RESERVED}</Text>}
+            {longName && <Text style={styles.error}>Too long for the mesh: {MAX_SERVER_NAME} bytes at most.</Text>}
+            <Text style={styles.label}>Visibility</Text>
             <View style={styles.chips}>
-              {CATEGORIES.map((c) => (
-                <TouchableOpacity key={c} onPress={() => setNewCategory(c)} style={[styles.chip, newCategory === c && styles.chipOn]} accessibilityState={{ selected: newCategory === c }}>
-                  <Text style={styles.chipText}>{c}</Text>
-                </TouchableOpacity>
-              ))}
+              {chip('Public', newVisibility === 'public', () => setNewVisibility('public'))}
+              {chip('Unlisted', newVisibility === 'unlisted', () => setNewVisibility('unlisted'))}
             </View>
-            <View style={styles.toggleRow}>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.label}>Unlisted</Text>
-                <Text style={styles.empty}>
-                  {newVisibility === 'public' ? 'Off: public, everyone can browse to it.' : 'On: found only by its exact name.'}
-                </Text>
-              </View>
-              <Switch accessibilityLabel="Unlisted" value={newVisibility === 'unlisted'} onValueChange={(on) => setNewVisibility(on ? 'unlisted' : 'public')} />
-            </View>
+            <Text style={styles.empty}>
+              {newVisibility === 'public' ? 'Everyone can browse to it.' : 'Found only by its exact name.'}
+            </Text>
             <Text style={styles.label}>4-Digit PIN (Optional — leave blank for open)</Text>
             <Field placeholder="Blank = open" keyboardType="number-pad" maxLength={4} secureTextEntry value={newPin} onChangeText={setNewPin} />
             {badPin && <Text style={styles.error}>The PIN needs 4 digits.</Text>}
             {message !== '' && <Text style={styles.error}>{message}</Text>}
             <View style={[styles.formRow, { justifyContent: 'flex-end' }]}>
               <Button label="Cancel" color="#1F2430" onPress={closeCreate} />
-              <Button label="Create Server" color="#047857" disabled={busy || newName.trim().length < 2 || badPin} onPress={submitServer} />
+              <Button label="Create Server" color="#047857" disabled={busy || newName.trim().length < 2 || reservedName || longName || badPin} onPress={submitServer} />
             </View>
           </ScrollView>
         </View>
@@ -447,11 +481,11 @@ export const ServerBrowser: React.FC<Props> = (props) => {
             {isPro && <Button label="+ New Server" color="#047857" disabled={atServerLimit} onPress={openCreate} />}
             <Button label="Close" color="#1F2430" onPress={props.onClose} />
           </View>
-          {quickAccess}
+          {localSection}
           <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.tree}>
+            {nearbySection}
             {!isPro ? (
               <>
-                {nearbySection}
                 {tier === 'free' && (
                   <Text style={styles.empty}>
                     {props.wanRemainingSec === null
@@ -464,7 +498,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
               <>
                 {!creating && subFor === null && message !== '' && <Text style={styles.error}>{message}</Text>}
                 {mine.length > 0 && (
-                  <Section title={`MY SERVER (${Math.max(owned, mine.length)}/${MAX_SERVERS_PER_USER})`}>{mine.map((s) => serverNode(s, 'mine'))}</Section>
+                  <Section title={`MY SERVER (${Math.max(owned, mine.length)}/${MAX_SERVERS_PER_USER})`}>{mine.map((s) => serverNode(s, 'mine', 0, true))}</Section>
                 )}
 
                 <Section title="PINNED & RECENT (72H)">
@@ -472,9 +506,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
                   {recent.size === 0 && <Text style={styles.empty}>Channels you join stay here for 72 hours. Star one to keep it.</Text>}
                 </Section>
 
-                {nearbySection}
-
-                <Section title={props.online ? 'COMMUNITY SERVERS' : 'COMMUNITY SERVERS (OFFLINE COPY)'}>
+                <Section title={props.online ? 'GLOBAL REGIONS' : 'GLOBAL REGIONS (OFFLINE COPY)'}>
                   <View style={[styles.formRow, { marginBottom: 6 }]}>
                     <Field
                       style={{ flex: 1 }}
@@ -486,24 +518,8 @@ export const ServerBrowser: React.FC<Props> = (props) => {
                     />
                     {q.length > 0 && <Button label="Look up" color="#1F2430" disabled={busy} onPress={search} />}
                   </View>
-                  {found && serverNode(found, 'found')}
-                  {CATEGORIES.map((category) => {
-                    const inCategory = community.filter((s) => s.category === category);
-                    if (q && inCategory.length === 0) return null;
-                    const open = q.length > 0 || (openCategories[category] ?? inCategory.length > 0);
-                    const online = inCategory.reduce((sum, s) => sum + serverUsers(s), 0);
-                    return (
-                      <View key={category}>
-                        <TouchableOpacity onPress={() => setOpenCategories((o) => ({ ...o, [category]: !open }))} style={styles.category} accessibilityState={{ expanded: open }}>
-                          <Text style={styles.categoryText}>{open ? '▾' : '▸'} {category}</Text>
-                          <Text style={styles.detail}>
-                            {inCategory.length} server{inCategory.length === 1 ? '' : 's'} · {online} online
-                          </Text>
-                        </TouchableOpacity>
-                        {open && inCategory.map((s) => serverNode(s, 'tree', 1))}
-                      </View>
-                    );
-                  })}
+                  {found && serverNode(found, 'found', 0, true)}
+                  {REGIONS.map(regionNode)}
                 </Section>
               </>
             )}
@@ -524,8 +540,8 @@ const styles = StyleSheet.create({
   quick: { paddingHorizontal: 14, paddingBottom: 6, borderBottomWidth: 1, borderBottomColor: '#21262D' },
   tree: { padding: 14, gap: 18, paddingBottom: 48 },
   sectionTitle: { color: '#9CA3AF', fontSize: 12, fontWeight: '700', letterSpacing: 0.5, marginBottom: 2 },
-  category: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8, minHeight: 40, borderBottomWidth: 1, borderBottomColor: '#161B22' },
-  categoryText: { color: '#93C5FD', fontSize: 14, fontWeight: '700', flexShrink: 1 },
+  region: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8, minHeight: 40, borderBottomWidth: 1, borderBottomColor: '#161B22' },
+  regionText: { color: '#93C5FD', fontSize: 14, fontWeight: '700', flexShrink: 1 },
   node: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 40, borderRadius: 6 },
   nodeJoined: { backgroundColor: '#07210F' },
   nodeMain: { flex: 1, minWidth: 0, minHeight: 40, justifyContent: 'center', paddingVertical: 5 },
@@ -541,15 +557,15 @@ const styles = StyleSheet.create({
   star: { minWidth: 36, minHeight: 40, alignItems: 'center', justifyContent: 'center' },
   joinedText: { color: '#4ADE80' },
   joinedTag: { color: '#4ADE80', fontSize: 10, fontWeight: '800' },
-  action: { paddingVertical: 4 },
-  actionText: { color: '#60A5FA', fontSize: 13, fontWeight: '600', marginLeft: 18 },
+  addButton: { borderWidth: 1, borderColor: '#1E3A8A', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 5 },
+  addText: { color: '#60A5FA', fontSize: 11, fontWeight: '700' },
+  bleBadge: { color: '#93C5FD', fontSize: 10, fontWeight: '800', borderWidth: 1, borderColor: '#1E3A8A', borderRadius: 4, paddingHorizontal: 5, paddingVertical: 2 },
   formCard: { backgroundColor: '#000000', borderWidth: 1, borderColor: '#F59E0B', borderRadius: 10, padding: 12, gap: 10, marginVertical: 4 },
   formTitle: { color: '#FCD34D', fontSize: 13, fontWeight: '700' },
   formRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.85)', justifyContent: 'center', padding: 18 },
   card: { maxHeight: '100%', backgroundColor: '#000000', borderWidth: 1, borderColor: '#30363D', borderRadius: 14, overflow: 'hidden' },
   label: { color: '#E5E7EB', fontSize: 13, fontWeight: '700' },
-  toggleRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   input: { backgroundColor: '#000000', color: '#FFFFFF', paddingHorizontal: 12, paddingVertical: 10, borderRadius: 10, borderWidth: 1, borderColor: '#2A303E', fontSize: 15 },
   button: { paddingHorizontal: 12, paddingVertical: 10, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
   buttonText: { color: '#FFFFFF', fontSize: 12, fontWeight: '700' },

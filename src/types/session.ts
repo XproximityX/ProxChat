@@ -17,12 +17,13 @@ export interface Session {
 }
 
 export const FREE_WAN_SEC = 1800;
-export const FREE_CHANNELS = ['Alpha', 'Bravo'];
+/** Local-only BLE mesh channels: never connected to WAN, and no server or sub-channel may take their names. */
+export const LOCAL_CHANNELS = ['Alpha', 'Bravo'];
 export const MAX_FREE_PER_CHANNEL = 4;
 export const MAX_CUSTOM_CHANNELS = 8;
 
-export const isFreeChannel = (name: string) =>
-  FREE_CHANNELS.some((c) => c.toLowerCase() === name.trim().toLowerCase());
+export const isLocalChannel = (name: string) =>
+  LOCAL_CHANNELS.some((c) => c.toLowerCase() === name.trim().toLowerCase());
 
 export const utcDay = () => new Date().toISOString().slice(0, 10);
 

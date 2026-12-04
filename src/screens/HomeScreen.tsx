@@ -28,7 +28,7 @@ import { useWanQuota } from '../hooks/useWanQuota';
 import { useServerMemory } from '../hooks/useServerMemory';
 import { BrowserJoinResult, ServerBrowser } from '../components/ServerBrowser';
 import { VoiceServer, parseServers, roomLabel, serverNameOf } from '../services/servers';
-import { LOCAL_TOKENS, FREE_CHANNELS, MAX_FREE_PER_CHANNEL, Session, isFreeChannel, utcDay } from '../types/session';
+import { LOCAL_TOKENS, LOCAL_CHANNELS, MAX_FREE_PER_CHANNEL, Session, isLocalChannel, utcDay } from '../types/session';
 
 const LOGOUT_NOTICES: Record<string, string> = {
   device_limit: 'Logged out: device limit reached',
@@ -72,12 +72,11 @@ export const HomeScreen: React.FC = () => {
   useEffect(() => () => { if (rosterTimerRef.current) clearTimeout(rosterTimerRef.current); }, []);
   const forceReachCheckRef = useRef<(() => void) | undefined>(undefined);
   const meshDataRef = useRef<((channel: string, payload: Uint8Array, topic?: string, identity?: string) => void) | undefined>(undefined);
-  // A free account uses WAN only while a pro gateway shares it and today's minutes last.
-  const [freeWan, setFreeWan] = useState(false);
+  // A free account uses WAN only on pro channels, while today's minutes last.
   const [wanLeft, setWanLeft] = useState(true);
   // Pro channels a free account chose to enter on its minutes (lower-cased), and where it goes back to.
   const guestRef = useRef(new Set<string>());
-  const freeHomeRef = useRef(FREE_CHANNELS[0]);
+  const freeHomeRef = useRef(LOCAL_CHANNELS[0]);
   const lookupRef = useRef<(name: string) => ChannelInfo | null>(() => null);
   /** PIN-protected channel waiting for its PIN. */
   const [pinPrompt, setPinPrompt] = useState<string | null>(null);
@@ -182,7 +181,7 @@ export const HomeScreen: React.FC = () => {
       username: session?.username ?? '',
       authToken: session?.authToken ?? '',
       tier,
-      wanAllowed: isPro || (tier === 'free' && freeWan),
+      wanAllowed: isPro,
       wanLeft,
       lookupChannel: (name) => lookupRef.current(name),
       noiseCancellation,
@@ -209,7 +208,7 @@ export const HomeScreen: React.FC = () => {
   forceReachCheckRef.current = forceReachabilityCheck;
 
   const proxyAuthBusyRef = useRef(false);
-  const { proBridgeHere, carrier, carrying, nearby, onRoomData, freeDevicesOn } = useWanBridge(
+  const { carrier, carrying, nearby, onRoomData, freeDevicesOn } = useWanBridge(
     {
       username: meshName,
       tier: session ? tier : null,
@@ -255,6 +254,8 @@ export const HomeScreen: React.FC = () => {
   meshDataRef.current = onRoomData;
   useEffect(() => {
     lookupRef.current = (name) => {
+      // BLE only: nothing a server says about the name applies.
+      if (isLocalChannel(name)) return null;
       const key = name.trim().toLowerCase();
       const listed = serverRooms.find((r) => r.name.toLowerCase() === key);
       const heard = nearby.find((n) => n.name.toLowerCase() === key);
@@ -281,31 +282,27 @@ export const HomeScreen: React.FC = () => {
     }
     recordedRef.current = new Set(channels.map((c) => c.name));
   }, [channels, getPin, memory.recordJoin]);
-  const guestChannel = tier === 'free' ? channels.find((c) => !isFreeChannel(c.name))?.name : undefined;
+  const guestChannel = tier === 'free' ? channels.find((c) => !isLocalChannel(c.name))?.name : undefined;
 
   const wanRemaining = useWanQuota(
     session,
-    proBridgeHere,
     tier === 'free' && channels.some((c) => getRoom(c.name)?.state === 'connected'),
     guestChannel !== undefined,
     (newTier, wanRemainingSec) => applyTier(newTier, wanRemainingSec),
     handleAuthExpired
   );
   const hasWanLeft = wanRemaining === null || wanRemaining > 0;
-  useEffect(() => {
-    setWanLeft(hasWanLeft);
-    setFreeWan(proBridgeHere && hasWanLeft);
-  }, [proBridgeHere, hasWanLeft]);
+  useEffect(() => { setWanLeft(hasWanLeft); }, [hasWanLeft]);
 
   // The server changed this account to Free: keep one channel, Alpha, Bravo or one entered as a guest.
   useEffect(() => {
     if (tier !== 'free') return;
-    const keep = channels.find((c) => isFreeChannel(c.name) || guestRef.current.has(c.name.toLowerCase()))?.name;
+    const keep = channels.find((c) => isLocalChannel(c.name) || guestRef.current.has(c.name.toLowerCase()))?.name;
     for (const c of channels) if (c.name !== keep) leaveChannel(c.name);
-    if (keep && isFreeChannel(keep)) freeHomeRef.current = keep;
+    if (keep && isLocalChannel(keep)) freeHomeRef.current = keep;
   }, [tier, channels, leaveChannel]);
 
-  // Minutes used up on a pro channel: back to Alpha or Bravo, which stay free.
+  // Minutes used up on a pro channel: back to local Alpha or Bravo, which cost nothing.
   const evictingRef = useRef(false);
   useEffect(() => {
     if (wanRemaining !== 0 || !guestChannel || evictingRef.current) return;
@@ -407,7 +404,8 @@ export const HomeScreen: React.FC = () => {
         return;
       }
       if (res.ok && Array.isArray(data.rooms)) {
-        const mapped = data.rooms.map((r: { name?: string; numParticipants?: number; participants?: unknown; hasPin?: boolean; freeCount?: number }): ServerRoom => ({
+        // An older server still lists Alpha and Bravo: their cloud rosters do not apply to the local channels.
+        const mapped = data.rooms.filter((r: { name?: string }) => !isLocalChannel(String(r.name ?? ''))).map((r: { name?: string; numParticipants?: number; participants?: unknown; hasPin?: boolean; freeCount?: number }): ServerRoom => ({
           name: String(r.name ?? ''),
           numParticipants: Number(r.numParticipants ?? 0),
           participants: Array.isArray(r.participants) ? r.participants.map(String) : [],
@@ -530,13 +528,12 @@ export const HomeScreen: React.FC = () => {
   }
   // Alpha and Bravo are always offered, also offline. Pro channels heard over BLE are offered to free accounts
   // too; pro accounts also see the whole server list. A relay only gets Alpha and Bravo.
-  const listedRooms = isPro ? serverRooms.filter((r) => !isFreeChannel(r.name)) : [];
+  const listedRooms = isPro ? serverRooms.filter((r) => !isLocalChannel(r.name)) : [];
   const nearbyRooms: ServerRoom[] = (tier === 'relay' ? [] : nearby)
     .filter((n) => !listedRooms.some((r) => r.name.toLowerCase() === n.name.toLowerCase()))
     .map((n) => ({ name: n.name, numParticipants: 0, participants: [], hasPin: n.tags.some((t) => t !== 0) }));
   const visibleRooms: ServerRoom[] = [
-    ...FREE_CHANNELS.map((name) => serverRooms.find((r) => r.name.toLowerCase() === name.toLowerCase())
-      ?? { name, numParticipants: 0, participants: [], hasPin: false }),
+    ...LOCAL_CHANNELS.map((name) => ({ name, numParticipants: 0, participants: [], hasPin: false })),
     ...listedRooms,
     ...nearbyRooms,
   ];
@@ -549,7 +546,7 @@ export const HomeScreen: React.FC = () => {
   /** Joins only: servers and sub-channels are created in the server browser. */
   const enterChannel = async (target: string, targetPin: string): Promise<JoinResult> => {
     const name = target.trim();
-    if (tier === 'free' && !isFreeChannel(name)) guestRef.current.add(name.toLowerCase());
+    if (tier === 'free' && !isLocalChannel(name)) guestRef.current.add(name.toLowerCase());
     const result = await joinChannel(name, targetPin);
     if (result === 'joined') {
       setPinPrompt(null);
@@ -764,7 +761,7 @@ export const HomeScreen: React.FC = () => {
                 {wanRemaining > 0
                   ? guestChannel
                   ? `WAN: ${Math.ceil(wanRemaining / 60)}m left — in use on ${guestChannel}`
-                  : `WAN: ${Math.ceil(wanRemaining / 60)}m left${proBridgeHere ? ' — shared by Pro gateway' : ' — BLE until a Pro gateway joins'}`
+                  : `WAN: ${Math.ceil(wanRemaining / 60)}m left — for Pro channels heard nearby`
                   : 'WAN: 0m left — BLE Only'}
               </Text>
             </View>
@@ -898,7 +895,7 @@ export const HomeScreen: React.FC = () => {
         <View style={{ backgroundColor: '#161922', borderRadius: 16, padding: 16, borderWidth: 1, borderColor: '#262C3A', gap: 14 }}>
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
             <Text style={{ color: '#9CA3AF', fontSize: 12, fontWeight: '700', letterSpacing: 0.5 }}>
-              {isPro ? `SERVER CHANNELS (${visibleRooms.length})` : 'CHANNELS'}
+              {isPro ? `CHANNELS (${visibleRooms.length})` : 'CHANNELS'}
             </Text>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
               <TouchableOpacity onPress={fetchServerRooms}>
@@ -1040,7 +1037,7 @@ export const HomeScreen: React.FC = () => {
         hasPin: n.tags.some((t) => t !== 0),
         count: roomCount({ name: n.name, numParticipants: 0, participants: [], hasPin: false }),
       }))}
-      freeRooms={visibleRooms.filter((r) => isFreeChannel(r.name)).map((r) => ({ name: r.name, hasPin: false, count: roomCount(r) }))}
+      localRooms={visibleRooms.filter((r) => isLocalChannel(r.name)).map((r) => ({ name: r.name, hasPin: false, count: roomCount(r) }))}
       wanRemainingSec={wanRemaining}
       joinedRooms={channels.map((c) => c.name)}
       countOf={(name, serverCount) => roomCount({ name, numParticipants: serverCount, participants: [], hasPin: false })}

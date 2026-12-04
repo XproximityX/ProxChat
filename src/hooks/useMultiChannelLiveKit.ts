@@ -4,7 +4,7 @@ import { DisconnectReason, RemoteAudioTrack, Room, RoomEvent, Track } from 'live
 import { ChannelState } from '../types/channel';
 import { API_BASE_URL, LIVEKIT_WS_URL } from '../config/serverEndpoints';
 import { applyAudioRoute, AudioRoute, holdAudioSession, releaseAudioSession } from '../services/audioSession';
-import { LOCAL_TOKENS, MAX_CUSTOM_CHANNELS, Tier, isFreeChannel } from '../types/session';
+import { LOCAL_TOKENS, MAX_CUSTOM_CHANNELS, Tier, isLocalChannel } from '../types/session';
 import { displayIdentity, matchesWire } from '../utils/participants';
 import { callsignOf, sameNode, wireIdentity } from '../utils/identity';
 import { pinTag } from '../mesh/pinTag';
@@ -33,7 +33,7 @@ interface HookProps {
     username: string;
     authToken: string;
     tier: Tier;
-    /** False keeps every channel on the BLE mesh: always for relays, for free users unless a pro gateway shares WAN. */
+    /** False keeps a pro on the BLE mesh; free accounts are governed by `wanLeft`. */
     wanAllowed: boolean;
     /** False once a free account has used its minutes: no pro channels until tomorrow. */
     wanLeft: boolean;
@@ -119,11 +119,11 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     meshSpeakers.current.set(`${channel}|${callsignOf(username)}`, Date.now() + WAN_PROXY_SPEAKER_HOLD_MS);
   }, []);
 
-  /** A free account on a pro channel uses its own WAN while minutes last; elsewhere `wanAllowed` decides. */
+  /** Alpha and Bravo never use WAN. A free account uses its own on a pro channel while minutes last. */
   const canUseWan = useCallback((name: string) => {
     const { tier, wanAllowed, wanLeft, authToken } = configRef.current;
-    if (LOCAL_TOKENS.includes(authToken)) return false;
-    return tier === 'free' && !isFreeChannel(name) ? wanLeft : wanAllowed;
+    if (isLocalChannel(name) || LOCAL_TOKENS.includes(authToken)) return false;
+    return tier === 'free' ? wanLeft : wanAllowed;
   }, []);
   const isVerified = useCallback((name: string) => memberships.current.get(name)?.verified === true, []);
   const getRoom = useCallback((name: string) => rooms.current.get(name), []);
@@ -361,16 +361,16 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
         return 'failed';
       };
       const nearby = (info?.tags.length ?? 0) > 0;
-      const custom = !isFreeChannel(name);
+      const custom = !isLocalChannel(name);
       if (tier !== 'pro') {
         if (custom && tier === 'relay') return refuse('Alpha and Bravo are available without an account.');
         if (custom && !nearby) return refuse(`Free accounts can join ${name} only while it is detected nearby over BLE.`);
         if (custom && !wanLeft) return refuse('Your 30 free WAN minutes for today are used up. Alpha and Bravo stay free.');
-      } else if (custom && Array.from(memberships.current.keys()).filter(n => !isFreeChannel(n)).length >= MAX_CUSTOM_CHANNELS) {
+      } else if (custom && Array.from(memberships.current.keys()).filter(n => !isLocalChannel(n)).length >= MAX_CUSTOM_CHANNELS) {
         return refuse(`You are already in ${MAX_CUSTOM_CHANNELS} custom channels.`);
       }
 
-      const member: Membership = { pin: rawPin.trim(), connecting: false, verified: false, blocked: false, retryAt: 0 };
+      const member: Membership = { pin: custom ? rawPin.trim() : '', connecting: false, verified: false, blocked: false, retryAt: 0 };
       memberships.current.set(name, member);
       const reject = (message: string, title?: string): JoinResult => {
         if (memberships.current.get(name) === member) memberships.current.delete(name);

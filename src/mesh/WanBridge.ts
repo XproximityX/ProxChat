@@ -1,5 +1,5 @@
 import type { Room } from 'livekit-client';
-import { FREE_CHANNELS, LOCAL_TOKENS, Tier, isFreeChannel } from '../types/session';
+import { LOCAL_TOKENS, Tier, isLocalChannel } from '../types/session';
 import { callsignOf, sameNode } from '../utils/identity';
 import { matchesWire } from '../utils/participants';
 import type { ControlMessage } from './meshControl';
@@ -72,8 +72,6 @@ export interface NearbyChannel {
 }
 
 export interface BridgeState {
-  /** A pro gateway is bridging WAN audio on our channel. */
-  proBridgeHere: boolean;
   /** User whose phone carries our channel, when we are a pro user without WAN. */
   carrier: string | null;
   /** Pro users whose channel this phone carries. */
@@ -130,8 +128,6 @@ interface PeerStatus {
   wan: boolean;
   needsWanProxy: boolean;
   activeChannel: string;
-  /** Free channels this peer bridges to WAN. */
-  bridges: string[];
   at: number;
 }
 
@@ -248,7 +244,7 @@ export class WanBridge {
       for (const key of Array.from(this.proxies.keys())) this.closeProxy(key, 'mesh off', false);
       this.pushPins();
       this.pushNative(false, [], false, false, false);
-      this.pushState({ proBridgeHere: false, carrier: null, carrying: [], nearby: [] });
+      this.pushState({ carrier: null, carrying: [], nearby: [] });
       return;
     }
 
@@ -274,11 +270,6 @@ export class WanBridge {
       this.request?.on === true,
     );
     this.pushState({
-      proBridgeHere:
-        c.activeChannel !== '' &&
-        Array.from(this.statuses.values()).some(
-          (s) => s.tier === 'pro' && s.bridges.some((b) => norm(b) === norm(c.activeChannel)),
-        ),
       carrier: this.request?.on ? callsignOf(this.request.carrier) : null,
       carrying: Array.from(this.proxies.values()).filter((p) => p.room).map((p) => callsignOf(p.t2)),
       nearby: this.nearbyChannels(),
@@ -301,7 +292,7 @@ export class WanBridge {
     const c = this.cfg;
     if (c.tier !== 'pro') return;
     for (const name of c.advertise) {
-      if (isFreeChannel(name)) continue;
+      if (isLocalChannel(name)) continue;
       const tag = pinTag(name, this.deps.getPin(name));
       const key = `${norm(name)}|${tag}`;
       if (now - (this.beaconSent.get(key) ?? 0) < STATUS_MS) continue;
@@ -339,7 +330,6 @@ export class WanBridge {
     switch (msg.type) {
       case 'STATUS': {
         const name = bare(sender);
-        const br = String(msg.br ?? '');
         if (!this.statuses.has(norm(name))) this.avoid.delete(norm(name)); // back in range: worth another try
         this.statuses.set(norm(name), {
           name,
@@ -347,7 +337,6 @@ export class WanBridge {
           wan: msg.wan === true,
           needsWanProxy: msg.needsWanProxy === true,
           activeChannel: String(msg.activeChannel ?? ''),
-          bridges: FREE_CHANNELS.filter((f) => br.includes(f[0])),
           at: this.now(),
         });
         break;
@@ -355,7 +344,7 @@ export class WanBridge {
       case 'CHAN': {
         const name = String(msg.n ?? '').trim();
         const tag = Number(msg.t);
-        if (!name || isFreeChannel(name) || !Number.isInteger(tag) || tag < 0 || tag > 0xffffffff) break;
+        if (!name || isLocalChannel(name) || !Number.isInteger(tag) || tag < 0 || tag > 0xffffffff) break;
         this.beacons.set(`${norm(name)}|${tag}`, { name, tag, at: this.now() });
         break;
       }
@@ -436,7 +425,6 @@ export class WanBridge {
       wan: c.reachable && c.tier !== 'relay' && need !== 'keep',
       needsWanProxy: need !== 'none',
       activeChannel: c.activeChannel,
-      br: bridged.filter(isFreeChannel).map((b) => b[0].toUpperCase()).join(''),
       ...(this.deps.revocations ? { rv: this.deps.revocations.version() } : {}),
       ...(c.account ? { a: c.account.tag, i: c.account.issuedAt, m: c.account.maxDevices } : {}),
     };
@@ -497,6 +485,7 @@ export class WanBridge {
     if (c.tier !== 'pro' || !c.isGateway || !c.meshOn) return [];
     return c.channels.filter(
       (name) =>
+        !isLocalChannel(name) &&
         isLive(this.deps.getRoom(name)) &&
         c.peers.some((p) => p.role !== 'gateway' && Boolean(p.channel) && sameName(p.channel ?? '', name)),
     );
@@ -519,7 +508,7 @@ export class WanBridge {
 
   private proxyNeed(): ProxyNeed {
     const c = this.cfg;
-    if (c.tier !== 'pro' || !c.activeChannel || isFreeChannel(c.activeChannel)) return 'none';
+    if (c.tier !== 'pro' || !c.activeChannel || isLocalChannel(c.activeChannel)) return 'none';
     // The proxy goes only once our own room is connected (rooms are only listed after RoomEvent Connected).
     if (isLive(this.deps.getRoom(c.activeChannel))) return 'none';
     if (c.reachable || c.isGateway) {
@@ -660,6 +649,7 @@ export class WanBridge {
     const c = this.cfg;
     const channel = String(msg.channelName ?? '');
     if (c.tier === 'relay' || !c.reachable || !c.meshOn || !channel || typeof msg.t2AuthToken !== 'string') return;
+    if (isLocalChannel(channel)) return; // BLE only
     const key = norm(bare(sender));
     const cur = this.proxies.get(key);
     if (cur && norm(cur.channel) === norm(channel)) {
