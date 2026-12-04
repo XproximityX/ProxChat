@@ -71,6 +71,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         const val RX_SPEAKER_MS    = 100L       // UI playback indicator: one event per talker per 100 ms at most
         const val RX_VOICE_RMS     = 0.010f     // -40 dBFS: an open mic in a quiet room stays below this (same as iOS)
         const val RX_FLOOR_RATIO   = 2.5f       // and a noisy mic must rise this far above its own floor
+        const val TX_VOICE_RMS     = 0.01259f   // TX noise gate: -38 dBFS (same as iOS)
+        const val TX_HANG_FRAMES   = 23         // 460 ms of 20 ms frames (at least 450 ms), so word endings are not clipped
         const val WEBRTC_MIC_FRESH_MS = 300L    // WebRTC samples newer than this => WebRTC owns the mic
         const val GW_MIC_GRACE_MS  = 1_500L     // GW: let LiveKit publish first before opening our own recorder
         const val REQ_MTU        = 247
@@ -1174,6 +1176,22 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         // Diagnostics for the last second (this thread only), see emitDiag.
         var dRec = 0; var dRecLive = 0; var dShared = 0; var dTx = 0; var dPeak = 0f; var dTotal = 0L
         var lastDiag = 0L; var micState = "idle"
+        // TX noise gate (this thread only). Silence is not transmitted, over BLE or WAN.
+        var txFloor = TX_VOICE_RMS / RX_FLOOR_RATIO; var txHang = 0; var txGateAt = 0L; var txGateChannel = ""
+        /** True while the frame belongs to speech: above -38 dBFS and 2.5x the adaptive noise floor, or within the
+         *  hangover after such a frame. */
+        fun txGateOpen(rms: Float, now: Long): Boolean {
+            // The floor follows quieter frames at once and louder ones slowly (~4 s), as in the RX gate.
+            txFloor = if (rms < txFloor) rms else txFloor + (rms - txFloor) * 0.005f
+            // A hangover never carries over a pause in capture (mute) or onto another channel.
+            val ch = activeChannel
+            if (now - txGateAt > 300 || txGateChannel != ch) txHang = 0
+            txGateAt = now; txGateChannel = ch
+            if (rms > TX_VOICE_RMS && rms > txFloor * RX_FLOOR_RATIO) { txHang = TX_HANG_FRAMES; return true }
+            if (txHang <= 0) return false
+            txHang--
+            return true
+        }
         fun emitDiag(now: Long) {
             lastDiag = now
             val m = Arguments.createMap()
@@ -1218,7 +1236,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 for (k in 0 until FRAME_SAMPLES) { val f = frame[k].toDouble() / 32768.0; sum += f * f }
                 val rms = kotlin.math.sqrt(sum / FRAME_SAMPLES).toFloat()
                 if (rms > dPeak) dPeak = rms
-                dTx++; dTotal++
+                dTotal++
                 if (now - lastLevel >= 100) {
                     if (rms > 0.012f) {
                         lastLevel = now
@@ -1226,6 +1244,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                         emit("MeshAudioLevel", lm)
                     }
                 }
+                if (!txGateOpen(rms, now)) continue
+                dTx++
                 val adpcm = encodeFramedAdpcm(frame, FRAME_SAMPLES)
                 bleHandler.post { sendVoiceFrame(adpcm) }
             }

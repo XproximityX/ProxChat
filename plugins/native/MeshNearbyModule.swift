@@ -260,6 +260,13 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var rxFloor: [String: Double] = [:]
   private let rxVoiceRms = 0.010            // -40 dBFS: an open mic in a quiet room stays below this
   private let rxFloorRatio = 2.5            // and a noisy mic must rise this far above its own floor
+  // bleQueue: TX noise gate. Silence is not transmitted, over BLE or WAN.
+  private let txVoiceRms = 0.01259          // -38 dBFS (same as Android)
+  private let txHangFrames = 23             // 460 ms of 20 ms frames (at least 450 ms), so word endings are not clipped
+  private var txFloor = 0.01259 / 2.5
+  private var txHang = 0
+  private var txGateAt: TimeInterval = 0
+  private var txGateChannel = ""
 
   private var captureEnabled = false      // mic samples (own tap or WebRTC) are wanted right now
   // bleQueue: UI playback indicator throttle and pending-connect bookkeeping.
@@ -517,7 +524,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private func sendVoiceChunk() {   // bleQueue
     let chunk = Array(sampleAccum.prefix(frameSamples))
     sampleAccum.removeFirst(frameSamples)
-    guard !activeChannel.isEmpty else { return }
+    guard !activeChannel.isEmpty, txGateOpen(chunk) else { return }
     let pid = UInt32.random(in: 1...UInt32.max); _ = markSeen(pid)
     emitStat("tx")
     audioLock.lock(); dTxFrames += 1; audioLock.unlock()
@@ -526,6 +533,24 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
                           body: body, extraFlags: txFlags, pinTag: pinTagOf(activeChannel))
     floodPacket(pkt)
     if tapLocal { tap("local", activeChannel, endpointName, pkt) }
+  }
+
+  /// True while this frame belongs to speech: above -38 dBFS and 2.5x the adaptive noise floor, or within the
+  /// hangover after such a frame. bleQueue only.
+  private func txGateOpen(_ pcm: [Int16]) -> Bool {
+    var sum = 0.0
+    for v in pcm { let f = Double(v) / 32768.0; sum += f * f }
+    let rms = (sum / Double(max(pcm.count, 1))).squareRoot()
+    // The floor follows quieter frames at once and louder ones slowly (~4 s), as in the RX gate.
+    txFloor = rms < txFloor ? rms : txFloor + (rms - txFloor) * 0.005
+    // A hangover never carries over a pause in capture (mute) or onto another channel.
+    let now = Date().timeIntervalSince1970
+    if now - txGateAt > 0.3 || txGateChannel != activeChannel { txHang = 0 }
+    txGateAt = now; txGateChannel = activeChannel
+    if rms > txVoiceRms && rms > txFloor * rxFloorRatio { txHang = txHangFrames; return true }
+    guard txHang > 0 else { return false }
+    txHang -= 1
+    return true
   }
 
   // ───────────────────────── WAN bridge (bleQueue) ─────────────────────────
