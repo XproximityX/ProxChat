@@ -20,7 +20,7 @@ import { authenticate } from '../services/account';
 import { requestAuthViaGateway } from '../mesh/MeshRelayManager';
 import { useWanBridge } from '../mesh/useWanBridge';
 import { useWanQuota } from '../hooks/useWanQuota';
-import { FREE_CHANNELS, MAX_CUSTOM_CHANNELS, MAX_FREE_PER_CHANNEL, Session, isFreeChannel, utcDay } from '../types/session';
+import { LOCAL_TOKENS, FREE_CHANNELS, MAX_CUSTOM_CHANNELS, MAX_FREE_PER_CHANNEL, Session, isFreeChannel, utcDay } from '../types/session';
 
 const CREDS_STORE_KEY = 'voice_saved_credentials_v1';
 const readCreds = async () => {
@@ -72,8 +72,25 @@ export const HomeScreen: React.FC = () => {
   /** PIN-protected channel waiting for its PIN. */
   const [pinPrompt, setPinPrompt] = useState<string | null>(null);
   const [promptPin, setPromptPin] = useState('');
+  // Bumped on every tap on a PIN channel: autoFocus alone only fires when the field first appears.
+  const [pinFocusRequest, setPinFocusRequest] = useState(0);
+  const pinInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+  useEffect(() => {
+    if (!pinFocusRequest) return;
+    const timer = setTimeout(() => {
+      // Android keeps focus after the keyboard is dismissed; focusing again would not reopen it.
+      pinInputRef.current?.blur();
+      pinInputRef.current?.focus();
+    }, 100);
+    return () => clearTimeout(timer);
+  }, [pinFocusRequest]);
   const tier = session?.tier ?? 'relay';
   const isPro = tier === 'pro';
+  /** The server changed this account's tier (heartbeat or room poll). */
+  const applyTier = useCallback((newTier: 'free' | 'pro', wanRemainingSec: number | null) => {
+    setSession((s) => (s && s.tier !== 'relay' && s.tier !== newTier ? { ...s, tier: newTier, wanRemainingSec } : s));
+    updateCreds({ tier: newTier, wanRemainingSec, wanDay: utcDay() });
+  }, []);
   // fetchServerRooms logs back in with the saved credentials for this marker token.
   const handleAuthExpired = () => setSession((s) => (s && s.tier !== 'relay' ? { ...s, authToken: 'offline-authenticated' } : s));
   const [showDiagnostics, setShowDiagnostics] = useState(false);
@@ -201,10 +218,7 @@ export const HomeScreen: React.FC = () => {
     proBridgeHere,
     tier === 'free' && channels.some((c) => getRoom(c.name)?.state === 'connected'),
     guestChannel !== undefined,
-    (newTier) => {
-      setSession((s) => (s && s.tier !== 'relay' ? { ...s, tier: newTier } : s));
-      updateCreds({ tier: newTier });
-    },
+    (newTier, wanRemainingSec) => applyTier(newTier, wanRemainingSec),
     handleAuthExpired
   );
   const hasWanLeft = wanRemaining === null || wanRemaining > 0;
@@ -287,8 +301,14 @@ export const HomeScreen: React.FC = () => {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000);
     try {
+      // With our session token the server also reports the account's current tier.
+      const sentToken = LOCAL_TOKENS.includes(session.authToken) ? '' : session.authToken;
       const res = await fetch(`${API_BASE_URL}/rooms?t=${Date.now()}`, {
-        headers: { 'Cache-Control': 'no-cache', Connection: 'close' },
+        headers: {
+          'Cache-Control': 'no-cache',
+          Connection: 'close',
+          ...(sentToken ? { Authorization: `Bearer ${sentToken}` } : {}),
+        },
         signal: controller.signal,
       });
       const data = await res.json();
@@ -302,6 +322,9 @@ export const HomeScreen: React.FC = () => {
         }));
         setServerRooms((prev) => (JSON.stringify(prev) === JSON.stringify(mapped) ? prev : mapped));
         setRosterFresh(true);
+        if (sentToken && (data.tier === 'free' || data.tier === 'pro') && data.tier !== session.tier) {
+          applyTier(data.tier, typeof data.wanRemainingSec === 'number' ? data.wanRemainingSec : null);
+        }
         if (rosterTimerRef.current) clearTimeout(rosterTimerRef.current);
         rosterTimerRef.current = setTimeout(() => setRosterFresh(false), SERVER_ROSTER_TTL_MS);
         await AsyncStorage.setItem('voice_cached_rooms_v1', JSON.stringify(mapped)).catch(() => {});
@@ -325,7 +348,7 @@ export const HomeScreen: React.FC = () => {
       clearTimeout(timeout);
       isFetchingRef.current = false;
     }
-  }, [session?.serverIp, session?.username, session?.authToken]);
+  }, [session?.serverIp, session?.username, session?.authToken, session?.tier, applyTier]);
 
   useEffect(() => {
     if (!session?.serverIp) return;
@@ -441,6 +464,7 @@ export const HomeScreen: React.FC = () => {
     if (room.hasPin || heard?.tags.some((t) => t !== 0)) {
       setPinPrompt(room.name);
       setPromptPin('');
+      setPinFocusRequest((n) => n + 1);
     } else {
       setPinPrompt(null);
       await handleAction('join', room.name, '');
@@ -767,6 +791,7 @@ export const HomeScreen: React.FC = () => {
               </Text>
               <View style={{ flexDirection: 'row', gap: 10 }}>
                 <TextInput
+                  ref={pinInputRef}
                   style={{ flex: 1, backgroundColor: '#000000', color: '#FFFFFF', paddingHorizontal: 14, paddingVertical: 11, borderRadius: 10, borderWidth: 1, borderColor: '#2A303E', fontSize: 15 }}
                   placeholder="PIN (4)"
                   placeholderTextColor="#6B7280"
@@ -871,6 +896,7 @@ export const HomeScreen: React.FC = () => {
                 onLeave={() => handleLeave(item.name)}
                 participants={item.activeSpeakers}
                 speakingParticipants={speakingUsers[item.name] ?? []}
+                selfName={session.username.trim()}
                 showParticipants={item.showParticipants}
                 toggleParticipants={() => toggleParticipants(item.name)}
               />

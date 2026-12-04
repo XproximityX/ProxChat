@@ -27,7 +27,7 @@ export function useWanQuota(
   direct: boolean,
   /** On a pro channel: every second there is charged, also over BLE alone. */
   guest: boolean,
-  onTier: (tier: 'free' | 'pro') => void,
+  onTier: (tier: 'free' | 'pro', wanRemainingSec: number | null) => void,
   onAuthExpired: () => void,
 ): number | null {
   const user = session?.username ?? '';
@@ -78,7 +78,9 @@ export function useWanQuota(
           q.remaining = Math.min(q.remaining, Math.max(0, data.wanRemainingSec - q.pending));
           setRemaining(q.remaining);
         }
-        if (data.tier && parseTier(data.tier) !== tier) live.current.onTier(parseTier(data.tier));
+        if (data.tier && parseTier(data.tier) !== tier) {
+          live.current.onTier(parseTier(data.tier), typeof data.wanRemainingSec === 'number' ? data.wanRemainingSec : null);
+        }
         if (tier === 'free') save();
       } catch {
         // Offline: the seconds stay pending.

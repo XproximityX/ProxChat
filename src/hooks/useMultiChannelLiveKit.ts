@@ -469,6 +469,13 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     }
   }, [canUseWan, connectRoom, leaveChannel, syncMic]);
 
+  // Upgraded to Pro: channels refused or removed while Free are tried again. Declared before the recovery effect
+  // so that its immediate run already sees this.
+  useEffect(() => {
+    if (config.tier !== 'pro') return;
+    memberships.current.forEach((m) => { m.blocked = false; m.retryAt = 0; });
+  }, [config.tier]);
+
   useEffect(() => {
     // Back to pure BLE: the channel stays joined, only its LiveKit connection goes.
     rooms.current.forEach((room, name) => {

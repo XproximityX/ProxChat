@@ -11,6 +11,7 @@ interface ChannelCardProps {
   onLeave: () => void;
   participants: string[];
   speakingParticipants: string[];
+  selfName: string;
   showParticipants: boolean;
   toggleParticipants: () => void;
 }
@@ -25,21 +26,24 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
   onLeave,
   participants,
   speakingParticipants,
+  selfName,
   showParticipants,
   toggleParticipants,
 }) => {
   const someoneSpeaking = speakingParticipants.length > 0;
+  // Blue: someone else talks on a channel whose audio is muted here. Green: audible, or our own voice.
+  const mutedTalk = !isListening && speakingParticipants.some((p) => p !== selfName);
 
   return (
-    <View style={[styles.card, someoneSpeaking && styles.cardSpeaking]}>
+    <View style={[styles.card, someoneSpeaking && styles.cardSpeaking, mutedTalk && styles.cardMutedTalk]}>
       <View style={styles.headerRow}>
         <View style={styles.titleBlock}>
           <View style={styles.titleLine}>
-            <View style={[styles.statusDot, someoneSpeaking ? styles.dotSpeaking : isConnected ? styles.dotConnected : styles.dotOffline]} />
+            <View style={[styles.statusDot, someoneSpeaking ? styles.dotSpeaking : isConnected ? styles.dotConnected : styles.dotOffline, mutedTalk && styles.dotMutedTalk]} />
             <Text style={styles.channelName} numberOfLines={1}>{channelName}</Text>
             {someoneSpeaking && (
-              <View style={styles.speakingBadge}>
-                <Text style={styles.speakingBadgeText}>LIVE</Text>
+              <View style={[styles.speakingBadge, mutedTalk && styles.badgeMutedTalk]}>
+                <Text style={[styles.speakingBadgeText, mutedTalk && styles.badgeTextMutedTalk]}>LIVE</Text>
               </View>
             )}
           </View>
@@ -89,8 +93,8 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
               {participants.map((member) => {
                 const isTalker = speakingParticipants.includes(member);
                 return (
-                  <View key={member} style={[styles.memberChip, isTalker && styles.memberChipSpeaking]}>
-                    <View style={[styles.chipDot, isTalker && styles.chipDotSpeaking]} />
+                  <View key={member} style={[styles.memberChip, isTalker && styles.memberChipSpeaking, isTalker && mutedTalk && styles.badgeMutedTalk]}>
+                    <View style={[styles.chipDot, isTalker && styles.chipDotSpeaking, isTalker && mutedTalk && styles.dotMutedTalk]} />
                     <Text style={[styles.memberName, isTalker && styles.memberNameSpeaking]}>{member}</Text>
                   </View>
                 );
@@ -115,6 +119,20 @@ const styles = StyleSheet.create({
   cardSpeaking: {
     borderColor: '#22C55E',
     backgroundColor: '#112219',
+  },
+  cardMutedTalk: {
+    borderColor: '#007AFF',
+    backgroundColor: '#000000',
+  },
+  dotMutedTalk: {
+    backgroundColor: '#007AFF',
+  },
+  badgeMutedTalk: {
+    backgroundColor: '#000000',
+    borderColor: '#007AFF',
+  },
+  badgeTextMutedTalk: {
+    color: '#007AFF',
   },
   headerRow: {
     flexDirection: 'row',

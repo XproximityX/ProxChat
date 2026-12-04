@@ -263,6 +263,9 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   // bleQueue: TX noise gate. Silence is not transmitted, over BLE or WAN.
   private let txVoiceRms = 0.01259          // -38 dBFS (same as Android)
   private let txHangFrames = 23             // 460 ms of 20 ms frames (at least 450 ms), so word endings are not clipped
+  private let rxEchoGate = 5.0              // +14 dB on the TX gate while our speaker plays voice (same as Android)
+  private let rxEchoTail: TimeInterval = 0.3  // and for the acoustic tail after it
+  private var lastRxAudioPlayedAt: TimeInterval = 0   // audioLock: non-silent incoming voice out of the speaker
   private var txFloor = 0.01259 / 2.5
   private var txHang = 0
   private var txGateAt: TimeInterval = 0
@@ -536,7 +539,8 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   }
 
   /// True while this frame belongs to speech: above -38 dBFS and 2.5x the adaptive noise floor, or within the
-  /// hangover after such a frame. bleQueue only.
+  /// hangover after such a frame. While incoming voice plays (plus its tail) a new utterance must be 14 dB louder,
+  /// so a loudspeaker in the same room is not sent back; one already in its hangover is not affected. bleQueue only.
   private func txGateOpen(_ pcm: [Int16]) -> Bool {
     var sum = 0.0
     for v in pcm { let f = Double(v) / 32768.0; sum += f * f }
@@ -547,7 +551,9 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let now = Date().timeIntervalSince1970
     if now - txGateAt > 0.3 || txGateChannel != activeChannel { txHang = 0 }
     txGateAt = now; txGateChannel = activeChannel
-    if rms > txVoiceRms && rms > txFloor * rxFloorRatio { txHang = txHangFrames; return true }
+    audioLock.lock(); let playedAt = lastRxAudioPlayedAt; audioLock.unlock()
+    let boost = txHang == 0 && now - playedAt < rxEchoTail ? rxEchoGate : 1.0
+    if rms > txVoiceRms * boost && rms > txFloor * rxFloorRatio * boost { txHang = txHangFrames; return true }
     guard txHang > 0 else { return false }
     txHang -= 1
     return true
@@ -593,10 +599,14 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     guard p.count > hdr + 3, p.count - hdr <= maxVoiceBody, !isSelf(sender), markSeen(pid) else { return }
     let body = Data(p[hdr..<p.count])
     let tag = pinTagOf(channel)
-    if play && !wanMuted && shouldPlay(sender, wire(channel), tag) {
-      emitStat("rx")
-      let pcm = decodeFramedAdpcm(body)
-      if enqueuePlaybackSamples(sender, pcm) { emitRxSpeaker(sender, channel, pcm) }
+    if play && !wanMuted {
+      if shouldPlay(sender, wire(channel), tag) {
+        emitStat("rx")
+        let pcm = decodeFramedAdpcm(body)
+        if enqueuePlaybackSamples(sender, pcm) { emitRxSpeaker(sender, channel, pcm) }
+      } else if canIndicate(sender, wire(channel), tag) {
+        emitRxSpeaker(sender, channel, decodeFramedAdpcm(body))
+      }
     }
     if flood {
       floodPacket(buildPacket(type: typeVoice, ttl: maxTTL, pid: pid, isGw: false, sender: sender, ch: channel, body: body,
@@ -968,6 +978,13 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       buf.frameLength = AVAudioFrameCount(frame.count)
       let ch0 = dst[0]
       for i in 0..<frame.count { ch0[i] = Float(frame[i]) / 32768.0 }
+      var sum = 0.0
+      for v in frame { let f = Double(v) / 32768.0; sum += f * f }
+      if (sum / Double(frame.count)).squareRoot() >= rxVoiceRms {
+        // This buffer is heard after the ones already queued (20 ms each).
+        let heardAt = Date().timeIntervalSince1970 + Double(inFlightBuffers) * 0.02
+        audioLock.lock(); lastRxAudioPlayedAt = heardAt; audioLock.unlock()
+      }
       inFlightBuffers += 1
       let gen = playGeneration
       player.scheduleBuffer(buf) { [weak self] in
@@ -1157,6 +1174,13 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     return !wanSpeakers.contains("\(c)|\(sender.lowercased())")
   }
 
+  /// A frame that is not played may still light the talker indicator (channel muted on this device): same PIN and
+  /// WAN de-duplication gates, no listen gate. JS ignores channels we are not in.
+  private func canIndicate(_ sender: String, _ ch: String, _ tag: UInt32) -> Bool {
+    let c = ch.lowercased()
+    return tag == (pinTags[c] ?? 0) && !wanSpeakers.contains("\(c)|\(sender.lowercased())")
+  }
+
   private func handleIncomingPacket(_ data: Data, source: Source) {
     let sourceId = source.bleId
     let bytes = [UInt8](data)
@@ -1211,10 +1235,14 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     if isVoiceType(type) && !fromSelf && !onWanAlready && tapMesh.contains(ch.lowercased()) && tag == pinTagOf(ch) {
       tap("mesh", ch, sender, Data(bytes))
     }
-    if isVoiceType(type) && !fromSelf && bytes.count > hdr && !(fromWan && wanMuted) && shouldPlay(sender, ch, tag) {
-      emitStat("rx")
-      let pcm = decodeFramedAdpcm(Data(bytes[hdr..<bytes.count]))
-      if enqueuePlaybackSamples(sender, pcm) { emitRxSpeaker(sender, ch, pcm) }
+    if isVoiceType(type) && !fromSelf && bytes.count > hdr && !(fromWan && wanMuted) {
+      if shouldPlay(sender, ch, tag) {
+        emitStat("rx")
+        let pcm = decodeFramedAdpcm(Data(bytes[hdr..<bytes.count]))
+        if enqueuePlaybackSamples(sender, pcm) { emitRxSpeaker(sender, ch, pcm) }
+      } else if canIndicate(sender, ch, tag) {
+        emitRxSpeaker(sender, ch, decodeFramedAdpcm(Data(bytes[hdr..<bytes.count])))
+      }
     }
     if type == 0x03 && !fromSelf && bytes.count > hdr && hasListeners {
       let json = String(decoding: bytes[hdr..<bytes.count], as: UTF8.self)

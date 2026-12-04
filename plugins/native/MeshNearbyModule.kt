@@ -73,6 +73,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         const val RX_FLOOR_RATIO   = 2.5f       // and a noisy mic must rise this far above its own floor
         const val TX_VOICE_RMS     = 0.01259f   // TX noise gate: -38 dBFS (same as iOS)
         const val TX_HANG_FRAMES   = 23         // 460 ms of 20 ms frames (at least 450 ms), so word endings are not clipped
+        const val RX_ECHO_GATE     = 5.0f       // +14 dB on the TX gate while our speaker plays voice (same as iOS)
+        const val RX_ECHO_TAIL_MS  = 300L       // and for the acoustic tail after it
         const val WEBRTC_MIC_FRESH_MS = 300L    // WebRTC samples newer than this => WebRTC owns the mic
         const val GW_MIC_GRACE_MS  = 1_500L     // GW: let LiveKit publish first before opening our own recorder
         const val REQ_MTU        = 247
@@ -316,6 +318,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         try { LiveKitReactNative.audioRecordSamplesDispatcher.unregisterSink(webrtcSink) } catch (_: Throwable) {}
     }
 
+    /** When non-silent incoming voice last went out of the speaker (uptime ms). */
+    @Volatile private var lastRxAudioPlayedMs = 0L
+
     private var micThread: Thread? = null
     private var playThread: Thread? = null
 
@@ -484,6 +489,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         return !wanSpeakers.contains("$c|${sender.lowercase()}")
     }
 
+    /** A frame that is not played may still light the talker indicator (channel muted on this device): same PIN
+     *  and WAN de-duplication gates, no listen gate. JS ignores channels we are not in. */
+    private fun canIndicate(sender: String, ch: String, tag: Int): Boolean {
+        val c = ch.lowercase()
+        return tag == (pinTags[c] ?: 0) && !wanSpeakers.contains("$c|${sender.lowercase()}")
+    }
+
     private fun handlePacket(data: ByteArray, srcAddr: String) {
         if (!running || data.size < 10) return
         val type = data[0]; val ttl = data[1].toInt() and 0xFF
@@ -531,10 +543,14 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         if (isVoice(type) && !self && !onWanAlready && tapMesh.contains(ch.lowercase()) && tag == pinTagOf(ch)) {
             tap("mesh", ch, sender, data)
         }
-        if (isVoice(type) && !self && data.size > hdr && !(fromWan && wanMuted) && shouldPlay(sender, ch, tag)) {
-            emitStat("rx")
-            val pcm = decodeFramedAdpcm(data, hdr, data.size - hdr)
-            if (enqueuePlayback(sender, pcm)) emitRxSpeaker(sender, ch, pcm)
+        if (isVoice(type) && !self && data.size > hdr && !(fromWan && wanMuted)) {
+            if (shouldPlay(sender, ch, tag)) {
+                emitStat("rx")
+                val pcm = decodeFramedAdpcm(data, hdr, data.size - hdr)
+                if (enqueuePlayback(sender, pcm)) emitRxSpeaker(sender, ch, pcm)
+            } else if (canIndicate(sender, ch, tag)) {
+                emitRxSpeaker(sender, ch, decodeFramedAdpcm(data, hdr, data.size - hdr))
+            }
         }
         if (type == 0x03.toByte() && !self && data.size > hdr) {
             val json = String(data, hdr, data.size - hdr, Charsets.UTF_8)
@@ -598,10 +614,14 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         val hdr = 10 + sLen + (p[9 + sLen].toInt() and 0xFF) + (if (p[0] == TYPE_VOICE_PIN) PIN_TAG_LEN else 0)
         if (p.size <= hdr + 3 || p.size - hdr > MAX_VOICE_BODY || sender.isEmpty() || isSelf(sender) || !markSeen(pid)) return
         val tag = pinTagOf(channel)
-        if (play && !wanMuted && shouldPlay(sender, wireName(channel), tag)) {
-            emitStat("rx")
-            val pcm = decodeFramedAdpcm(p, hdr, p.size - hdr)
-            if (enqueuePlayback(sender, pcm)) emitRxSpeaker(sender, channel, pcm)
+        if (play && !wanMuted) {
+            if (shouldPlay(sender, wireName(channel), tag)) {
+                emitStat("rx")
+                val pcm = decodeFramedAdpcm(p, hdr, p.size - hdr)
+                if (enqueuePlayback(sender, pcm)) emitRxSpeaker(sender, channel, pcm)
+            } else if (canIndicate(sender, wireName(channel), tag)) {
+                emitRxSpeaker(sender, channel, decodeFramedAdpcm(p, hdr, p.size - hdr))
+            }
         }
         if (flood) floodPacket(buildPacket(TYPE_VOICE, MAX_TTL, pid, false, sender, channel, p.copyOfRange(hdr, p.size), FLAG_WAN, tag))
     }
@@ -1135,6 +1155,11 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                     val t = track ?: newPlaybackTrack().also { track = it }
                     if (t.playState != AudioTrack.PLAYSTATE_PLAYING) t.play()
                     val out = rxLock.withLock { mixNext(SystemClock.uptimeMillis()) } ?: silence
+                    if (out !== silence) {
+                        var sum = 0.0
+                        for (v in out) { val f = v.toDouble() / 32768.0; sum += f * f }
+                        if (kotlin.math.sqrt(sum / out.size) >= RX_VOICE_RMS) lastRxAudioPlayedMs = SystemClock.uptimeMillis()
+                    }
                     val n = t.write(out, 0, out.size)
                     if (n < 0) { emitLog("WARN", "Audio", "AudioTrack write=$n, reopening"); close(); Thread.sleep(50) }
                 } catch (e: InterruptedException) {
@@ -1179,7 +1204,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         // TX noise gate (this thread only). Silence is not transmitted, over BLE or WAN.
         var txFloor = TX_VOICE_RMS / RX_FLOOR_RATIO; var txHang = 0; var txGateAt = 0L; var txGateChannel = ""
         /** True while the frame belongs to speech: above -38 dBFS and 2.5x the adaptive noise floor, or within the
-         *  hangover after such a frame. */
+         *  hangover after such a frame. While incoming voice plays (plus its tail) a new utterance must be 14 dB
+         *  louder, so a loudspeaker in the same room is not sent back; one already in its hangover is not affected. */
         fun txGateOpen(rms: Float, now: Long): Boolean {
             // The floor follows quieter frames at once and louder ones slowly (~4 s), as in the RX gate.
             txFloor = if (rms < txFloor) rms else txFloor + (rms - txFloor) * 0.005f
@@ -1187,7 +1213,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             val ch = activeChannel
             if (now - txGateAt > 300 || txGateChannel != ch) txHang = 0
             txGateAt = now; txGateChannel = ch
-            if (rms > TX_VOICE_RMS && rms > txFloor * RX_FLOOR_RATIO) { txHang = TX_HANG_FRAMES; return true }
+            val boost = if (txHang == 0 && now - lastRxAudioPlayedMs < RX_ECHO_TAIL_MS) RX_ECHO_GATE else 1f
+            if (rms > TX_VOICE_RMS * boost && rms > txFloor * RX_FLOOR_RATIO * boost) { txHang = TX_HANG_FRAMES; return true }
             if (txHang <= 0) return false
             txHang--
             return true

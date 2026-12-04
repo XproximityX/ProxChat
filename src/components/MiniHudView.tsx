@@ -58,14 +58,15 @@ export const MiniHudView: React.FC<MiniHudViewProps> = ({
           channels.map((ch) => {
             const activeTalkers = speakingUsers[ch.name] ?? [];
             const someoneTalking = activeTalkers.length > 0;
+            const mutedTalk = !ch.isListening && activeTalkers.some((t) => t !== username);
             return (
               <TouchableOpacity
                 key={ch.id}
                 onPress={() => onToggleChannelBroadcast(ch.name)}
-                style={[styles.miniCard, someoneTalking && styles.miniCardSpeaking]}
+                style={[styles.miniCard, someoneTalking && styles.miniCardSpeaking, mutedTalk && styles.miniCardMutedTalk]}
               >
                 <View style={styles.miniCardLeft}>
-                  <View style={[styles.dot, someoneTalking && styles.dotSpeaking]} />
+                  <View style={[styles.dot, someoneTalking && styles.dotSpeaking, mutedTalk && styles.dotMutedTalk]} />
                   <View style={{ flex: 1 }}>
                     <Text style={styles.channelName} numberOfLines={1}>
                       {ch.name} ({ch.memberCount})
@@ -190,6 +191,13 @@ const styles = StyleSheet.create({
   miniCardSpeaking: {
     borderColor: '#22C55E',
     backgroundColor: '#0F2419',
+  },
+  miniCardMutedTalk: {
+    borderColor: '#007AFF',
+    backgroundColor: '#000000',
+  },
+  dotMutedTalk: {
+    backgroundColor: '#007AFF',
   },
   miniCardLeft: {
     flexDirection: 'row',
