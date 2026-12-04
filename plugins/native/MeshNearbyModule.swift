@@ -73,6 +73,64 @@ final class MeshResampler {
   }
 }
 
+/// Voice gate with an ambient-compensating noise floor, in dBFS over 20 ms frames (same as Android).
+struct MeshTxGate {
+  private(set) var floorDb = -50.0
+  private(set) var thresholdDb = -38.0
+  private var window: [Double] = []         // last 1 s of levels
+  private var hang = 0
+  private var lastAt: TimeInterval = 0
+  private var channel = ""
+  private let windowFrames = 50
+  private let hangFrames = 23               // 460 ms, so word endings are not clipped
+
+  /// Required level above the floor: wide in quiet rooms, narrow where the mic's AGC compresses loud ambience.
+  private static func margin(_ floor: Double) -> Double {
+    let curve: [(Double, Double)] = [(-50, 12), (-38, 8), (-18, 4.5), (-12, 3.5)]
+    if floor <= curve[0].0 { return curve[0].1 }
+    for i in 1..<curve.count where floor <= curve[i].0 {
+      let a = curve[i - 1], b = curve[i]
+      return a.1 + (b.1 - a.1) * (floor - a.0) / (b.0 - a.0)
+    }
+    return curve[curve.count - 1].1
+  }
+
+  mutating func process(_ db: Double, now: TimeInterval, channel ch: String, trimDb: Double, boostDb: Double) -> Bool {
+    // Neither a hangover nor the level history carries over a pause in capture (mute) or onto another channel.
+    if now - lastAt > 0.3 || ch != channel { hang = 0; window.removeAll() }
+    lastAt = now; channel = ch
+    // Digital silence (muted or dead input) says nothing about the room.
+    if db > -90 {
+      window.append(db)
+      if window.count > windowFrames { window.removeFirst() }
+    }
+    thresholdDb = min(-3, floorDb + MeshTxGate.margin(floorDb) - trimDb)
+    let boost = hang == 0 ? boostDb : 0
+    let loud = db > min(-3, thresholdDb + boost)
+    if loud { hang = hangFrames }
+    let open = loud || hang > 0
+    if !loud && hang > 0 { hang -= 1 }
+    if db > -90 { adapt(db, speech: open) }
+    return open
+  }
+
+  /// Speech swings by well over 5 dB within a second; machinery does not. Steady sound is therefore learned even while
+  /// it holds the gate open (walking into a plant room), otherwise the floor is frozen during speech and hangover.
+  private mutating func adapt(_ db: Double, speech: Bool) {
+    var target = db
+    var rate = 0.0                          // fraction of the gap closed per frame
+    let sorted = window.sorted()
+    if sorted.count == windowFrames && sorted[windowFrames * 9 / 10] - sorted[windowFrames / 10] < 5 {
+      target = sorted[windowFrames / 2]; rate = 0.08            // ~0.25 s
+    } else if db < floorDb {
+      rate = 0.064                                              // ~0.3 s
+    } else if !speech {
+      rate = 0.013                                              // ~1.5 s
+    }
+    floorDb = max(-62, min(-6, floorDb + (target - floorDb) * rate))
+  }
+}
+
 @objc(MeshNearbyModule)
 class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
                         CBPeripheralManagerDelegate, CBPeripheralDelegate,
@@ -260,17 +318,14 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var rxFloor: [String: Double] = [:]
   private let rxVoiceRms = 0.010            // -40 dBFS: an open mic in a quiet room stays below this
   private let rxFloorRatio = 2.5            // and a noisy mic must rise this far above its own floor
-  // bleQueue: TX noise gate. Silence is not transmitted, over BLE or WAN.
-  private let txVoiceRms = 0.01259          // -38 dBFS (same as Android)
-  private let txHangFrames = 23             // 460 ms of 20 ms frames (at least 450 ms), so word endings are not clipped
-  private let rxEchoGate = 5.0              // +14 dB on the TX gate while our speaker plays voice (same as Android)
+  // bleQueue: TX noise gate (MeshTxGate below). Silence is not transmitted, over BLE or WAN.
+  private var txGate = MeshTxGate()
+  private var txTrimDb = 0.0                // user trim, positive = more sensitive
+  private var txGateWasOpen = false
+  private var lastGateEventAt: TimeInterval = 0
+  private let rxEchoBoostDb = 14.0          // on the TX gate while our speaker plays voice (same as Android)
   private let rxEchoTail: TimeInterval = 0.3  // and for the acoustic tail after it
   private var lastRxAudioPlayedAt: TimeInterval = 0   // audioLock: non-silent incoming voice out of the speaker
-  private var txFloor = 0.01259 / 2.5
-  private var txHang = 0
-  private var txGateAt: TimeInterval = 0
-  private var txGateChannel = ""
-
   private var captureEnabled = false      // mic samples (own tap or WebRTC) are wanted right now
   // bleQueue: UI playback indicator throttle and pending-connect bookkeeping.
   private var rxSpeakerAt: [String: TimeInterval] = [:]
@@ -284,7 +339,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var loopAccum: [Int16] = []
   private var txPacer: DispatchSourceTimer?
   private var txIdleTicks = 0
-  private var lastLevelAt: TimeInterval = 0
   private var txQueues: [String: [Data]] = [:]   // per BLE link, drained on CoreBluetooth back-pressure
   private var rxChannels: Set<String>?           // lower-case wire names, nil until JS configures it
   private var wanSpeakers: Set<String> = []      // "channel|gw:identity" already audible over LiveKit
@@ -317,7 +371,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var sampleAccum: [Int16] = []; private var helloTimer: DispatchSourceTimer?
   private var hasListeners = false
   override static func requiresMainQueueSetup() -> Bool { return false }
-  override func supportedEvents() -> [String]! { return ["MeshPeersChanged", "MeshDebugLog", "MeshPacketStat", "MeshAudioLevel", "MeshControlMessage", "MeshVoiceTap", "MeshRxVoice", "MeshAudioDiag"] }
+  override func supportedEvents() -> [String]! { return ["MeshPeersChanged", "MeshDebugLog", "MeshPacketStat", "MeshTxGate", "MeshControlMessage", "MeshVoiceTap", "MeshRxVoice", "MeshAudioDiag"] }
   // Main thread only: at most 20 log lines per second reach JS, the rest are counted.
   private var logWindowAt: TimeInterval = 0; private var logsInWindow = 0; private var logsDropped = 0
   private func emitLog(_ level: String, _ tag: String, _ msg: String) {
@@ -485,21 +539,9 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       }
       return
     }
-    emitLevel(pcm)
     sampleAccum.append(contentsOf: pcm)
     if sampleAccum.count > frameSamples * 15 { sampleAccum.removeFirst(sampleAccum.count - frameSamples * 8) }
     startTxPacer()
-  }
-
-  private func emitLevel(_ pcm: [Int16]) {   // bleQueue
-    let now = Date().timeIntervalSince1970
-    guard hasListeners, !pcm.isEmpty, now - lastLevelAt >= 0.1 else { return }
-    var sum = 0.0
-    for v in pcm { let f = Double(v) / 32768.0; sum += f * f }
-    let rms = (sum / Double(pcm.count)).squareRoot()
-    guard rms > 0.012 else { return }
-    lastLevelAt = now
-    DispatchQueue.main.async { self.sendEvent(withName: "MeshAudioLevel", body: ["rms": rms]) }
   }
 
   /// installTap delivers ~100 ms blocks. Sending those as 5-packet bursts starves the receiver between
@@ -538,25 +580,23 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     if tapLocal { tap("local", activeChannel, endpointName, pkt) }
   }
 
-  /// True while this frame belongs to speech: above -38 dBFS and 2.5x the adaptive noise floor, or within the
-  /// hangover after such a frame. While incoming voice plays (plus its tail) a new utterance must be 14 dB louder,
-  /// so a loudspeaker in the same room is not sent back; one already in its hangover is not affected. bleQueue only.
+  /// Runs one 20 ms frame through the gate and reports it to JS (at once on open/close, else every 100 ms), which
+  /// gates the LiveKit track and draws the meter. While incoming voice plays (plus its tail) a new utterance must be
+  /// louder, so a loudspeaker in the same room is not sent back. bleQueue only.
   private func txGateOpen(_ pcm: [Int16]) -> Bool {
     var sum = 0.0
     for v in pcm { let f = Double(v) / 32768.0; sum += f * f }
-    let rms = (sum / Double(max(pcm.count, 1))).squareRoot()
-    // The floor follows quieter frames at once and louder ones slowly (~4 s), as in the RX gate.
-    txFloor = rms < txFloor ? rms : txFloor + (rms - txFloor) * 0.005
-    // A hangover never carries over a pause in capture (mute) or onto another channel.
+    let db = 10 * log10(max(sum / Double(max(pcm.count, 1)), 1e-12))
     let now = Date().timeIntervalSince1970
-    if now - txGateAt > 0.3 || txGateChannel != activeChannel { txHang = 0 }
-    txGateAt = now; txGateChannel = activeChannel
     audioLock.lock(); let playedAt = lastRxAudioPlayedAt; audioLock.unlock()
-    let boost = txHang == 0 && now - playedAt < rxEchoTail ? rxEchoGate : 1.0
-    if rms > txVoiceRms * boost && rms > txFloor * rxFloorRatio * boost { txHang = txHangFrames; return true }
-    guard txHang > 0 else { return false }
-    txHang -= 1
-    return true
+    let open = txGate.process(db, now: now, channel: activeChannel, trimDb: txTrimDb,
+                              boostDb: now - playedAt < rxEchoTail ? rxEchoBoostDb : 0)
+    if hasListeners && (open != txGateWasOpen || now - lastGateEventAt >= 0.1) {
+      txGateWasOpen = open; lastGateEventAt = now
+      let body: [String: Any] = ["open": open, "db": db, "floorDb": txGate.floorDb, "thresholdDb": txGate.thresholdDb]
+      DispatchQueue.main.async { self.sendEvent(withName: "MeshTxGate", body: body) }
+    }
+    return open
   }
 
   // ───────────────────────── WAN bridge (bleQueue) ─────────────────────────
@@ -630,7 +670,8 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
 
     // A gateway with no mesh neighbours has nobody to send to: leave the mic to LiveKit.
     let demand = loopbackActive || (micLive && channelActive && (!isGateway || hasLinks || tapLocal))
-    captureEnabled = demand
+    // While LiveKit owns the mic its samples also run the gate, even with no mesh neighbour: JS gates the track by it.
+    captureEnabled = loopbackActive || (micLive && channelActive)
     if demand {
       if micWantedSince == 0 { micWantedSince = now }
       lastMicWantedAt = now
@@ -1651,6 +1692,10 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
         o += 1 + n
       }
     }
+  }
+
+  @objc func setMicSensitivityTrim(_ dbOffset: Double) {
+    bleQueue.async { self.txTrimDb = dbOffset.isFinite ? max(-8, min(8, dbOffset)) : 0 }
   }
 
   @objc func startLoopbackTest(_ enabled: Bool, resolve resolver: RCTPromiseResolveBlock, reject rejecter: RCTPromiseRejectBlock) {

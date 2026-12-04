@@ -32,6 +32,7 @@ RCT_EXTERN_METHOD(injectWanVoice:(NSString *)data
                   channel:(NSString *)channel
                   play:(BOOL)play
                   flood:(BOOL)flood)
+RCT_EXTERN_METHOD(setMicSensitivityTrim:(double)dbOffset)
 RCT_EXTERN_METHOD(startLoopbackTest:(BOOL)enable
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)

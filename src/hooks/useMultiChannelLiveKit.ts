@@ -33,7 +33,6 @@ interface HookProps {
     /** False once a free account has used its minutes: no pro channels until tomorrow. */
     wanLeft: boolean;
     lookupChannel: (name: string) => ChannelInfo | null;
-    vadThreshold: number;
     noiseCancellation?: boolean;
     onRoomConnectionChange?: () => void;
     /** The server no longer knows our token (restart or expiry) while channels are waiting to reconnect. */
@@ -67,6 +66,8 @@ const RECOVERY_INTERVAL_MS = 4000;
 const BLE_SPEAKER_HOLD_MS = 300;
 const WAN_PROXY_SPEAKER_HOLD_MS = 550;
 const TOKEN_TIMEOUT_MS = 6000;
+/** Native reports the TX gate every 100 ms while it hears the mic; older than this means it is not running. */
+const TX_GATE_STALE_MS = 600;
 const REFUSED_RETRY_MS = 60000;
 const FATAL_DISCONNECTS: (DisconnectReason | undefined)[] = [
   DisconnectReason.DUPLICATE_IDENTITY,
@@ -104,6 +105,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   const micSyncing = useRef<Set<Room>>(new Set());
   const micDirty = useRef<Set<Room>>(new Set());
   const holdUntil = useRef<number>(0);
+  const txGate = useRef({ open: true, at: 0 });
   const configRef = useRef(config);
   configRef.current = config;
 
@@ -182,6 +184,19 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
 
   useEffect(() => { syncRemoteAudio(); }, [channels, syncRemoteAudio]);
 
+  /**
+   * The native voice gate also decides what LiveKit sends: a disabled track carries silence, without renegotiating.
+   * Fails open when the gate is not running (BLE mesh off), so that nobody is muted by a gate that cannot reopen.
+   */
+  const applyTxGate = useCallback(() => {
+    const { open, at } = txGate.current;
+    const enabled = open || Date.now() - at > TX_GATE_STALE_MS;
+    rooms.current.forEach(room => {
+      const track = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track?.mediaStreamTrack;
+      if (track && track.enabled !== enabled) track.enabled = enabled;
+    });
+  }, []);
+
   /** Drives the room's mic to the channel's current mute state; overlapping calls collapse into one loop. */
   const syncMic = useCallback(async (name: string) => {
     const room = rooms.current.get(name);
@@ -202,6 +217,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
           noiseSuppression: ns,
           autoGainControl: ns,
         });
+        applyTxGate(); // a new or unmuted track starts enabled
       }
     } catch {
       // Retried by the recovery timer and on reconnect.
@@ -209,7 +225,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       micSyncing.current.delete(room);
       micDirty.current.delete(room);
     }
-  }, []);
+  }, [applyTxGate]);
 
   /** Throws TokenError for a server refusal, anything else for "WAN not usable right now". */
   const connectRoom = useCallback(
@@ -525,19 +541,19 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     await Promise.all(channelsRef.current.map(c => syncMic(c.name)));
   }, [prepareMic, syncMic, updateChannels]);
 
-  // Mesh speaking indicator: native RMS events while a channel has no LiveKit stats to read.
+  // Local talk indicator and LiveKit send gate, both from the native voice gate.
   useEffect(() => {
     if (!NativeModules.MeshNearbyModule) return;
     const emitter = new NativeEventEmitter(NativeModules.MeshNearbyModule);
-    const sub = emitter.addListener('MeshAudioLevel', (evt: { rms?: number }) => {
-      const rms = typeof evt.rms === 'number' ? evt.rms : 0;
-      if (rms < Math.max(0.012, configRef.current.vadThreshold * 0.015)) return;
-      if (channelsRef.current.some(c => !c.isMuted && !isRoomLive(c.name))) {
-        holdUntil.current = Date.now() + 550;
-      }
+    const sub = emitter.addListener('MeshTxGate', (evt: { open?: boolean; db?: number }) => {
+      // Digital silence leaks nothing, and holding the track closed on it could keep the gate from ever reopening.
+      const silent = (evt.db ?? -120) <= -90;
+      txGate.current = { open: evt.open === true || silent, at: Date.now() };
+      applyTxGate();
+      if (evt.open && channelsRef.current.some(c => !c.isMuted)) holdUntil.current = Date.now() + 150;
     });
     return () => sub.remove();
-  }, [isRoomLive]);
+  }, [applyTxGate]);
 
   /** Recomputes who is talking in each channel; called by the 150 ms poll and at once on BLE talk-spurt edges. */
   const publishSpeaking = useCallback(() => {
@@ -603,10 +619,12 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       if (busy) return;
       busy = true;
       try {
-        const minLevel = Math.max(0.01, config.vadThreshold * 0.2);
+        applyTxGate();
+        // WebRTC stats only stand in while the native gate is not running: they count steady noise as speech.
+        const gated = Date.now() - txGate.current.at <= TX_GATE_STALE_MS;
         for (const [name, room] of Array.from(rooms.current.entries())) {
           const ch = channelsRef.current.find(c => c.name === name);
-          if (!ch || ch.isMuted) continue;
+          if (gated || !ch || ch.isMuted) continue;
           const sender = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track?.sender;
           if (!sender) continue;
           const stats = await sender.getStats().catch(() => null);
@@ -617,7 +635,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
               (report.type === 'media-source' || report.type === 'track') &&
               report.kind === 'audio' &&
               typeof report.audioLevel === 'number' &&
-              report.audioLevel >= minLevel
+              report.audioLevel >= 0.1
             ) {
               speech = true;
             }
@@ -634,7 +652,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       }
     }, 150);
     return () => clearInterval(timer);
-  }, [config.vadThreshold, publishSpeaking]);
+  }, [applyTxGate, publishSpeaking]);
 
   useEffect(
     () => () => {

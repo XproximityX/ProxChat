@@ -7,6 +7,7 @@ import { meshLogger, LogEntry } from '../mesh/meshDebugLogger';
 import { meshAudioDiag, MeshAudioDiag, formatAudioDiag } from '../mesh/meshAudioDiag';
 import { ChannelInfo, useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
 import { VadControls } from '../components/VadControls';
+import { useMicTrim } from '../hooks/useMicTrim';
 import { ChannelCard } from '../components/ChannelCard';
 import { LoginScreen } from './LoginScreen';
 import { VoiceLogo } from '../components/VoiceLogo';
@@ -50,8 +51,8 @@ export const HomeScreen: React.FC = () => {
   const [session, setSession] = useState<Session | null>(null);
   const [channelCode, setChannelCode] = useState('');
   const [channelPin, setChannelPin] = useState('');
-  const [vadThreshold, setVadThreshold] = useState(0.5);
   const [noiseCancellation, setNoiseCancellation] = useState(true);
+  const [micTrimDb, setMicTrimDb] = useMicTrim();
   const [isFormExpanded, setIsFormExpanded] = useState(true);
   const [isVadExpanded, setIsVadExpanded] = useState(false);
   const [isMiniMode, setIsMiniMode] = useState(false);
@@ -133,7 +134,6 @@ export const HomeScreen: React.FC = () => {
       wanAllowed: isPro || (tier === 'free' && freeWan),
       wanLeft,
       lookupChannel: (name) => lookupRef.current(name),
-      vadThreshold,
       noiseCancellation,
       onRoomConnectionChange: () => forceReachCheckRef.current?.(),
       onAuthExpired: handleAuthExpired,
@@ -721,8 +721,9 @@ export const HomeScreen: React.FC = () => {
 {isVadExpanded && (
             <View style={{ marginHorizontal: -16 }}>
               <VadControls
-                vadThreshold={vadThreshold}
-                setVadThreshold={setVadThreshold}
+                trimDb={micTrimDb}
+                onChangeTrim={setMicTrimDb}
+                micLive={isMeshMicLive}
                 isSpeaking={isSpeaking}
                 noiseCancellation={noiseCancellation}
                 onToggleNoiseCancellation={() => setNoiseCancellation((prev) => !prev)}
