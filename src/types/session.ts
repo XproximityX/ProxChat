@@ -8,6 +8,9 @@ export interface Session {
   tier: Tier;
   /** Free WAN seconds left for the UTC day; null = not metered. */
   wanRemainingSec: number | null;
+  /** PX account and sign-in time from the lease; absent for a relay. */
+  accountId?: string;
+  issuedAt?: number;
 }
 
 export const FREE_WAN_SEC = 1800;

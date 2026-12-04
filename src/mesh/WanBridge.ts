@@ -56,6 +56,8 @@ export interface BridgeConfig {
   pins: Record<string, string>;
   /** Channels we are in whose PIN is verified: a pro advertises the custom ones to nearby devices. */
   advertise: string[];
+  /** Our account in presence announcements: 4-byte hash of its ID and when this phone signed in. */
+  account?: { tag: string; issuedAt: number } | null;
 }
 
 /** A pro channel heard over BLE. `tags` holds its PIN tag(s); 0 = no PIN. The PIN itself is never sent. */
@@ -102,6 +104,8 @@ export interface BridgeDeps {
   /** We need a WAN proxy but hold no session the server accepts. */
   onProxyAuthNeeded(): void;
   onMeshSpeaker(channel: string, username: string): void;
+  /** Offline, and a later sign-in of our own account is nearby: this phone must give up Pro. */
+  onDuplicateAccount?(): void;
   onState(state: BridgeState): void;
   log(msg: string): void;
 }
@@ -291,6 +295,8 @@ export class WanBridge {
   onControl(msg: ControlMessage, sender: string) {
     const c = this.cfg;
     if (!c.tier || !sender) return;
+    // A second phone on our account has our name: it is no neighbour to bridge, only a duplicate to detect.
+    if (msg.type === 'STATUS' && this.checkDuplicate(msg, sender)) return;
     switch (msg.type) {
       case 'STATUS': {
         const name = bare(sender);
@@ -335,6 +341,16 @@ export class WanBridge {
     }
   }
 
+  /** True if the STATUS comes from our own account or name. */
+  private checkDuplicate(msg: ControlMessage, sender: string): boolean {
+    const c = this.cfg;
+    const mine = c.account;
+    if (!mine || msg.a !== mine.tag) return sameName(bare(sender), c.username);
+    const bothOffline = !c.reachable && msg.wan !== true;
+    if (bothOffline && c.tier === 'pro' && msg.tier === 'pro' && Number(msg.i) > mine.issuedAt) this.deps.onDuplicateAccount?.();
+    return true;
+  }
+
   private isForMe(msg: ControlMessage) {
     const to = String(msg.to ?? '');
     return to !== '' && matchesWire(`P2P:${to}`, to, this.cfg.username);
@@ -351,6 +367,7 @@ export class WanBridge {
       needsWanProxy: need !== 'none',
       activeChannel: c.activeChannel,
       br: bridged.filter(isFreeChannel).map((b) => b[0].toUpperCase()).join(''),
+      ...(c.account ? { a: c.account.tag, i: c.account.issuedAt } : {}),
     };
     const sig = JSON.stringify(status);
     if (sig === this.statusSent && now - this.statusAt < STATUS_MS) return;

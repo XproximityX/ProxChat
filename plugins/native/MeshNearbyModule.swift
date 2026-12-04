@@ -1285,7 +1285,8 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
         emitRxSpeaker(sender, ch, decodeFramedAdpcm(Data(bytes[hdr..<bytes.count])))
       }
     }
-    if type == 0x03 && !fromSelf && bytes.count > hdr && hasListeners {
+    // Also from our own name: a second phone on this account must be detected. Our own echoes fail markSeen.
+    if type == 0x03 && bytes.count > hdr && hasListeners {
       let json = String(decoding: bytes[hdr..<bytes.count], as: UTF8.self)
       DispatchQueue.main.async { self.sendEvent(withName: "MeshControlMessage", body: ["sender": sender, "json": json]) }
     }

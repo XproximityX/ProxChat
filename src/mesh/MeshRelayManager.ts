@@ -1,7 +1,6 @@
 import { NativeEventEmitter, NativeModules, PermissionsAndroid, Platform } from 'react-native';
 import { API_BASE_URL } from '../config/serverEndpoints';
-import { AuthResult, authenticate } from '../services/account';
-import { parseTier } from '../types/session';
+import { AuthResult, authRequest, parseAuth } from '../services/account';
 import { ControlDecoder, ControlMessage, encodeControl } from './meshControl';
 
 const { MeshNearbyModule } = NativeModules;
@@ -93,19 +92,17 @@ export function subscribeControl(handler: (msg: ControlMessage, sender: string) 
 }
 
 const AUTH_RESEND_MS = 2500;
+/** Only these may travel through a neighbour. Register and recover return or carry a recovery key. */
+type MeshAuthOp = 'login' | 'refresh';
 
-/** Login or sign-up through any nearby device that can reach the server. */
-export async function requestAuthViaGateway(
-  username: string,
-  password: string,
-  options: { register?: boolean; timeoutMs?: number } = {},
-): Promise<AuthResult> {
+/** Sign-in or session renewal through any nearby device that can reach the server. */
+export async function requestAuthViaGateway(op: MeshAuthOp, body: object, timeoutMs = 12000): Promise<AuthResult> {
   if (!MeshNearbyModule?.sendControlMessage) {
     return { ok: false, status: 0, error: 'No mesh control channel available' };
   }
   return new Promise((resolve) => {
     const reqId = Math.random().toString(36).slice(2, 12);
-    const msg: ControlMessage = { type: 'AUTH_REQ', ...(options.register ? { register: true } : {}), reqId, username, password };
+    const msg: ControlMessage = { type: 'AUTH_REQ', reqId, op, body };
     const done = (result: AuthResult) => {
       clearTimeout(timeout);
       clearInterval(resend);
@@ -114,20 +111,12 @@ export async function requestAuthViaGateway(
     };
     const unsubscribe = subscribeControl((res) => {
       if (res.type !== 'AUTH_RES' || res.reqId !== reqId) return;
-      const ok = res.ok === true && typeof res.token === 'string';
+      const status = typeof res.status === 'number' ? res.status : res.ok === true ? 200 : 401;
       // Status 0: that gateway lost its own WAN. Another one, or the next try, may still succeed.
-      if (!ok && res.status === 0) return;
-      done({
-        ok,
-        status: typeof res.status === 'number' ? res.status : ok ? 200 : 401,
-        authToken: ok ? String(res.token) : undefined,
-        username: typeof res.username === 'string' ? res.username : username,
-        tier: parseTier(res.tier),
-        wanRemainingSec: typeof res.wanRemainingSec === 'number' ? res.wanRemainingSec : null,
-        error: typeof res.error === 'string' ? res.error : undefined,
-      });
+      if (res.ok !== true && status === 0) return;
+      done(parseAuth(status, res));
     });
-    const timeout = setTimeout(() => done({ ok: false, status: 0, error: 'Gateway auth timeout' }), options.timeoutMs ?? 12000);
+    const timeout = setTimeout(() => done({ ok: false, status: 0, error: 'Gateway auth timeout' }), timeoutMs);
     // Mesh control packets are not acknowledged; gateways answer a repeated reqId from memory.
     const resend = setInterval(() => sendControl(msg), AUTH_RESEND_MS);
     sendControl(msg);
@@ -138,12 +127,12 @@ export async function requestAuthViaGateway(
 export function startAuthGatewayProxy(): () => void {
   const answers = new Map<string, Promise<AuthResult>>();
   return subscribeControl(async (msg) => {
-    const { type, reqId, username, password } = msg;
-    if (type !== 'AUTH_REQ' || typeof reqId !== 'string' || typeof username !== 'string' || typeof password !== 'string') return;
-    if (!reqId || !username || !password) return;
+    const { type, reqId, op, body } = msg;
+    if (type !== 'AUTH_REQ' || typeof reqId !== 'string' || !reqId || typeof body !== 'object' || !body) return;
+    if (op !== 'login' && op !== 'refresh') return;
     let answer = answers.get(reqId);
     if (!answer) {
-      answer = authenticate(username, password, msg.register === true);
+      answer = authRequest(op, body);
       answers.set(reqId, answer);
       setTimeout(() => answers.delete(reqId), 60000);
     }
@@ -151,8 +140,8 @@ export function startAuthGatewayProxy(): () => void {
     if (r.status === 0) answers.delete(reqId);
     sendControl(
       r.ok
-        ? { type: 'AUTH_RES', reqId, ok: true, token: r.authToken, username: r.username, tier: r.tier, wanRemainingSec: r.wanRemainingSec }
-        : { type: 'AUTH_RES', reqId, ok: false, status: r.status, error: r.error },
+        ? { type: 'AUTH_RES', reqId, ok: true, token: r.authToken, username: r.username, tier: r.tier, wanRemainingSec: r.wanRemainingSec, lease: r.lease, deviceKey: r.deviceKey }
+        : { type: 'AUTH_RES', reqId, ok: false, status: r.status, code: r.code, error: r.error },
     );
   });
 }

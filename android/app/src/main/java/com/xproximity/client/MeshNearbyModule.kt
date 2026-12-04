@@ -618,7 +618,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 emitRxSpeaker(sender, ch, decodeFramedAdpcm(data, hdr, data.size - hdr))
             }
         }
-        if (type == 0x03.toByte() && !self && data.size > hdr) {
+        // Also from our own name: a second phone on this account must be detected. Our own echoes fail markSeen.
+        if (type == 0x03.toByte() && data.size > hdr) {
             val json = String(data, hdr, data.size - hdr, Charsets.UTF_8)
             val m = Arguments.createMap(); m.putString("sender", sender); m.putString("json", json)
             emit("MeshControlMessage", m)

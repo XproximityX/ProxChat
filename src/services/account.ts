@@ -1,39 +1,85 @@
-import { API_BASE_URL } from '../config/serverEndpoints';
-import { parseTier } from '../types/session';
+import { Platform } from 'react-native';
+import * as SecureStore from 'expo-secure-store';
+import { API_BASE_URL, PROXNODE_HOST } from '../config/serverEndpoints';
+import { Session, parseTier, utcDay } from '../types/session';
+import { Lease, LeaseState, checkClock, isLease, leaseTier } from './lease';
+
+const ACCOUNT_KEY = 'proxchat_account_v2';
+const DEVICE_KEY = 'proxchat_device_id_v1';
+/** Username + password store of older builds. */
+const LEGACY_KEY = 'voice_saved_credentials_v1';
+/** A renewal that changes nothing but its timestamps is written this seldom (the heartbeat renews every 1.5 s). */
+const RENEWAL_WRITE_MS = 60 * 60 * 1000;
+
+export type AuthOp = 'register' | 'login' | 'recover' | 'refresh';
 
 export interface AuthResult {
   ok: boolean;
   /** HTTP status, or 0 when the server could not be reached. */
   status: number;
+  /** Why a refresh was refused: 'device_limit' | 'account_removed' | 'sign_in'. */
+  code?: string;
   authToken?: string;
   username?: string;
   tier?: 'free' | 'pro';
   wanRemainingSec?: number | null;
+  lease?: Lease;
+  /** Renews the session without the PIN; useless once the PIN changes or the device is dropped. */
+  deviceKey?: string;
+  recoveryKey?: string;
   error?: string;
 }
 
-async function postAuth(path: string, username: string, password: string, timeoutMs: number): Promise<AuthResult> {
+export interface StoredAccount extends LeaseState {
+  username: string;
+  deviceKey: string;
+  /** An older account whose password, not a numeric PIN, unlocks it. */
+  textPin?: boolean;
+  /** Exit was tapped: ask for the PIN. */
+  locked: boolean;
+  /** Why the server dropped this device; only a new sign-in clears it. */
+  revoked?: string;
+  lastUnlockedDay: string;
+  wanRemainingSec?: number | null;
+  /** UTC day wanRemainingSec was valid for. */
+  wanDay?: string;
+}
+
+/** Server reply, or the same fields relayed by a gateway. */
+export function parseAuth(status: number, data: Record<string, unknown>): AuthResult {
+  const token = data.authToken ?? data.token;
+  if (status < 200 || status >= 300 || typeof token !== 'string' || !isLease(data.lease)) {
+    return {
+      ok: false,
+      status,
+      code: typeof data.code === 'string' ? data.code : undefined,
+      error: typeof data.error === 'string' ? data.error : 'Rejected by server',
+    };
+  }
+  return {
+    ok: true,
+    status,
+    authToken: token,
+    username: String(data.username ?? ''),
+    tier: parseTier(data.tier),
+    wanRemainingSec: typeof data.wanRemainingSec === 'number' ? data.wanRemainingSec : null,
+    lease: data.lease,
+    deviceKey: String(data.deviceKey ?? ''),
+    recoveryKey: typeof data.recoveryKey === 'string' ? data.recoveryKey : undefined,
+  };
+}
+
+export async function authRequest(op: AuthOp, body: object, timeoutMs = 6000): Promise<AuthResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(`${API_BASE_URL}${path}`, {
+    const res = await fetch(`${API_BASE_URL}/auth/${op}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify(body),
       signal: controller.signal,
     });
-    const data = await res.json();
-    if (!res.ok || !data.authToken) {
-      return { ok: false, status: res.status, error: data.error || 'Credentials rejected by server' };
-    }
-    return {
-      ok: true,
-      status: res.status,
-      authToken: data.authToken,
-      username: data.username || username,
-      tier: parseTier(data.tier),
-      wanRemainingSec: typeof data.wanRemainingSec === 'number' ? data.wanRemainingSec : null,
-    };
+    return parseAuth(res.status, await res.json());
   } catch {
     return { ok: false, status: 0, error: 'Server unreachable' };
   } finally {
@@ -41,20 +87,125 @@ async function postAuth(path: string, username: string, password: string, timeou
   }
 }
 
-/**
- * Login or sign-up. "Already taken" falls back to a login: after a lost reply, or when two gateways proxied the
- * same sign-up, the account is ours and the password proves it.
- */
-export async function authenticate(
-  username: string,
-  password: string,
-  register = false,
-  timeoutMs = 6000,
-): Promise<AuthResult> {
-  const result = await postAuth(register ? '/register' : '/login', username, password, timeoutMs);
-  if (register && result.status === 409) {
-    const login = await postAuth('/login', username, password, timeoutMs);
-    if (login.ok) return login;
+export async function getDevice(): Promise<{ deviceId: string; deviceLabel: string }> {
+  let deviceId = await SecureStore.getItemAsync(DEVICE_KEY).catch(() => null);
+  if (!deviceId) {
+    // Only has to be unique: the server's deviceKey is what authenticates.
+    deviceId = `d-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    await SecureStore.setItemAsync(DEVICE_KEY, deviceId);
   }
-  return result;
+  const model = (Platform.constants as { Model?: string }).Model;
+  return { deviceId, deviceLabel: `${Platform.OS} ${model ?? ''}`.trim() };
+}
+
+/** Last value read or written: the heartbeat must not hit the keychain every 1.5 s. */
+let cached: StoredAccount | null = null;
+
+export async function readAccount(): Promise<StoredAccount | null> {
+  if (cached) return cached;
+  try {
+    const raw = await SecureStore.getItemAsync(ACCOUNT_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    cached = parsed && isLease(parsed.lease) ? parsed : null;
+    return cached;
+  } catch {
+    return null;
+  }
+}
+
+/** Updates run one at a time, so a renewal and a lock cannot overwrite each other. */
+let queue: Promise<unknown> = Promise.resolve();
+function serial<T>(task: () => Promise<T>): Promise<T> {
+  const next = queue.then(task, task);
+  queue = next.catch(() => {});
+  return next;
+}
+
+const write = (account: StoredAccount) => {
+  cached = account;
+  return SecureStore.setItemAsync(ACCOUNT_KEY, JSON.stringify(account)).catch(() => {});
+};
+
+export const updateAccount = (change: (a: StoredAccount) => StoredAccount) =>
+  serial(async () => {
+    const current = await readAccount();
+    if (!current) return null;
+    const next = change(current);
+    if (next !== current) await write(next);
+    return next;
+  });
+
+/** Stores a successful sign-in. */
+export const saveSignIn = (result: AuthResult) =>
+  serial(async () => {
+    const lease = result.lease!;
+    const account: StoredAccount = {
+      username: result.username || lease.callsign || lease.accountId,
+      deviceKey: result.deviceKey ?? '',
+      lease,
+      clockHigh: Date.now(),
+      locked: false,
+      lastUnlockedDay: utcDay(),
+      wanRemainingSec: result.wanRemainingSec ?? null,
+      wanDay: utcDay(),
+    };
+    await write(account);
+    await SecureStore.deleteItemAsync(LEGACY_KEY).catch(() => {}); // held a plain password
+    return account;
+  });
+
+const essence = (l: Lease) => JSON.stringify([l.tier, l.planType, l.pinHash, l.allowedDeviceIds, l.issuedAt]);
+
+/** A lease from the server: it also lifts a clock or duplicate step-down. Returns the tier it grants. */
+export async function renewLease(lease: Lease): Promise<'free' | 'pro'> {
+  const state: LeaseState = { lease, clockHigh: Date.now(), clockBad: false, demoted: false };
+  await updateAccount((a) => {
+    if (a.lease.accountId !== lease.accountId) return a;
+    const same = !a.clockBad && !a.demoted && essence(a.lease) === essence(lease) &&
+      lease.renewedAt - a.lease.renewedAt < RENEWAL_WRITE_MS;
+    return same ? a : { ...a, ...state };
+  });
+  return leaseTier(state);
+}
+
+/** Advances the clock high-water mark and returns the account as it stands now. */
+export const touchClock = () =>
+  updateAccount((a) => {
+    const next = checkClock(a);
+    return next.clockBad !== Boolean(a.clockBad) || next.clockHigh - a.clockHigh > 5 * 60 * 1000 ? next : a;
+  });
+
+export const refreshBody = async (account: StoredAccount) => ({
+  ...(await getDevice()),
+  accountId: account.lease.accountId,
+  deviceKey: account.deviceKey,
+});
+
+export const forgetAccount = () =>
+  serial(async () => {
+    cached = null;
+    await SecureStore.deleteItemAsync(ACCOUNT_KEY).catch(() => {});
+    await SecureStore.deleteItemAsync(LEGACY_KEY).catch(() => {});
+  });
+
+/** Username of an older build's saved login, to prefill the sign-in form. */
+export async function legacyUsername(): Promise<string> {
+  try {
+    return String(JSON.parse((await SecureStore.getItemAsync(LEGACY_KEY)) ?? '{}').username ?? '');
+  } catch {
+    return '';
+  }
+}
+
+/** A session from the stored lease, without the network; HomeScreen gets a server token afterwards. */
+export function sessionFrom(account: StoredAccount): Session {
+  return {
+    serverIp: PROXNODE_HOST,
+    username: account.username,
+    authToken: 'offline-authenticated',
+    tier: leaseTier(checkClock(account)),
+    wanRemainingSec: account.wanDay === utcDay() ? account.wanRemainingSec ?? null : null,
+    accountId: account.lease.accountId,
+    issuedAt: account.lease.issuedAt,
+  };
 }

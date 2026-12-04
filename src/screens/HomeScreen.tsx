@@ -1,7 +1,6 @@
 import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import * as SecureStore from 'expo-secure-store';
 import { Alert, Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, Modal, FlatList, Platform, Share, StatusBar } from 'react-native';
 import { meshLogger, LogEntry } from '../mesh/meshDebugLogger';
 import { meshAudioDiag, MeshAudioDiag, formatAudioDiag } from '../mesh/meshAudioDiag';
@@ -17,22 +16,18 @@ import { MiniHudView } from '../components/MiniHudView';
 import { initLockScreenComms, syncLockScreenNotification, LockActionId } from '../services/lockScreenNotification';
 import { API_BASE_URL } from '../config/serverEndpoints';
 import { mergeParticipants } from '../utils/participants';
-import { authenticate } from '../services/account';
+import { authRequest, AuthResult, readAccount, refreshBody, renewLease, touchClock, updateAccount } from '../services/account';
+import { isLease, leaseTier } from '../services/lease';
+import { accountTag } from '../mesh/pinTag';
 import { requestAuthViaGateway } from '../mesh/MeshRelayManager';
 import { useWanBridge } from '../mesh/useWanBridge';
 import { useWanQuota } from '../hooks/useWanQuota';
 import { LOCAL_TOKENS, FREE_CHANNELS, MAX_CUSTOM_CHANNELS, MAX_FREE_PER_CHANNEL, Session, isFreeChannel, utcDay } from '../types/session';
 
-const CREDS_STORE_KEY = 'voice_saved_credentials_v1';
-const readCreds = async () => {
-  const raw = await SecureStore.getItemAsync(CREDS_STORE_KEY).catch(() => null);
-  return raw ? JSON.parse(raw) : null;
-};
-const updateCreds = async (changes: object) => {
-  try {
-    const creds = await readCreds();
-    if (creds) await SecureStore.setItemAsync(CREDS_STORE_KEY, JSON.stringify({ ...creds, ...changes }));
-  } catch {}
+const LOGOUT_NOTICES: Record<string, string> = {
+  device_limit: 'Logged out: device limit reached',
+  account_removed: 'Logged out: this account no longer exists',
+  sign_in: 'Logged out: your PIN was changed. Sign in again.',
 };
 
 interface ServerRoom {
@@ -49,6 +44,9 @@ const SERVER_ROSTER_TTL_MS = 10000;
 
 export const HomeScreen: React.FC = () => {
   const [session, setSession] = useState<Session | null>(null);
+  /** Why the server logged us out, shown on the PIN screen. */
+  const [notice, setNotice] = useState('');
+  const forceLogoutRef = useRef<(code: string) => void>(() => {});
   const [channelCode, setChannelCode] = useState('');
   const [channelPin, setChannelPin] = useState('');
   const [noiseCancellation, setNoiseCancellation] = useState(true);
@@ -87,11 +85,31 @@ export const HomeScreen: React.FC = () => {
   }, [pinFocusRequest]);
   const tier = session?.tier ?? 'relay';
   const isPro = tier === 'pro';
-  /** The server changed this account's tier (heartbeat or room poll). */
+  /** The tier changed: server heartbeat, lease expiry or a duplicate nearby. */
   const applyTier = useCallback((newTier: 'free' | 'pro', wanRemainingSec: number | null) => {
     setSession((s) => (s && s.tier !== 'relay' && s.tier !== newTier ? { ...s, tier: newTier, wanRemainingSec } : s));
-    updateCreds({ tier: newTier, wanRemainingSec, wanDay: utcDay() });
+    updateAccount((a) => ({ ...a, wanRemainingSec, wanDay: utcDay() }));
   }, []);
+  /** A server session from a refresh, direct or through a gateway: adopt its token and lease. */
+  const adoptRefresh = useCallback(async (r: AuthResult) => {
+    if (r.ok && r.authToken && r.lease) {
+      const tier = await renewLease(r.lease);
+      const { authToken, lease, wanRemainingSec = null } = r;
+      setSession((s) => (s && s.tier !== 'relay' ? { ...s, authToken, tier, wanRemainingSec, issuedAt: lease.issuedAt } : s));
+    } else if (r.status === 401 && r.code) {
+      forceLogoutRef.current(r.code);
+    }
+  }, []);
+  // Offline the lease still runs out, and a clock set back still counts.
+  const proSession = session?.tier === 'pro';
+  useEffect(() => {
+    if (!proSession) return;
+    const timer = setInterval(async () => {
+      const account = await touchClock();
+      if (account && leaseTier(account) === 'free') applyTier('free', null);
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [proSession, applyTier]);
   // fetchServerRooms logs back in with the saved credentials for this marker token.
   const handleAuthExpired = () => setSession((s) => (s && s.tier !== 'relay' ? { ...s, authToken: 'offline-authenticated' } : s));
   const [showDiagnostics, setShowDiagnostics] = useState(false);
@@ -171,24 +189,27 @@ export const HomeScreen: React.FC = () => {
       wanLeft,
       pins: Object.fromEntries(channels.map((c) => [c.name, getPin(c.name)])),
       advertise: channels.map((c) => c.name).filter(isVerified),
+      account: session?.accountId && session.issuedAt
+        ? { tag: accountTag(session.accountId), issuedAt: session.issuedAt }
+        : null,
     },
     {
       getRoom,
       getPin,
       onMeshSpeaker: markMeshSpeaker,
       connectDirect: () => { reconnectNow(); },
-      // Started offline from cached credentials: get a real session through a nearby device, then ask again.
+      onDuplicateAccount: () => {
+        updateAccount((a) => (a.demoted ? a : { ...a, demoted: true }));
+        applyTier('free', null);
+      },
+      // Started offline from the stored lease: get a real session through a nearby device, then ask again.
       onProxyAuthNeeded: async () => {
         if (proxyAuthBusyRef.current) return;
         proxyAuthBusyRef.current = true;
         try {
-          const creds = await readCreds();
-          if (!creds?.password) return;
-          const r = await requestAuthViaGateway(creds.username, creds.password);
-          const { ok, authToken, tier: newTier } = r;
-          if (ok && authToken && newTier) {
-            setSession((s) => (s && s.tier !== 'relay' ? { ...s, authToken, tier: newTier } : s));
-          }
+          const account = await readAccount();
+          if (!account || account.revoked) return;
+          await adoptRefresh(await requestAuthViaGateway('refresh', await refreshBody(account)));
         } catch {
         } finally {
           proxyAuthBusyRef.current = false;
@@ -295,6 +316,22 @@ export const HomeScreen: React.FC = () => {
     });
   }, [channels, speakingUsers, audioRoute]);
 
+  const loggingOutRef = useRef(false);
+  forceLogoutRef.current = async (code: string) => {
+    if (loggingOutRef.current) return;
+    loggingOutRef.current = true;
+    try {
+      await updateAccount((a) => ({ ...a, locked: true, revoked: code }));
+      setNotice(LOGOUT_NOTICES[code] ?? LOGOUT_NOTICES.sign_in);
+      for (const ch of channels) await leaveChannel(ch.name);
+      setIsMiniMode(false);
+      setServerRooms([]);
+      setSession(null);
+    } finally {
+      loggingOutRef.current = false;
+    }
+  };
+
   const fetchServerRooms = useCallback(async () => {
     if (!session?.serverIp || isFetchingRef.current || session?.authToken === 'relay-only') return;
     isFetchingRef.current = true;
@@ -312,6 +349,10 @@ export const HomeScreen: React.FC = () => {
         signal: controller.signal,
       });
       const data = await res.json();
+      if (res.ok && sentToken && data.loggedOut) {
+        forceLogoutRef.current(String(data.loggedOut));
+        return;
+      }
       if (res.ok && Array.isArray(data.rooms)) {
         const mapped = data.rooms.map((r: { name?: string; numParticipants?: number; participants?: unknown; hasPin?: boolean; freeCount?: number }): ServerRoom => ({
           name: String(r.name ?? ''),
@@ -322,25 +363,18 @@ export const HomeScreen: React.FC = () => {
         }));
         setServerRooms((prev) => (JSON.stringify(prev) === JSON.stringify(mapped) ? prev : mapped));
         setRosterFresh(true);
-        if (sentToken && (data.tier === 'free' || data.tier === 'pro') && data.tier !== session.tier) {
-          applyTier(data.tier, typeof data.wanRemainingSec === 'number' ? data.wanRemainingSec : null);
+        if (sentToken && (data.tier === 'free' || data.tier === 'pro')) {
+          const granted = isLease(data.lease) ? await renewLease(data.lease) : data.tier;
+          if (granted !== session.tier) {
+            applyTier(granted, typeof data.wanRemainingSec === 'number' ? data.wanRemainingSec : null);
+          }
         }
         if (rosterTimerRef.current) clearTimeout(rosterTimerRef.current);
         rosterTimerRef.current = setTimeout(() => setRosterFresh(false), SERVER_ROSTER_TTL_MS);
         await AsyncStorage.setItem('voice_cached_rooms_v1', JSON.stringify(mapped)).catch(() => {});
         if (session.authToken === 'offline-authenticated') {
-          const creds = await readCreds();
-          if (creds) {
-            const r = await authenticate(creds.username, creds.password);
-            if (r.ok && r.authToken) {
-              const { authToken, tier: newTier = 'pro', wanRemainingSec = null } = r;
-              setSession({ serverIp: session.serverIp, username: r.username || session.username, authToken, tier: newTier, wanRemainingSec });
-              await updateCreds({ tier: newTier, wanRemainingSec, wanDay: utcDay() });
-            } else if (r.status === 401 || r.status === 403) {
-              await updateCreds({ authenticated: false });
-              setSession(null);
-            }
-          }
+          const account = await readAccount();
+          if (account) await adoptRefresh(await authRequest('refresh', await refreshBody(account)));
         }
       }
     } catch {
@@ -348,7 +382,7 @@ export const HomeScreen: React.FC = () => {
       clearTimeout(timeout);
       isFetchingRef.current = false;
     }
-  }, [session?.serverIp, session?.username, session?.authToken, session?.tier, applyTier]);
+  }, [session?.serverIp, session?.username, session?.authToken, session?.tier, applyTier, adoptRefresh]);
 
   useEffect(() => {
     if (!session?.serverIp) return;
@@ -388,7 +422,12 @@ export const HomeScreen: React.FC = () => {
   };
 
   if (!session) {
-    return <LoginScreen onLoginSuccess={setSession} />;
+    return (
+      <LoginScreen
+        notice={notice}
+        onLoginSuccess={(next) => { setNotice(''); setSession(next); }}
+      />
+    );
   }
 
   if (isMiniMode) {
@@ -480,7 +519,7 @@ export const HomeScreen: React.FC = () => {
     for (const ch of channels) {
       await leaveChannel(ch.name);
     }
-    await updateCreds({ authenticated: false });
+    await updateAccount((a) => ({ ...a, locked: true }));
     setServerRooms([]);
     setSession(null);
   };

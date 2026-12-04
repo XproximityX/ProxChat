@@ -38,7 +38,7 @@ async function openProxy(token: string, channel: string, pin: string, on: ProxyH
   return { room, username: data.username ?? '' };
 }
 
-type HookDeps = Pick<BridgeDeps, 'getRoom' | 'getPin' | 'onProxyAuthNeeded' | 'onMeshSpeaker' | 'connectDirect'>;
+type HookDeps = Pick<BridgeDeps, 'getRoom' | 'getPin' | 'onProxyAuthNeeded' | 'onMeshSpeaker' | 'connectDirect' | 'onDuplicateAccount'>;
 
 export function useWanBridge(config: BridgeConfig, hookDeps: HookDeps) {
   const [state, setState] = useState<BridgeState>({ proBridgeHere: false, carrier: null, carrying: [], nearby: [] });
@@ -67,6 +67,7 @@ export function useWanBridge(config: BridgeConfig, hookDeps: HookDeps) {
       openProxy,
       onProxyAuthNeeded: () => depsRef.current.onProxyAuthNeeded(),
       onMeshSpeaker: (channel, username) => depsRef.current.onMeshSpeaker(channel, username),
+      onDuplicateAccount: () => depsRef.current.onDuplicateAccount?.(),
       onState: setState,
       log: (msg) => meshLogger.info('WanBridge', msg),
     });

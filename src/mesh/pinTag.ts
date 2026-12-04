@@ -11,10 +11,17 @@
 export function pinTag(channel: string, pin: string): number {
   const p = pin.trim();
   if (!p) return 0;
-  const bytes = utf8(`${channel.trim().toLowerCase()}:${p}`);
-  let h = 0x811c9dc5;
-  for (const b of bytes) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+  const h = fnv1a(`${channel.trim().toLowerCase()}:${p}`);
   return h === 0 ? 1 : h;
+}
+
+/** 4-byte account hash carried in presence announcements, as 8 hex digits. */
+export const accountTag = (accountId: string) => fnv1a(accountId.trim().toUpperCase()).toString(16).padStart(8, '0');
+
+function fnv1a(text: string): number {
+  let h = 0x811c9dc5;
+  for (const b of utf8(text)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+  return h;
 }
 
 /** "channel|tag" entries (8 hex digits) for MeshNearbyModule.setMeshPins; channels without a PIN are left out. */
