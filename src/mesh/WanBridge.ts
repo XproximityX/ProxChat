@@ -54,6 +54,14 @@ export interface BridgeConfig {
   wanLeft: boolean;
   /** PIN typed for each channel we are in ('' = none); its tag gates BLE voice of that channel. */
   pins: Record<string, string>;
+  /** Channels we are in whose PIN is verified: a pro advertises the custom ones to nearby devices. */
+  advertise: string[];
+}
+
+/** A pro channel heard over BLE. `tags` holds its PIN tag(s); 0 = no PIN. The PIN itself is never sent. */
+export interface NearbyChannel {
+  name: string;
+  tags: number[];
 }
 
 export interface BridgeState {
@@ -63,6 +71,7 @@ export interface BridgeState {
   carrier: string | null;
   /** Pro users whose channel this phone carries. */
   carrying: string[];
+  nearby: NearbyChannel[];
 }
 
 export interface ProxyHandlers {
@@ -158,12 +167,15 @@ const talkerOf = (data: string): string => {
 export class WanBridge {
   private cfg: BridgeConfig = {
     username: '', tier: null, authToken: '', channels: [], activeChannel: '', micChannels: [],
-    reachable: false, meshOn: false, isGateway: false, peers: [], wanLeft: true, pins: {},
+    reachable: false, meshOn: false, isGateway: false, peers: [], wanLeft: true, pins: {}, advertise: [],
   };
   /** Set while WAN is back and we wait for our own room before letting the proxy go. */
   private handoff: { since: number; askedAt: number } | null = null;
   private pinsSig = '';
   private statuses = new Map<string, PeerStatus>();
+  /** CHAN beacons heard, one per channel and tag. */
+  private beacons = new Map<string, { name: string; tag: number; at: number }>();
+  private beaconSent = new Map<string, number>();
   private wanters = new Map<string, Map<string, number>>();
   private wantSent = new Map<string, number>();
   private proxies = new Map<string, Proxy>();
@@ -201,22 +213,26 @@ export class WanBridge {
     const now = this.now();
     const c = this.cfg;
     for (const [key, s] of this.statuses) if (now - s.at >= PEER_TTL_MS) this.statuses.delete(key);
+    for (const [key, b] of this.beacons) if (now - b.at >= PEER_TTL_MS) this.beacons.delete(key);
     for (const list of this.wanters.values()) for (const [id, until] of list) if (now >= until) list.delete(id);
 
     if (!c.tier || !c.meshOn) {
       this.statuses.clear();
+      this.beacons.clear();
+      this.beaconSent.clear();
       this.request = null;
       this.handoff = null;
       for (const key of Array.from(this.proxies.keys())) this.closeProxy(key, 'mesh off', false);
       this.pushPins();
       this.pushNative(false, [], false, false, false);
-      this.pushState({ proBridgeHere: false, carrier: null, carrying: [] });
+      this.pushState({ proBridgeHere: false, carrier: null, carrying: [], nearby: [] });
       return;
     }
 
     const bridged = this.bridgedChannels();
     const need = this.proxyNeed();
     this.sendStatus(now, need, bridged);
+    this.sendBeacons(now);
     this.manageRequest(now, need);
     this.checkProxies(now);
     this.pushPins();
@@ -241,7 +257,33 @@ export class WanBridge {
         ),
       carrier: this.request?.on ? this.request.carrier : null,
       carrying: Array.from(this.proxies.values()).filter((p) => p.room).map((p) => p.t2),
+      nearby: this.nearbyChannels(),
     });
+  }
+
+  private nearbyChannels(): NearbyChannel[] {
+    const out = new Map<string, NearbyChannel>();
+    for (const b of this.beacons.values()) {
+      const entry = out.get(norm(b.name)) ?? { name: b.name, tags: [] };
+      entry.tags.push(b.tag);
+      out.set(norm(b.name), entry);
+    }
+    // Stable order, so an unchanged neighbourhood does not re-render the screen.
+    for (const entry of out.values()) entry.tags.sort((a, b) => a - b);
+    return Array.from(out.values()).sort((a, b) => (norm(a.name) < norm(b.name) ? -1 : 1));
+  }
+
+  private sendBeacons(now: number) {
+    const c = this.cfg;
+    if (c.tier !== 'pro') return;
+    for (const name of c.advertise) {
+      if (isFreeChannel(name)) continue;
+      const tag = pinTag(name, this.deps.getPin(name));
+      const key = `${norm(name)}|${tag}`;
+      if (now - (this.beaconSent.get(key) ?? 0) < STATUS_MS) continue;
+      this.beaconSent.set(key, now);
+      this.deps.send({ type: 'CHAN', n: name, t: tag });
+    }
   }
 
   // ───────────── Mesh control messages ─────────────
@@ -263,6 +305,13 @@ export class WanBridge {
           bridges: FREE_CHANNELS.filter((f) => br.includes(f[0])),
           at: this.now(),
         });
+        break;
+      }
+      case 'CHAN': {
+        const name = String(msg.n ?? '').trim();
+        const tag = Number(msg.t);
+        if (!name || isFreeChannel(name) || !Number.isInteger(tag) || tag < 0 || tag > 0xffffffff) break;
+        this.beacons.set(`${norm(name)}|${tag}`, { name, tag, at: this.now() });
         break;
       }
       case 'PROXY_WAN_REQ':

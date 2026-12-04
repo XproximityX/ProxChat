@@ -5,7 +5,7 @@ import * as SecureStore from 'expo-secure-store';
 import { Alert, Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, Modal, FlatList, Platform, Share, StatusBar } from 'react-native';
 import { meshLogger, LogEntry } from '../mesh/meshDebugLogger';
 import { meshAudioDiag, MeshAudioDiag, formatAudioDiag } from '../mesh/meshAudioDiag';
-import { useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
+import { ChannelInfo, useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
 import { VadControls } from '../components/VadControls';
 import { ChannelCard } from '../components/ChannelCard';
 import { LoginScreen } from './LoginScreen';
@@ -64,6 +64,14 @@ export const HomeScreen: React.FC = () => {
   const meshDataRef = useRef<((channel: string, payload: Uint8Array, topic?: string, identity?: string) => void) | undefined>(undefined);
   // A free account uses WAN only while a pro gateway shares it and today's minutes last.
   const [freeWan, setFreeWan] = useState(false);
+  const [wanLeft, setWanLeft] = useState(true);
+  // Pro channels a free account chose to enter on its minutes (lower-cased), and where it goes back to.
+  const guestRef = useRef(new Set<string>());
+  const freeHomeRef = useRef(FREE_CHANNELS[0]);
+  const lookupRef = useRef<(name: string) => ChannelInfo | null>(() => null);
+  /** PIN-protected channel waiting for its PIN. */
+  const [pinPrompt, setPinPrompt] = useState<string | null>(null);
+  const [promptPin, setPromptPin] = useState('');
   const tier = session?.tier ?? 'relay';
   const isPro = tier === 'pro';
   // fetchServerRooms logs back in with the saved credentials for this marker token.
@@ -96,6 +104,7 @@ export const HomeScreen: React.FC = () => {
     toggleAudioRoute,
     getRoom,
     getPin,
+    isVerified,
     markMeshSpeaker,
     reconnectNow,
   } = useMultiChannelLiveKit({
@@ -105,6 +114,8 @@ export const HomeScreen: React.FC = () => {
       authToken: session?.authToken ?? '',
       tier,
       wanAllowed: isPro || (tier === 'free' && freeWan),
+      wanLeft,
+      lookupChannel: (name) => lookupRef.current(name),
       vadThreshold,
       noiseCancellation,
       onRoomConnectionChange: () => forceReachCheckRef.current?.(),
@@ -128,8 +139,7 @@ export const HomeScreen: React.FC = () => {
   forceReachCheckRef.current = forceReachabilityCheck;
 
   const proxyAuthBusyRef = useRef(false);
-  const [wanLeft, setWanLeft] = useState(true);
-  const { proBridgeHere, carrier, carrying, onRoomData, freeDevicesOn } = useWanBridge(
+  const { proBridgeHere, carrier, carrying, nearby, onRoomData, freeDevicesOn } = useWanBridge(
     {
       username: session?.username ?? '',
       tier: session ? tier : null,
@@ -143,6 +153,7 @@ export const HomeScreen: React.FC = () => {
       peers: meshState.peers,
       wanLeft,
       pins: Object.fromEntries(channels.map((c) => [c.name, getPin(c.name)])),
+      advertise: channels.map((c) => c.name).filter(isVerified),
     },
     {
       getRoom,
@@ -169,11 +180,27 @@ export const HomeScreen: React.FC = () => {
     }
   );
   meshDataRef.current = onRoomData;
+  useEffect(() => {
+    lookupRef.current = (name) => {
+      const key = name.trim().toLowerCase();
+      const listed = serverRooms.find((r) => r.name.toLowerCase() === key);
+      const heard = nearby.find((n) => n.name.toLowerCase() === key);
+      if (!listed && !heard) return null;
+      return {
+        name: listed?.name ?? heard?.name ?? name,
+        listed: Boolean(listed),
+        listedHasPin: listed?.hasPin ?? false,
+        tags: heard?.tags ?? [],
+      };
+    };
+  }, [serverRooms, nearby]);
+  const guestChannel = tier === 'free' ? channels.find((c) => !isFreeChannel(c.name))?.name : undefined;
 
   const wanRemaining = useWanQuota(
     session,
     proBridgeHere,
     tier === 'free' && channels.some((c) => getRoom(c.name)?.state === 'connected'),
+    guestChannel !== undefined,
     (newTier) => {
       setSession((s) => (s && s.tier !== 'relay' ? { ...s, tier: newTier } : s));
       updateCreds({ tier: newTier });
@@ -186,12 +213,29 @@ export const HomeScreen: React.FC = () => {
     setFreeWan(proBridgeHere && hasWanLeft);
   }, [proBridgeHere, hasWanLeft]);
 
-  // The server changed this account to Free: keep at most one of Alpha and Bravo.
+  // The server changed this account to Free: keep one channel, Alpha, Bravo or one entered as a guest.
   useEffect(() => {
     if (tier !== 'free') return;
-    const keep = channels.find((c) => isFreeChannel(c.name))?.name;
+    const keep = channels.find((c) => isFreeChannel(c.name) || guestRef.current.has(c.name.toLowerCase()))?.name;
     for (const c of channels) if (c.name !== keep) leaveChannel(c.name);
+    if (keep && isFreeChannel(keep)) freeHomeRef.current = keep;
   }, [tier, channels, leaveChannel]);
+
+  // Minutes used up on a pro channel: back to Alpha or Bravo, which stay free.
+  const evictingRef = useRef(false);
+  useEffect(() => {
+    if (wanRemaining !== 0 || !guestChannel || evictingRef.current) return;
+    evictingRef.current = true;
+    (async () => {
+      try {
+        await leaveChannel(guestChannel);
+        await joinChannel(freeHomeRef.current, 'join', '');
+        Alert.alert('Channel Notice', `Your 30 free WAN minutes are used up. Moved from ${guestChannel} to ${freeHomeRef.current}.`);
+      } finally {
+        evictingRef.current = false;
+      }
+    })();
+  }, [wanRemaining, guestChannel, joinChannel, leaveChannel]);
 
   const gwAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'gateway' && meshState.peers.length > 0;
   const p2pAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'offline_p2p' && meshState.peers.length > 0;
@@ -342,11 +386,17 @@ export const HomeScreen: React.FC = () => {
   }
   const canSubmit = channelCode.trim().length > 0;
   const showForm = isPro && (isFormExpanded || channels.length === 0);
-  // Alpha and Bravo are always offered, also offline; they are all a relay or free account sees.
+  // Alpha and Bravo are always offered, also offline. Pro channels heard over BLE are offered to free accounts
+  // too; pro accounts also see the whole server list. A relay only gets Alpha and Bravo.
+  const listedRooms = isPro ? serverRooms.filter((r) => !isFreeChannel(r.name)) : [];
+  const nearbyRooms: ServerRoom[] = (tier === 'relay' ? [] : nearby)
+    .filter((n) => !listedRooms.some((r) => r.name.toLowerCase() === n.name.toLowerCase()))
+    .map((n) => ({ name: n.name, numParticipants: 0, participants: [], hasPin: n.tags.some((t) => t !== 0) }));
   const visibleRooms: ServerRoom[] = [
     ...FREE_CHANNELS.map((name) => serverRooms.find((r) => r.name.toLowerCase() === name.toLowerCase())
       ?? { name, numParticipants: 0, participants: [], hasPin: false }),
-    ...(isPro ? serverRooms.filter((r) => !isFreeChannel(r.name)) : []),
+    ...listedRooms,
+    ...nearbyRooms,
   ];
   const freeCountOn = (room: ServerRoom) =>
     Math.max(freeDevicesOn(room.name).length, rosterFresh ? room.freeCount ?? 0 : 0);
@@ -359,29 +409,40 @@ export const HomeScreen: React.FC = () => {
       Alert.alert('Channel Notice', 'The PIN must be 4 digits, or leave it empty.');
       return;
     }
-    const ok = await joinChannel(targetCode, mode, targetPin);
-    if (ok) {
+    const name = targetCode.trim();
+    if (tier === 'free' && !isFreeChannel(name)) guestRef.current.add(name.toLowerCase());
+    const result = await joinChannel(name, mode, targetPin);
+    if (result === 'joined') {
       setChannelCode('');
       setChannelPin('');
+      setPinPrompt(null);
+      setPromptPin('');
       setIsFormExpanded(false);
       await fetchServerRooms();
+    } else if (result === 'missing') {
+      // Join never creates: that takes a second, explicit tap.
+      Alert.alert(
+        'Channel not found',
+        isPro ? `"${name}" does not exist. Create it?` : `"${name}" does not exist.`,
+        isPro
+          ? [{ text: 'Cancel', style: 'cancel' }, { text: 'Create Channel', onPress: () => { handleAction('create', name, targetPin); } }]
+          : undefined,
+      );
     }
   };
 
   const handleSelectServerRoom = async (room: ServerRoom) => {
     if (joinedNames.has(room.name.toLowerCase())) return;
-    if (!isPro) {
-      if (tier === 'free' && freeCountOn(room) >= MAX_FREE_PER_CHANNEL) {
-        Alert.alert('Channel Notice', `${room.name} already has ${MAX_FREE_PER_CHANNEL} Free devices.`);
-        return;
-      }
-      for (const ch of channels) await leaveChannel(ch.name); // one channel at a time: tapping the other one switches
+    if (tier === 'free' && freeCountOn(room) >= MAX_FREE_PER_CHANNEL) {
+      Alert.alert('Channel Notice', `${room.name} already has ${MAX_FREE_PER_CHANNEL} Free devices.`);
+      return;
     }
-    if (room.hasPin) {
-      setChannelCode(room.name);
-      setChannelPin('');
-      setIsFormExpanded(true);
+    const heard = nearby.find((n) => n.name.toLowerCase() === room.name.toLowerCase());
+    if (room.hasPin || heard?.tags.some((t) => t !== 0)) {
+      setPinPrompt(room.name);
+      setPromptPin('');
     } else {
+      setPinPrompt(null);
       await handleAction('join', room.name, '');
     }
   };
@@ -527,7 +588,9 @@ export const HomeScreen: React.FC = () => {
             <View style={{ backgroundColor: '#000000', borderWidth: 1, borderColor: wanRemaining > 0 ? '#3B82F6' : '#F59E0B', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 7 }}>
               <Text numberOfLines={1} style={{ color: wanRemaining > 0 ? '#93C5FD' : '#FCD34D', fontSize: 12, fontWeight: '700' }}>
                 {wanRemaining > 0
-                  ? `WAN: ${Math.ceil(wanRemaining / 60)}m left${proBridgeHere ? ' — shared by Pro gateway' : ' — BLE until a Pro gateway joins'}`
+                  ? guestChannel
+                  ? `WAN: ${Math.ceil(wanRemaining / 60)}m left — in use on ${guestChannel}`
+                  : `WAN: ${Math.ceil(wanRemaining / 60)}m left${proBridgeHere ? ' — shared by Pro gateway' : ' — BLE until a Pro gateway joins'}`
                   : 'WAN: 0m left — BLE Only'}
               </Text>
             </View>
@@ -697,6 +760,36 @@ export const HomeScreen: React.FC = () => {
             })}
           </View>
 
+          {pinPrompt !== null && !joinedNames.has(pinPrompt.toLowerCase()) && (
+            <View style={{ backgroundColor: '#000000', borderWidth: 1, borderColor: '#F59E0B', borderRadius: 10, padding: 12, gap: 10 }}>
+              <Text numberOfLines={1} style={{ color: '#FCD34D', fontSize: 13, fontWeight: '700' }}>
+                PIN for {pinPrompt}
+              </Text>
+              <View style={{ flexDirection: 'row', gap: 10 }}>
+                <TextInput
+                  style={{ flex: 1, backgroundColor: '#000000', color: '#FFFFFF', paddingHorizontal: 14, paddingVertical: 11, borderRadius: 10, borderWidth: 1, borderColor: '#2A303E', fontSize: 15 }}
+                  placeholder="PIN (4)"
+                  placeholderTextColor="#6B7280"
+                  keyboardType="number-pad"
+                  secureTextEntry
+                  autoFocus
+                  value={promptPin}
+                  onChangeText={setPromptPin}
+                />
+                <TouchableOpacity
+                  disabled={!promptPin.trim()}
+                  onPress={() => handleAction('join', pinPrompt, promptPin)}
+                  style={{ backgroundColor: promptPin.trim() ? '#2563EB' : '#252B37', paddingHorizontal: 18, borderRadius: 10, justifyContent: 'center' }}
+                >
+                  <Text style={{ color: promptPin.trim() ? '#FFFFFF' : '#6B7280', fontSize: 15, fontWeight: '700' }}>Join</Text>
+                </TouchableOpacity>
+                <TouchableOpacity onPress={() => setPinPrompt(null)} style={{ justifyContent: 'center', paddingHorizontal: 4 }}>
+                  <Text style={{ color: '#9CA3AF', fontSize: 13, fontWeight: '600' }}>Cancel</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
+
           {showForm && (
             <View style={{ gap: 12, paddingTop: 4 }}>
               <Text style={{ color: '#6B7280', fontSize: 12 }}>
@@ -733,7 +826,7 @@ export const HomeScreen: React.FC = () => {
                   style={{ backgroundColor: canSubmit ? '#10B981' : '#252B37', paddingVertical: 14, borderRadius: 10, flex: 1 }}
                   onPress={() => handleAction('create')}
                 >
-                  <Text style={{ color: canSubmit ? '#FFFFFF' : '#6B7280', textAlign: 'center', fontSize: 15, fontWeight: '700' }}>Create</Text>
+                  <Text style={{ color: canSubmit ? '#FFFFFF' : '#6B7280', textAlign: 'center', fontSize: 15, fontWeight: '700' }}>Create Channel</Text>
                 </TouchableOpacity>
               </View>
             </View>

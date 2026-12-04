@@ -41,7 +41,7 @@ async function openProxy(token: string, channel: string, pin: string, on: ProxyH
 type HookDeps = Pick<BridgeDeps, 'getRoom' | 'getPin' | 'onProxyAuthNeeded' | 'onMeshSpeaker' | 'connectDirect'>;
 
 export function useWanBridge(config: BridgeConfig, hookDeps: HookDeps) {
-  const [state, setState] = useState<BridgeState>({ proBridgeHere: false, carrier: null, carrying: [] });
+  const [state, setState] = useState<BridgeState>({ proBridgeHere: false, carrier: null, carrying: [], nearby: [] });
   const depsRef = useRef(hookDeps);
   depsRef.current = hookDeps;
   const bridgeRef = useRef<WanBridge | null>(null);
