@@ -4,6 +4,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { Alert, Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, Modal, FlatList, Platform, Share, StatusBar } from 'react-native';
 import { meshLogger, LogEntry } from '../mesh/meshDebugLogger';
+import { meshAudioDiag, MeshAudioDiag, formatAudioDiag } from '../mesh/meshAudioDiag';
 import { useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
 import { VadControls } from '../components/VadControls';
 import { ChannelCard } from '../components/ChannelCard';
@@ -69,11 +70,14 @@ export const HomeScreen: React.FC = () => {
   const handleAuthExpired = () => setSession((s) => (s && s.tier !== 'relay' ? { ...s, authToken: 'offline-authenticated' } : s));
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [diagLogs, setDiagLogs] = useState<LogEntry[]>([]);
+  const [audioDiag, setAudioDiag] = useState<MeshAudioDiag | null>(null);
 
   useEffect(() => {
     // Only while visible: every log line would otherwise re-render the whole screen.
     if (!showDiagnostics) return;
-    return meshLogger.subscribe((logs) => setDiagLogs(logs));
+    const offLogs = meshLogger.subscribe((logs) => setDiagLogs(logs));
+    const offAudio = meshAudioDiag.subscribe(setAudioDiag);
+    return () => { offLogs(); offAudio(); };
   }, [showDiagnostics]);
 
   const {
@@ -824,6 +828,11 @@ export const HomeScreen: React.FC = () => {
           <Text style={{ color: '#8b949e', fontSize: 10, marginTop: 1 }} numberOfLines={1}>
             {meshState.statusText}
           </Text>
+          {formatAudioDiag(audioDiag).map((line, i) => (
+            <Text key={i} style={{ color: i === 0 ? '#56d364' : '#8b949e', fontSize: 10, marginTop: 1, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace' }}>
+              {line}
+            </Text>
+          ))}
         </View>
         <FlatList
           data={diagLogs}

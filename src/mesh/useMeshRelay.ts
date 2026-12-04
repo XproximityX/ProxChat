@@ -9,6 +9,7 @@ import {
   startAuthGatewayProxy,
 } from './MeshRelayManager';
 import { meshLogger } from './meshDebugLogger';
+import { meshAudioDiag, MeshAudioDiag } from './meshAudioDiag';
 import { holdAudioSession, releaseAudioSession } from '../services/audioSession';
 
 const { MeshNearbyModule } = NativeModules;
@@ -76,7 +77,11 @@ export function useMeshRelay(
       if (evt?.dir === 'tx') setTxCount((c) => c + n);
       else if (evt?.dir === 'rx') setRxCount((c) => c + n);
     });
-    return () => { subPeers.remove(); subLog.remove(); subStat.remove(); };
+    // Kept outside React state: only the diagnostics sheet subscribes, so the home screen does not re-render 1x/s.
+    const subDiag = emitter.addListener('MeshAudioDiag', (evt?: Partial<MeshAudioDiag>) => {
+      if (evt?.platform) meshAudioDiag.set(evt as MeshAudioDiag);
+    });
+    return () => { subPeers.remove(); subLog.remove(); subStat.remove(); subDiag.remove(); };
   }, []);
 
   const forceReachabilityCheck = useCallback(async () => {

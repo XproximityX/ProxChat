@@ -235,6 +235,31 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var wasPermitted = false
   private var permissionAsked = false
   private var observers: [NSObjectProtocol] = []
+  // Input that delivers taps but only exact zeros: consecutive rebuilds alternate AEC on/off (audioQueue). A second
+  // voice-processing unit next to WebRTC's, or one that came up wrong, stays silent however often it is rebuilt.
+  private var deafRebuilds = 0
+  private var skipAec = false
+  private var notReadyCount = 0
+  private var engineAec = false
+  private var lastInPlaceAt: TimeInterval = 0
+
+  // audioLock: WebRTC mic liveness. A muted LiveKit track can keep WebRTC delivering exact zeros; counting that as
+  // "WebRTC owns the mic" discarded our own tap and sent silence.
+  private var webRtcSince: TimeInterval = 0
+  private var webRtcLiveAt: TimeInterval = 0
+
+  // Diagnostics, sent to JS once a second as MeshAudioDiag and shown in the Mesh Diagnostics header. Counters are
+  // under audioLock; dRebuilds, dLastErr and diagTick belong to audioQueue.
+  private var dTapBufs = 0, dTapLive = 0, dRtcBufs = 0, dRtcLive = 0, dTxFrames = 0, dRxVoiced = 0, dRxSilent = 0
+  private var dMicTotal = 0
+  private var dPeakRms: Double = 0
+  private var dRebuilds = 0
+  private var dLastErr = ""
+  private var diagTick = 0                  // audioQueue
+  // bleQueue: per-talker noise floor for the RX speaking gate.
+  private var rxFloor: [String: Double] = [:]
+  private let rxVoiceRms = 0.010            // -40 dBFS: an open mic in a quiet room stays below this
+  private let rxFloorRatio = 2.5            // and a noisy mic must rise this far above its own floor
 
   private var captureEnabled = false      // mic samples (own tap or WebRTC) are wanted right now
   // bleQueue: UI playback indicator throttle and pending-connect bookkeeping.
@@ -282,7 +307,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var sampleAccum: [Int16] = []; private var helloTimer: DispatchSourceTimer?
   private var hasListeners = false
   override static func requiresMainQueueSetup() -> Bool { return false }
-  override func supportedEvents() -> [String]! { return ["MeshPeersChanged", "MeshDebugLog", "MeshPacketStat", "MeshAudioLevel", "MeshControlMessage", "MeshVoiceTap", "MeshRxVoice"] }
+  override func supportedEvents() -> [String]! { return ["MeshPeersChanged", "MeshDebugLog", "MeshPacketStat", "MeshAudioLevel", "MeshControlMessage", "MeshVoiceTap", "MeshRxVoice", "MeshAudioDiag"] }
   // Main thread only: at most 20 log lines per second reach JS, the rest are counted.
   private var logWindowAt: TimeInterval = 0; private var logsInWindow = 0; private var logsDropped = 0
   private func emitLog(_ level: String, _ tag: String, _ msg: String) {
@@ -301,11 +326,23 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     }
   }
   /// UI playback indicator for a talker whose voice was accepted for playback: at most one event per talker every
-  /// 100 ms (JS holds the indicator ~300 ms after the last one). bleQueue only.
-  private func emitRxSpeaker(_ sender: String, _ ch: String) {
-    guard hasListeners, !sender.isEmpty else { return }
-    let now = Date().timeIntervalSince1970
+  /// 100 ms (JS holds the indicator ~300 ms after the last one). Only frames with sound in them count: an open mic in
+  /// silence still sends 50 frames a second, which used to light the talker up as soon as it unmuted. bleQueue only.
+  private func emitRxSpeaker(_ sender: String, _ ch: String, _ pcm: [Int16]) {
+    guard !sender.isEmpty, !pcm.isEmpty else { return }
     let key = ch.lowercased() + "|" + sender
+    var sum = 0.0
+    for v in pcm { let f = Double(v) / 32768.0; sum += f * f }
+    let rms = (sum / Double(pcm.count)).squareRoot()
+    // Noise floor per talker: follows quieter frames at once, louder ones slowly (~4 s), so speech never becomes it.
+    if rxFloor.count >= 64 && rxFloor[key] == nil { rxFloor.removeAll() }
+    let floor0 = rxFloor[key] ?? rxVoiceRms / rxFloorRatio
+    let floor = rms < floor0 ? rms : floor0 + (rms - floor0) * 0.005
+    rxFloor[key] = floor
+    let voiced = rms >= max(rxVoiceRms, floor * rxFloorRatio)
+    audioLock.lock(); if voiced { dRxVoiced += 1 } else { dRxSilent += 1 }; audioLock.unlock()
+    guard voiced, hasListeners else { return }
+    let now = Date().timeIntervalSince1970
     if now - (rxSpeakerAt[key] ?? 0) < 0.1 { return }
     if rxSpeakerAt.count >= 64 { rxSpeakerAt = rxSpeakerAt.filter { now - $0.value < 1 } }
     rxSpeakerAt[key] = now
@@ -355,12 +392,28 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     return cls.perform(sel)?.takeUnretainedValue() as? NSObject
   }
 
+  /// audioLock held. WebRTC owns the hardware mic while its buffers keep arriving, unless they have been nothing but
+  /// exact zeros for 3 s (a muted track): then our own input takes over instead of transmitting digital silence.
+  private func webRtcOwnsMicLocked(_ now: TimeInterval) -> Bool {
+    return now - webRtcMicAt < 0.3 && (now - webRtcSince < 3.0 || now - webRtcLiveAt < 3.0)
+  }
+
   /// WebRTC audio thread: keep it short.
   private func onWebRtcMic(_ buffer: AVAudioPCMBuffer) {
+    let now = Date().timeIntervalSince1970
+    let n = Int(buffer.frameLength)
+    let rate = buffer.format.sampleRate
+    let ch = n > 0 ? buffer.int16ChannelData : nil
+    var live = false
+    if let ch = ch { let src = ch[0]; for i in 0..<n where src[i] != 0 { live = true; break } }
     audioLock.lock()
-    webRtcMicAt = Date().timeIntervalSince1970
+    if now - webRtcMicAt >= 0.3 { webRtcSince = now }
+    webRtcMicAt = now
+    if live { webRtcLiveAt = now }
+    let owns = webRtcOwnsMicLocked(now)
+    dRtcBufs += 1; if live { dRtcLive += 1 }
     // Every 10 ms buffer used to queue its own reconcile while our input was up: 100 rebuild checks per second.
-    let kick = engineHasInput && !reconcileKickPending
+    let kick = engineHasInput && owns && !reconcileKickPending
     if kick { reconcileKickPending = true }
     audioLock.unlock()
     if kick {
@@ -370,9 +423,8 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
         self.reconcileAudio()
       }
     }
-    let n = Int(buffer.frameLength)
-    let rate = buffer.format.sampleRate
-    guard captureEnabled, n > 0, rate > 0, let ch = buffer.int16ChannelData else { return }
+    // Only the owner's samples are sent: our own tap and WebRTC together would interleave two streams.
+    guard captureEnabled, owns, rate > 0, let ch = ch else { return }
     let src = ch[0]
     var samples = [Float](repeating: 0, count: n)
     for i in 0..<n { samples[i] = Float(src[i]) }
@@ -381,31 +433,37 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
 
   private func onTap(_ buffer: AVAudioPCMBuffer) {
     let now = Date().timeIntervalSince1970
-    audioLock.lock()
-    lastTapAt = now
-    let webRtcOwnsMic = now - webRtcMicAt < 0.3
-    audioLock.unlock()
     let n = Int(buffer.frameLength)
     let rate = buffer.format.sampleRate
-    guard captureEnabled, !webRtcOwnsMic, n > 0, rate > 0 else { return }
-    var samples = [Float](repeating: 0, count: n)
+    var samples = [Float](repeating: 0, count: max(n, 0))
     var live = false
-    if let f = buffer.floatChannelData {
+    var readable = n > 0 && rate > 0
+    if readable, let f = buffer.floatChannelData {
       let src = f[0]
       for i in 0..<n {
         let v = src[i]
         if v.isFinite { samples[i] = v * 32767.0; if v != 0 { live = true } }
       }
-    } else if let s16 = buffer.int16ChannelData {
+    } else if readable, let s16 = buffer.int16ChannelData {
       let src = s16[0]
       for i in 0..<n { let v = src[i]; samples[i] = Float(v); if v != 0 { live = true } }
-    } else { return }
-    if live { audioLock.lock(); lastLiveTapAt = now; audioLock.unlock() }
+    } else { readable = false }
+    audioLock.lock()
+    lastTapAt = now
+    if live { lastLiveTapAt = now }
+    dTapBufs += 1; if live { dTapLive += 1 }
+    let webRtcOwnsMic = webRtcOwnsMicLocked(now)
+    audioLock.unlock()
+    guard captureEnabled, !webRtcOwnsMic, readable else { return }
     bleQueue.async { [weak self] in self?.ingestMic(samples, rate: rate) }
   }
 
   private func ingestMic(_ samples: [Float], rate: Double) {   // bleQueue
     guard running, captureEnabled, rate > 0, !samples.isEmpty else { return }
+    var sum: Double = 0
+    for v in samples { let f = Double(v) / 32768.0; sum += f * f }
+    let level = (sum / Double(samples.count)).squareRoot()
+    audioLock.lock(); dMicTotal += 1; if level > dPeakRms { dPeakRms = level }; audioLock.unlock()
     let rs: MeshResampler
     if let cur = resampler, cur.inRate == rate { rs = cur } else { rs = MeshResampler(inRate: rate); resampler = rs }
     let pcm = rs.process(samples)
@@ -462,6 +520,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     guard !activeChannel.isEmpty else { return }
     let pid = UInt32.random(in: 1...UInt32.max); _ = markSeen(pid)
     emitStat("tx")
+    audioLock.lock(); dTxFrames += 1; audioLock.unlock()
     let body = encodeFramedAdpcm(chunk)
     let pkt = buildPacket(type: typeVoice, ttl: maxTTL, pid: pid, isGw: isGateway, sender: endpointName, ch: activeChannel,
                           body: body, extraFlags: txFlags, pinTag: pinTagOf(activeChannel))
@@ -511,7 +570,8 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let tag = pinTagOf(channel)
     if play && !wanMuted && shouldPlay(sender, wire(channel), tag) {
       emitStat("rx")
-      if enqueuePlaybackSamples(sender, decodeFramedAdpcm(body)) { emitRxSpeaker(sender, channel) }
+      let pcm = decodeFramedAdpcm(body)
+      if enqueuePlaybackSamples(sender, pcm) { emitRxSpeaker(sender, channel, pcm) }
     }
     if flood {
       floodPacket(buildPacket(type: typeVoice, ttl: maxTTL, pid: pid, isGw: false, sender: sender, ch: channel, body: body,
@@ -527,7 +587,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let now = Date().timeIntervalSince1970
     guard running else { captureEnabled = false; stopEngine(); return }
     audioLock.lock()
-    let webRtcOwnsMic = now - webRtcMicAt < 0.3
+    let webRtcOwnsMic = webRtcOwnsMicLocked(now)
     let recentRx = now - lastRxTime < 3.0
     let tapAt = lastTapAt
     let liveTapAt = lastLiveTapAt
@@ -556,20 +616,36 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     // alone does not count as background audio: with the mic muted and nobody talking iOS suspended the app and
     // later killed it. It must already run when the app goes to the background.
     if let eng = engine {
-      if engineHasInput && now - liveTapAt < 0.5 { inputStalls = 0 }
+      if engineHasInput && now - liveTapAt < 0.5 { inputStalls = 0; deafRebuilds = 0 }
       let stalled = engineHasInput && now - max(tapAt, engineStartedAt) > 2.0
       // Taps arrive but carry nothing but zeros while we are transmitting: the dead cold-start input.
       let deaf = engineHasInput && demand && !stalled && now - max(liveTapAt, engineStartedAt, micWantedSince) > 2.0
       let broken = (stalled || deaf) && now >= nextInputRebuildAt
       if eng.isRunning && engineHasInput == wantInput && !broken { pumpPlayback(); return }
+      // Stopped by a route or configuration change (screen off/on, a call, Bluetooth): start the same engine again
+      // before tearing it down. Every rebuild creates a new voice-processing unit, and those are rate limited below.
+      if !eng.isRunning && engineHasInput == wantInput && now - lastInPlaceAt > 2.0 {
+        lastInPlaceAt = now
+        if restartInPlace(eng) { pumpPlayback(); return }
+      }
       if now - lastRebuildAt < rebuildGap { if eng.isRunning { pumpPlayback() }; return }
       if broken && engineHasInput == wantInput {
         inputStalls += 1
         nextInputRebuildAt = now + min(20, pow(2, Double(min(inputStalls, 5))))   // 2, 4, 8, 16, 20 s
+        if deaf {
+          // A fresh unit fixes an input that came up before the session did. One that is just as silent the second
+          // time will stay so: alternate with/without echo cancellation until one of them hears something.
+          deafRebuilds += 1
+          if deafRebuilds >= 2 {
+            skipAec = engineAec
+            emitLog("WARN", "Audio", "input silent with aec=\(engineAec) (\(deafRebuilds)x): retrying aec=\(!skipAec && !voiceProcessingFailed)")
+          }
+        }
       }
       // Back-to-back rebuilds (flapping mic owner, an engine that keeps stopping) slow down to one per 4 s.
       rebuildGap = now - lastRebuildAt < 5 ? min(4, rebuildGap * 2) : 0.5
       lastRebuildAt = now
+      dRebuilds += 1
       emitLog("BLE", "Audio", "engine rebuild running=\(eng.isRunning) input=\(engineHasInput)->\(wantInput) stalled=\(stalled) deaf=\(deaf) n=\(inputStalls)")
       stopEngine()
     }
@@ -608,26 +684,38 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       }
       try session.setActive(true)
     } catch {
-      emitLog("ERR", "Audio", "session err: \(error.localizedDescription)")
+      noteAudioError("session: \(error.localizedDescription)")
       return false
     }
-    if forInput && !session.isInputAvailable { emitLog("WARN", "Audio", "no audio input available"); return false }
+    if forInput && !session.isInputAvailable { noteAudioError("session reports no input") ; return false }
     return true
+  }
+
+  private func noteAudioError(_ msg: String) {   // audioQueue
+    dLastErr = msg
+    emitLog("WARN", "Audio", msg)
   }
 
   private func startEngine(withInput: Bool) {
     let now = Date().timeIntervalSince1970
-    let sessionOk = prepareSession(forInput: withInput)
+    // A session error is reported but no longer skips the input: an already active session (LiveKit's) refusing a
+    // category tweak left the mic off for good. Before a23a330 the input was always tried, and that worked.
+    _ = prepareSession(forInput: withInput)
     // Without a usable input the engine still plays: incoming voice and background audio do not depend on the mic.
-    if withInput, sessionOk, let built = buildEngine(withInput: true) { install(built, input: true); return }
+    if withInput, let built = buildEngine(withInput: true) { install(built, input: true); return }
     if withInput { lastEngineFailAt = now }
     if let built = buildEngine(withInput: false) { install(built, input: false) } else { lastEngineFailAt = now }
   }
 
   private func install(_ built: (AVAudioEngine, AVAudioPlayerNode, Bool), input: Bool) {
-    engine = built.0; playerNode = built.1; engineHasInput = input
+    engine = built.0; playerNode = built.1; engineHasInput = input; engineAec = built.2
     engineStartedAt = Date().timeIntervalSince1970
-    emitLog("BLE", "Audio", "engine started input=\(input) aec=\(built.2)")
+    var fmt = ""
+    if input {
+      let f = built.0.inputNode.outputFormat(forBus: 0)
+      fmt = " \(Int(f.sampleRate)) Hz \(f.channelCount) ch"
+    }
+    emitLog("BLE", "Audio", "engine started input=\(input) aec=\(built.2)\(fmt)")
   }
 
   private func buildEngine(withInput: Bool) -> (AVAudioEngine, AVAudioPlayerNode, Bool)? {
@@ -635,32 +723,35 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let player = AVAudioPlayerNode()
     var voiceProcessing = false
     if withInput {
-      let hw = eng.inputNode.inputFormat(forBus: 0)
-      guard hw.sampleRate > 0, hw.channelCount > 0 else {
-        emitLog("WARN", "Audio", "input not ready (\(hw.sampleRate) Hz, \(hw.channelCount) ch)"); return nil
-      }
+      // Voice processing is switched on before anything reads a format (as before a23a330): reading the hardware
+      // format first configured the plain I/O unit, and the voice-processing one that replaced it could stay silent.
       #if !targetEnvironment(simulator)
-      if !voiceProcessingFailed {
+      if !voiceProcessingFailed && !skipAec {
         // Echo cancellation: without it the loudspeaker is re-captured and sent back to the talker.
         do { try eng.inputNode.setVoiceProcessingEnabled(true); voiceProcessing = true }
-        catch { voiceProcessingFailed = true; emitLog("WARN", "Audio", "no AEC: \(error.localizedDescription)") }
+        catch { voiceProcessingFailed = true; noteAudioError("no AEC: \(error.localizedDescription)") }
       }
       #endif
     }
     eng.attach(player)
     eng.connect(player, to: eng.mainMixerNode, format: pcmFormat)
     if withInput {
-      // Read after voice processing is set: it changes the input node's output format.
+      let hw = eng.inputNode.inputFormat(forBus: 0)
       let fmt = eng.inputNode.outputFormat(forBus: 0)
-      guard fmt.sampleRate > 0, fmt.channelCount > 0 else {
-        emitLog("WARN", "Audio", "input format invalid (\(fmt.sampleRate) Hz, \(fmt.channelCount) ch)"); return nil
+      guard hw.sampleRate > 0, hw.channelCount > 0, fmt.sampleRate > 0, fmt.channelCount > 0 else {
+        noteAudioError("input not ready: hw \(hw.sampleRate) Hz \(hw.channelCount) ch, out \(fmt.sampleRate) Hz \(fmt.channelCount) ch aec=\(voiceProcessing)")
+        // Usually the route is still settling (retried in 1 s). Three in a row with voice processing: go without it.
+        notReadyCount += 1
+        if voiceProcessing && notReadyCount >= 3 { skipAec = true; notReadyCount = 0 }
+        return nil
       }
+      notReadyCount = 0
       // format nil = the bus's own format, so a route change can never make the tap format mismatch the hardware.
       eng.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in self?.onTap(buffer) }
     }
     eng.prepare()
     do { try eng.start() } catch {
-      emitLog("ERR", "Audio", "start err: \(error.localizedDescription) input=\(withInput) aec=\(voiceProcessing)")
+      noteAudioError("start err: \(error.localizedDescription) input=\(withInput) aec=\(voiceProcessing)")
       if voiceProcessing { voiceProcessingFailed = true }
       if withInput { eng.inputNode.removeTap(onBus: 0) }
       return nil
@@ -669,6 +760,66 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     guard eng.isRunning else { if withInput { eng.inputNode.removeTap(onBus: 0) }; eng.stop(); return nil }
     player.play()
     return (eng, player, voiceProcessing)
+  }
+
+  /// Restarts an engine that the system stopped (configuration change), keeping its I/O unit. The tap is installed
+  /// again because the input format may have changed with the route. False: the caller rebuilds it.
+  private func restartInPlace(_ eng: AVAudioEngine) -> Bool {   // audioQueue
+    playGeneration += 1; inFlightBuffers = 0
+    if engineHasInput {
+      eng.inputNode.removeTap(onBus: 0)
+      let fmt = eng.inputNode.outputFormat(forBus: 0)
+      guard fmt.sampleRate > 0, fmt.channelCount > 0 else { return false }
+      eng.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in self?.onTap(buffer) }
+    }
+    eng.prepare()
+    do { try eng.start() } catch {
+      noteAudioError("restart err: \(error.localizedDescription)")
+      return false
+    }
+    guard eng.isRunning else { return false }
+    playerNode?.play()
+    engineStartedAt = Date().timeIntervalSince1970
+    emitLog("BLE", "Audio", "engine restarted in place input=\(engineHasInput) aec=\(engineAec)")
+    return true
+  }
+
+  /// Once a second: what the mic path is doing right now, for the Mesh Diagnostics header. Counts are per second
+  /// except micFramesTotal. A tap that fires with only zeros shows as micFramesCaptured > 0 with micLiveFrames 0.
+  private func emitAudioDiag() {   // audioQueue
+    guard hasListeners else { return }
+    let now = Date().timeIntervalSince1970
+    audioLock.lock()
+    let owns = webRtcOwnsMicLocked(now)
+    let rtcSeen = now - webRtcMicAt < 0.3
+    var b: [String: Any] = [
+      "platform": "ios",
+      "micFramesCaptured": dTapBufs, "micLiveFrames": dTapLive,
+      "webRtcFrames": dRtcBufs, "webRtcLiveFrames": dRtcLive,
+      "micFramesTotal": dMicTotal, "micRms": dPeakRms,
+      "txFrames": dTxFrames, "rxVoiced": dRxVoiced, "rxSilent": dRxSilent,
+    ]
+    dTapBufs = 0; dTapLive = 0; dRtcBufs = 0; dRtcLive = 0; dTxFrames = 0; dRxVoiced = 0; dRxSilent = 0; dPeakRms = 0
+    audioLock.unlock()
+    let state: String
+    if let eng = engine {
+      state = (engineHasInput ? (engineAec ? "input+aec" : "input") : "output") + (eng.isRunning ? "" : " (stopped)")
+    } else { state = "off" }
+    b["engineState"] = state
+    b["source"] = !captureEnabled ? "idle" : owns ? "webrtc" : engineHasInput ? "tap" : (rtcSeen ? "webrtc-muted" : "none")
+    let s = AVAudioSession.sharedInstance()
+    let perm: String
+    switch s.recordPermission {
+    case .granted: perm = "granted"
+    case .denied: perm = "denied"
+    default: perm = "undetermined"
+    }
+    b["permission"] = perm
+    b["session"] = "\(s.category.rawValue.replacingOccurrences(of: "AVAudioSessionCategory", with: ""))/" +
+      "\(s.mode.rawValue.replacingOccurrences(of: "AVAudioSessionMode", with: "")) \(Int(s.sampleRate)) Hz in=\(s.isInputAvailable)"
+    b["rebuilds"] = dRebuilds
+    b["error"] = dLastErr
+    DispatchQueue.main.async { self.sendEvent(withName: "MeshAudioDiag", body: b) }
   }
 
   private func stopEngine() {
@@ -690,7 +841,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       self?.audioQueue.async { self?.forceAudioRebuild("interruption ended") }
     })
     observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
-      self?.audioQueue.async { self?.voiceProcessingFailed = false; self?.forceAudioRebuild("media services reset") }
+      self?.audioQueue.async { self?.resetAecChoice(); self?.forceAudioRebuild("media services reset") }
     })
     observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
       self?.audioQueue.async { self?.onForeground() }
@@ -708,6 +859,11 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     else { reconcileAudio() }
   }
 
+  /// Back to echo cancellation first: on a fresh start, a new mic permission or a media server reset.
+  private func resetAecChoice() {   // audioQueue
+    voiceProcessingFailed = false; skipAec = false; deafRebuilds = 0; notReadyCount = 0
+  }
+
   /// The result is not ignored any more: a grant rebuilds the engine with input right away.
   private func requestMicPermission() {
     let session = AVAudioSession.sharedInstance()
@@ -716,7 +872,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     session.requestRecordPermission { [weak self] granted in
       guard let self = self else { return }
       self.emitLog("BLE", "Audio", "mic permission \(granted ? "granted" : "denied")")
-      if granted { self.audioQueue.async { self.forceAudioRebuild("mic permission granted") } }
+      if granted { self.audioQueue.async { self.resetAecChoice(); self.forceAudioRebuild("mic permission granted") } }
     }
   }
 
@@ -1032,7 +1188,8 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     }
     if isVoiceType(type) && !fromSelf && bytes.count > hdr && !(fromWan && wanMuted) && shouldPlay(sender, ch, tag) {
       emitStat("rx")
-      if enqueuePlaybackSamples(sender, decodeFramedAdpcm(Data(bytes[hdr..<bytes.count]))) { emitRxSpeaker(sender, ch) }
+      let pcm = decodeFramedAdpcm(Data(bytes[hdr..<bytes.count]))
+      if enqueuePlaybackSamples(sender, pcm) { emitRxSpeaker(sender, ch, pcm) }
     }
     if type == 0x03 && !fromSelf && bytes.count > hdr && hasListeners {
       let json = String(decoding: bytes[hdr..<bytes.count], as: UTF8.self)
@@ -1292,7 +1449,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       self.central?.stopScan()
       for (_, p) in self.discoveredPeripherals { self.central?.cancelPeripheralConnection(p) }
       self.discoveredPeripherals.removeAll(); self.peripheralChars.removeAll(); self.tagPeripheral.removeAll()
-      self.discoveredAt.removeAll(); self.cancelledIds.removeAll(); self.rxSpeakerAt.removeAll(); self.peripheralRssi.removeAll()
+      self.discoveredAt.removeAll(); self.cancelledIds.removeAll(); self.rxSpeakerAt.removeAll(); self.rxFloor.removeAll(); self.peripheralRssi.removeAll()
       self.inFlightUntil.removeAll(); self.txQueues.removeAll(); self.taps.removeAll()
       self.peripheralMgr?.stopAdvertising(); self.peripheralMgr?.removeAllServices()
       self.subscribedCentrals.removeAll(); self.refreshLinks()
@@ -1350,7 +1507,13 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       self.audioTimer?.cancel()
       let t = DispatchSource.makeTimerSource(queue: self.audioQueue)
       t.schedule(deadline: .now(), repeating: 0.25)
-      t.setEventHandler { [weak self] in self?.reconcileAudio() }
+      t.setEventHandler { [weak self] in
+        guard let self = self else { return }
+        self.reconcileAudio()
+        self.diagTick += 1
+        if self.diagTick % 4 == 0 { self.emitAudioDiag() }
+      }
+      self.resetAecChoice()
       self.audioTimer = t
       t.resume()
     }

@@ -69,6 +69,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         const val STREAM_IDLE_MS   = 5_000L
         const val MAX_STREAMS      = 16         // talkers with a jitter buffer at once
         const val RX_SPEAKER_MS    = 100L       // UI playback indicator: one event per talker per 100 ms at most
+        const val RX_VOICE_RMS     = 0.010f     // -40 dBFS: an open mic in a quiet room stays below this (same as iOS)
+        const val RX_FLOOR_RATIO   = 2.5f       // and a noisy mic must rise this far above its own floor
         const val WEBRTC_MIC_FRESH_MS = 300L    // WebRTC samples newer than this => WebRTC owns the mic
         const val GW_MIC_GRACE_MS  = 1_500L     // GW: let LiveKit publish first before opening our own recorder
         const val REQ_MTU        = 247
@@ -286,8 +288,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private val webrtcMic = LinkedBlockingDeque<MicChunk>(20)
     @Volatile private var webrtcMicAt = 0L
     @Volatile private var wantMic = false
+    // Diagnostics, sent once a second as MeshAudioDiag from the capture thread (Mesh Diagnostics header).
+    private val dRtcFrames = java.util.concurrent.atomic.AtomicInteger()
+    private val dRxVoiced = java.util.concurrent.atomic.AtomicInteger()
+    private val dRxSilent = java.util.concurrent.atomic.AtomicInteger()
     private val webrtcSink = AudioTrackSink { data, bits, rate, channels, _, _ ->
         webrtcMicAt = SystemClock.uptimeMillis()
+        dRtcFrames.incrementAndGet()
         if (wantMic && bits == 16 && channels > 0) {
             val sb = data.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
             val pcm = ShortArray(sb.remaining() / channels) { sb.get(it * channels) }
@@ -328,12 +335,26 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         statCount[i] = 0; statAt[i] = now
         emit("MeshPacketStat", m)
     }
-    /** UI playback indicator for a talker whose voice was accepted for playback (JS holds it ~300 ms). bleHandler only. */
+    /** UI playback indicator for a talker whose voice was accepted for playback (JS holds it ~300 ms). Only frames
+     *  with sound in them count: an open mic in silence still sends 50 frames a second, which used to light the talker
+     *  up as soon as it unmuted. bleHandler only. */
     private val rxSpeakerAt = HashMap<String, Long>()
-    private fun emitRxSpeaker(sender: String, ch: String) {
-        if (sender.isEmpty()) return
-        val now = SystemClock.uptimeMillis()
+    private val rxFloor = HashMap<String, Float>()
+    private fun emitRxSpeaker(sender: String, ch: String, pcm: ShortArray) {
+        if (sender.isEmpty() || pcm.isEmpty()) return
         val key = ch.lowercase() + "|" + sender
+        var sum = 0.0
+        for (v in pcm) { val f = v.toDouble() / 32768.0; sum += f * f }
+        val rms = kotlin.math.sqrt(sum / pcm.size).toFloat()
+        // Noise floor per talker: follows quieter frames at once, louder ones slowly (~4 s), so speech never becomes it.
+        if (rxFloor.size >= 64 && !rxFloor.containsKey(key)) rxFloor.clear()
+        val floor0 = rxFloor[key] ?: (RX_VOICE_RMS / RX_FLOOR_RATIO)
+        val floor = if (rms < floor0) rms else floor0 + (rms - floor0) * 0.005f
+        rxFloor[key] = floor
+        val voiced = rms >= maxOf(RX_VOICE_RMS, floor * RX_FLOOR_RATIO)
+        if (voiced) dRxVoiced.incrementAndGet() else dRxSilent.incrementAndGet()
+        if (!voiced) return
+        val now = SystemClock.uptimeMillis()
         if (now - (rxSpeakerAt[key] ?: 0L) < RX_SPEAKER_MS) return
         if (rxSpeakerAt.size >= 64) rxSpeakerAt.values.removeAll { now - it > 1000 }
         rxSpeakerAt[key] = now
@@ -510,7 +531,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         }
         if (isVoice(type) && !self && data.size > hdr && !(fromWan && wanMuted) && shouldPlay(sender, ch, tag)) {
             emitStat("rx")
-            if (enqueuePlayback(sender, decodeFramedAdpcm(data, hdr, data.size - hdr))) emitRxSpeaker(sender, ch)
+            val pcm = decodeFramedAdpcm(data, hdr, data.size - hdr)
+            if (enqueuePlayback(sender, pcm)) emitRxSpeaker(sender, ch, pcm)
         }
         if (type == 0x03.toByte() && !self && data.size > hdr) {
             val json = String(data, hdr, data.size - hdr, Charsets.UTF_8)
@@ -576,7 +598,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         val tag = pinTagOf(channel)
         if (play && !wanMuted && shouldPlay(sender, wireName(channel), tag)) {
             emitStat("rx")
-            if (enqueuePlayback(sender, decodeFramedAdpcm(p, hdr, p.size - hdr))) emitRxSpeaker(sender, channel)
+            val pcm = decodeFramedAdpcm(p, hdr, p.size - hdr)
+            if (enqueuePlayback(sender, pcm)) emitRxSpeaker(sender, channel, pcm)
         }
         if (flood) floodPacket(buildPacket(TYPE_VOICE, MAX_TTL, pid, false, sender, channel, p.copyOfRange(hdr, p.size), FLAG_WAN, tag))
     }
@@ -1148,6 +1171,28 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         val inBuf = ShortArray(320)                         // 20 ms @ 16 kHz
         val frame = ShortArray(FRAME_SAMPLES); var fill = 0
         var lastFailLog = 0L; var wantSince = 0L; var lastLevel = 0L; var fromWebRtc = false
+        // Diagnostics for the last second (this thread only), see emitDiag.
+        var dRec = 0; var dRecLive = 0; var dShared = 0; var dTx = 0; var dPeak = 0f; var dTotal = 0L
+        var lastDiag = 0L; var micState = "idle"
+        fun emitDiag(now: Long) {
+            lastDiag = now
+            val m = Arguments.createMap()
+            m.putString("platform", "android")
+            m.putString("engineState", micState)
+            m.putString("source", when {
+                !wantMic -> "idle"
+                fromWebRtc -> "webrtc"
+                rec != null -> "recorder"
+                else -> "none"
+            })
+            m.putInt("micFramesCaptured", dRec); m.putInt("micLiveFrames", dRecLive)
+            m.putInt("webRtcFrames", dRtcFrames.getAndSet(0)); m.putInt("webRtcUsed", dShared)
+            m.putDouble("micFramesTotal", dTotal.toDouble()); m.putDouble("micRms", dPeak.toDouble())
+            m.putInt("txFrames", dTx)
+            m.putInt("rxVoiced", dRxVoiced.getAndSet(0)); m.putInt("rxSilent", dRxSilent.getAndSet(0))
+            emit("MeshAudioDiag", m)
+            dRec = 0; dRecLive = 0; dShared = 0; dTx = 0; dPeak = 0f
+        }
         fun closeRec() {
             if (rec == null) return
             try { aec?.release() } catch (_: Exception) {}
@@ -1169,10 +1214,12 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 if (loopbackActive) { enqueuePlayback("loopback", frame.copyOf()); continue }
                 if (!micLive || activeChannel.isEmpty()) continue
                 val now = SystemClock.uptimeMillis()
+                var sum = 0.0
+                for (k in 0 until FRAME_SAMPLES) { val f = frame[k].toDouble() / 32768.0; sum += f * f }
+                val rms = kotlin.math.sqrt(sum / FRAME_SAMPLES).toFloat()
+                if (rms > dPeak) dPeak = rms
+                dTx++; dTotal++
                 if (now - lastLevel >= 100) {
-                    var sum = 0.0
-                    for (k in 0 until FRAME_SAMPLES) { val f = frame[k].toDouble() / 32768.0; sum += f * f }
-                    val rms = kotlin.math.sqrt(sum / FRAME_SAMPLES).toFloat()
                     if (rms > 0.012f) {
                         lastLevel = now
                         val lm = Arguments.createMap(); lm.putDouble("rms", rms.toDouble())
@@ -1185,11 +1232,14 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         }
         try {
             while (alive(gen)) {
+                val tick = SystemClock.uptimeMillis()
+                if (tick - lastDiag >= 1000) emitDiag(tick)
                 val isGw = endpointName.startsWith("GW:")
                 // A gateway with no mesh neighbours has nobody to send to: leave the mic to LiveKit.
                 val shouldCapture = loopbackActive || (micLive && activeChannel.isNotEmpty() && (!isGw || readyLinks > 0 || tapLocal))
                 wantMic = shouldCapture
                 if (!shouldCapture) {
+                    micState = "idle"
                     closeRec(); fill = 0; wantSince = 0L; webrtcMic.clear()
                     try { Thread.sleep(20) } catch (_: InterruptedException) { break }
                     continue
@@ -1199,18 +1249,21 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 if (now - webrtcMicAt < WEBRTC_MIC_FRESH_MS) {
                     if (rec != null) { closeRec(); fill = 0 }
                     if (!fromWebRtc) { fromWebRtc = true; emitLog("BLE", "Audio", "mic shared from WebRTC") }
+                    micState = "webrtc"
                     val c = try { webrtcMic.pollFirst(40, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { break }
-                    if (c != null) feed(c.pcm, c.pcm.size, c.rate)
+                    if (c != null) { dShared++; feed(c.pcm, c.pcm.size, c.rate) }
                     continue
                 }
                 if (rec == null) {
                     if (isGw && !loopbackActive && now - wantSince < GW_MIC_GRACE_MS) {
+                        micState = "gw-grace"
                         try { Thread.sleep(20) } catch (_: InterruptedException) { break }
                         continue
                     }
                     recRate = CAPTURE_RATE
                     val opened = openRecorder(CAPTURE_RATE) ?: openRecorder(SAMPLE_RATE).also { recRate = SAMPLE_RATE }
                     if (opened == null) {
+                        micState = "unavailable"
                         if (now - lastFailLog > 5000) { lastFailLog = now; emitLog("ERR", "Audio", "AudioRecord unavailable (RECORD_AUDIO?)") }
                         try { Thread.sleep(500) } catch (_: InterruptedException) { break }
                         continue
@@ -1219,6 +1272,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                     try { if (AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(opened.audioSessionId)?.also { it.enabled = true } } catch (_: Exception) {}
                     try { if (NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(opened.audioSessionId)?.also { it.enabled = true } } catch (_: Exception) {}
                     rs = Resampler(recRate); fill = 0; fromWebRtc = false
+                    micState = "recorder ${recRate}Hz aec=${aec != null} ns=${ns != null}"
                     emitLog("BLE", "Audio", "mic open ${recRate}Hz")
                 }
                 val want = if (recRate == CAPTURE_RATE) inBuf.size else FRAME_SAMPLES
@@ -1228,6 +1282,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                     try { Thread.sleep(20) } catch (_: InterruptedException) { break }
                     continue
                 }
+                dRec++
+                for (k in 0 until read) if (inBuf[k].toInt() != 0) { dRecLive++; break }
                 feed(inBuf, read, recRate)
             }
         } finally { wantMic = false; closeRec() }
@@ -1293,7 +1349,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         try { server?.clearServices() } catch (_: Exception) {}
         try { server?.close() } catch (_: Exception) {}
         gattServer = null; meshChar = null
-        ctrlUntil.clear(); addrRssi.clear(); taps.clear(); rxSpeakerAt.clear(); readyLinks = 0
+        ctrlUntil.clear(); addrRssi.clear(); taps.clear(); rxSpeakerAt.clear(); rxFloor.clear(); readyLinks = 0
     }
 
     private fun stopInternal() {
