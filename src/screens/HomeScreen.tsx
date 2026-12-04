@@ -4,7 +4,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Alert, Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, Modal, FlatList, Platform, Share, StatusBar } from 'react-native';
 import { meshLogger, LogEntry } from '../mesh/meshDebugLogger';
 import { meshAudioDiag, MeshAudioDiag, formatAudioDiag } from '../mesh/meshAudioDiag';
-import { ChannelInfo, useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
+import { ChannelInfo, JoinResult, useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
 import { VadControls } from '../components/VadControls';
 import { useMicTrim } from '../hooks/useMicTrim';
 import { ChannelCard } from '../components/ChannelCard';
@@ -25,6 +25,9 @@ import { accountTag } from '../mesh/pinTag';
 import { requestAuthViaGateway } from '../mesh/MeshRelayManager';
 import { useWanBridge } from '../mesh/useWanBridge';
 import { useWanQuota } from '../hooks/useWanQuota';
+import { useServerMemory } from '../hooks/useServerMemory';
+import { BrowserJoinResult, ServerBrowser } from '../components/ServerBrowser';
+import { VoiceServer, parseServers, roomLabel, serverNameOf } from '../services/servers';
 import { LOCAL_TOKENS, FREE_CHANNELS, MAX_CUSTOM_CHANNELS, MAX_FREE_PER_CHANNEL, Session, isFreeChannel, utcDay } from '../types/session';
 
 const LOGOUT_NOTICES: Record<string, string> = {
@@ -44,6 +47,7 @@ interface ServerRoom {
 
 /** Server participant lists older than this no longer count (WAN lost): mesh and LiveKit take over. */
 const SERVER_ROSTER_TTL_MS = 10000;
+const SERVER_TREE_CACHE_KEY = 'voice_cached_server_tree_v1';
 
 export const HomeScreen: React.FC = () => {
   const [session, setSession] = useState<Session | null>(null);
@@ -59,6 +63,8 @@ export const HomeScreen: React.FC = () => {
   const [isMiniMode, setIsMiniMode] = useState(false);
   const [serverRooms, setServerRooms] = useState<ServerRoom[]>([]);
   const isFetchingRef = useRef(false);
+  const [serverTree, setServerTree] = useState<VoiceServer[]>([]);
+  const [showBrowser, setShowBrowser] = useState(false);
   const [rosterFresh, setRosterFresh] = useState(false);
   const rosterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => { if (rosterTimerRef.current) clearTimeout(rosterTimerRef.current); }, []);
@@ -88,6 +94,8 @@ export const HomeScreen: React.FC = () => {
   }, [pinFocusRequest]);
   const tier = session?.tier ?? 'relay';
   const isPro = tier === 'pro';
+  const memory = useServerMemory(session?.username ?? '');
+  useEffect(() => { if (!session) setShowBrowser(false); }, [session]);
   /** The tier changed: server heartbeat, lease expiry or a duplicate nearby. */
   const applyTier = useCallback((newTier: 'free' | 'pro', wanRemainingSec: number | null) => {
     setSession((s) => (s && s.tier !== 'relay' && s.tier !== newTier ? { ...s, tier: newTier, wanRemainingSec } : s));
@@ -248,15 +256,29 @@ export const HomeScreen: React.FC = () => {
       const key = name.trim().toLowerCase();
       const listed = serverRooms.find((r) => r.name.toLowerCase() === key);
       const heard = nearby.find((n) => n.name.toLowerCase() === key);
-      if (!listed && !heard) return null;
+      const server = serverTree.find((s) => s.subChannels.some((c) => c.roomKey.toLowerCase() === key));
+      const inTree = server?.subChannels.find((c) => c.roomKey.toLowerCase() === key);
+      const remembered = memory.history.find((e) => e.room.toLowerCase() === key);
+      if (!listed && !heard && !inTree && !remembered) return null;
       return {
-        name: listed?.name ?? heard?.name ?? name,
-        listed: Boolean(listed),
-        listedHasPin: listed?.hasPin ?? false,
+        name: listed?.name ?? inTree?.roomKey ?? heard?.name ?? remembered?.room ?? name,
+        listed: Boolean(listed || inTree || remembered),
+        listedHasPin: listed?.hasPin ?? server?.hasPin ?? remembered?.hasPin ?? false,
         tags: heard?.tags ?? [],
+        remembered: !listed && !heard && !inTree,
+        knownPin: memory.pinOf(name),
       };
     };
-  }, [serverRooms, nearby]);
+  }, [serverRooms, serverTree, nearby, memory]);
+
+  // Every channel entered, however it was joined, goes into Pinned & Recent.
+  const recordedRef = useRef(new Set<string>());
+  useEffect(() => {
+    for (const c of channels) {
+      if (!recordedRef.current.has(c.name)) memory.recordJoin(c.name, getPin(c.name));
+    }
+    recordedRef.current = new Set(channels.map((c) => c.name));
+  }, [channels, getPin, memory.recordJoin]);
   const guestChannel = tier === 'free' ? channels.find((c) => !isFreeChannel(c.name))?.name : undefined;
 
   const wanRemaining = useWanQuota(
@@ -352,6 +374,7 @@ export const HomeScreen: React.FC = () => {
       setIsMiniMode(false);
       setShowAccount(false);
       setServerRooms([]);
+      setServerTree([]);
       setSession(null);
     } finally {
       loggingOutRef.current = false;
@@ -389,6 +412,13 @@ export const HomeScreen: React.FC = () => {
         }));
         setServerRooms((prev) => (JSON.stringify(prev) === JSON.stringify(mapped) ? prev : mapped));
         setRosterFresh(true);
+        // Only a T2/T3 session is sent the tree.
+        if (Array.isArray(data.servers)) {
+          const tree = parseServers(data.servers);
+          const json = JSON.stringify(tree);
+          setServerTree((prev) => (JSON.stringify(prev) === json ? prev : tree));
+          AsyncStorage.setItem(SERVER_TREE_CACHE_KEY, json).catch(() => {});
+        }
         // Before the lease: one signed after the list stands.
         if (data.revocations) await applyRevocationList(data.revocations);
         if (sentToken && (data.tier === 'free' || data.tier === 'pro')) {
@@ -420,6 +450,11 @@ export const HomeScreen: React.FC = () => {
       if (!raw) return;
       const cached: ServerRoom[] = JSON.parse(raw).map((r: ServerRoom) => ({ ...r, numParticipants: 0, participants: [] }));
       setServerRooms((prev) => (prev.length > 0 ? prev : cached));
+    }).catch(() => {});
+    AsyncStorage.getItem(SERVER_TREE_CACHE_KEY).then((raw) => {
+      if (!raw) return;
+      const cached = parseServers(JSON.parse(raw)).map((s) => ({ ...s, subChannels: s.subChannels.map((c) => ({ ...c, activeCount: 0 })) }));
+      setServerTree((prev) => (prev.length > 0 ? prev : cached));
     }).catch(() => {});
   }, [session?.serverIp]);
 
@@ -495,10 +530,10 @@ export const HomeScreen: React.FC = () => {
   const isAllAudioMuted = channels.length > 0 && channels.every((c) => !c.isListening);
   const isAllMicsMuted = channels.length > 0 && channels.every((c) => c.isMuted);
 
-  const handleAction = async (mode: 'join' | 'create', targetCode = channelCode, targetPin = channelPin) => {
+  const handleAction = async (mode: 'join' | 'create', targetCode = channelCode, targetPin = channelPin): Promise<JoinResult> => {
     if (mode === 'create' && targetPin.trim() && !/^\d{4}$/.test(targetPin.trim())) {
       Alert.alert('Channel Notice', 'The PIN must be 4 digits, or leave it empty.');
-      return;
+      return 'failed';
     }
     const name = targetCode.trim();
     if (tier === 'free' && !isFreeChannel(name)) guestRef.current.add(name.toLowerCase());
@@ -510,6 +545,9 @@ export const HomeScreen: React.FC = () => {
       setPromptPin('');
       setIsFormExpanded(false);
       await fetchServerRooms();
+    } else if (result === 'missing' && name.includes(' / ')) {
+      // Sub-channels are added from the server browser, not created as channels.
+      Alert.alert('Channel not found', `"${name}" no longer exists.`);
     } else if (result === 'missing') {
       // Join never creates: that takes a second, explicit tap.
       Alert.alert(
@@ -519,7 +557,10 @@ export const HomeScreen: React.FC = () => {
           ? [{ text: 'Cancel', style: 'cancel' }, { text: 'Create Channel', onPress: () => { handleAction('create', name, targetPin); } }]
           : undefined,
       );
+    } else if (result === 'badpin') {
+      memory.setPin(name, '');
     }
+    return result;
   };
 
   const handleSelectServerRoom = async (room: ServerRoom) => {
@@ -529,7 +570,11 @@ export const HomeScreen: React.FC = () => {
       return;
     }
     const heard = nearby.find((n) => n.name.toLowerCase() === room.name.toLowerCase());
-    if (room.hasPin || heard?.tags.some((t) => t !== 0)) {
+    const locked = room.hasPin || heard?.tags.some((t) => t !== 0);
+    // A server unlocked before is not asked for its PIN again.
+    const cached = locked ? memory.pinOf(room.name) : '';
+    if (cached && (await handleAction('join', room.name, cached)) !== 'badpin') return;
+    if (locked) {
       setPinPrompt(room.name);
       setPromptPin('');
       setPinFocusRequest((n) => n + 1);
@@ -537,6 +582,22 @@ export const HomeScreen: React.FC = () => {
       setPinPrompt(null);
       await handleAction('join', room.name, '');
     }
+  };
+
+  const joinFromBrowser = async (room: string, pin: string, hasPin: boolean): Promise<BrowserJoinResult> => {
+    const entry = visibleRooms.find((r) => r.name.toLowerCase() === room.toLowerCase());
+    if (tier === 'free' && entry && freeCountOn(entry) >= MAX_FREE_PER_CHANNEL) {
+      Alert.alert('Channel Notice', `${room} already has ${MAX_FREE_PER_CHANNEL} Free devices.`);
+      return 'failed';
+    }
+    // Like TeamSpeak, moving within a server leaves the channel you were in (free accounts hold one anyway).
+    const server = serverNameOf(room).toLowerCase();
+    const siblings = channels.map((c) => c.name).filter((n) => serverNameOf(n).toLowerCase() === server);
+    const result = await handleAction('join', room, hasPin ? pin : '');
+    if (result === 'badpin') return 'locked';
+    if (result !== 'joined') return 'failed';
+    for (const name of siblings) await leaveChannel(name);
+    return 'joined';
   };
 
   const handleLeave = async (name: string) => {
@@ -550,6 +611,7 @@ export const HomeScreen: React.FC = () => {
     }
     await updateAccount((a) => ({ ...a, locked: true }));
     setServerRooms([]);
+    setServerTree([]);
     setSession(null);
   };
 
@@ -709,12 +771,13 @@ export const HomeScreen: React.FC = () => {
           )}
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
             <TouchableOpacity
-              onPress={toggleAudioRoute}
+              onPress={() => setShowBrowser(true)}
+              accessibilityLabel="Open Server Browser"
               style={{
                 flex: 1,
-                backgroundColor: audioRoute === 'speaker' ? '#1D4ED8' : '#1E2430',
+                backgroundColor: '#1D4ED8',
                 borderWidth: 1,
-                borderColor: audioRoute === 'speaker' ? '#3B82F6' : '#323A4B',
+                borderColor: '#3B82F6',
                 paddingVertical: 10,
                 paddingHorizontal: 12,
                 borderRadius: 10,
@@ -722,13 +785,13 @@ export const HomeScreen: React.FC = () => {
               }}
             >
               <Text numberOfLines={1} style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '700' }}>
-                {audioRoute === 'speaker' ? 'Audio: Speaker' : 'Audio: Earpiece'}
+                Servers
               </Text>
             </TouchableOpacity>
 
             <TouchableOpacity
               onPress={() => setIsVadExpanded((prev) => !prev)}
-              accessibilityLabel="Toggle Microphone VAD Settings"
+              accessibilityLabel="Toggle Audio and Microphone Settings"
               style={{
                 backgroundColor: isVadExpanded ? '#14532D' : '#1E2430',
                 borderWidth: 1,
@@ -741,7 +804,7 @@ export const HomeScreen: React.FC = () => {
                 gap: 6,
               }}
             >
-              <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '700' }}>VOD</Text>
+              <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '700' }}>⚙ VOD</Text>
               <View
                 style={{
                   width: 7,
@@ -771,6 +834,17 @@ export const HomeScreen: React.FC = () => {
               </TouchableOpacity>
             )}
           </View>
+
+          {activeMeshChannel !== '' && (
+            <TouchableOpacity
+              onPress={() => setShowBrowser(true)}
+              style={{ backgroundColor: '#000000', borderWidth: 1, borderColor: '#22C55E', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 7 }}
+            >
+              <Text numberOfLines={1} style={{ color: '#4ADE80', fontSize: 12, fontWeight: '700' }}>
+                {roomLabel(activeMeshChannel)}
+              </Text>
+            </TouchableOpacity>
+          )}
 
           {meshState.statusVisible && Boolean(meshState.statusText) && (
   <View
@@ -808,6 +882,8 @@ export const HomeScreen: React.FC = () => {
                 isSpeaking={isSpeaking}
                 noiseCancellation={noiseCancellation}
                 onToggleNoiseCancellation={() => setNoiseCancellation((prev) => !prev)}
+                audioRoute={audioRoute}
+                onToggleAudioRoute={toggleAudioRoute}
               />
             </View>
           )}
@@ -989,6 +1065,30 @@ export const HomeScreen: React.FC = () => {
 
       </ScrollView>
     </SafeAreaView>
+
+    <ServerBrowser
+      visible={showBrowser}
+      onClose={() => setShowBrowser(false)}
+      tier={tier}
+      authToken={session.authToken}
+      servers={serverTree}
+      online={rosterFresh}
+      history={memory.history}
+      nearby={(tier === 'relay' ? [] : nearby).map((n) => ({
+        name: n.name,
+        hasPin: n.tags.some((t) => t !== 0),
+        count: roomCount({ name: n.name, numParticipants: 0, participants: [], hasPin: false }),
+      }))}
+      freeRooms={visibleRooms.filter((r) => isFreeChannel(r.name)).map((r) => ({ name: r.name, hasPin: false, count: roomCount(r) }))}
+      wanRemainingSec={wanRemaining}
+      joinedRooms={channels.map((c) => c.name)}
+      countOf={(name, serverCount) => roomCount({ name, numParticipants: serverCount, participants: [], hasPin: false })}
+      cachedPin={memory.pinOf}
+      onJoin={joinFromBrowser}
+      onTogglePin={memory.togglePin}
+      onPinUnlocked={memory.setPin}
+      onRefresh={fetchServerRooms}
+    />
 
     <AccountModal
       visible={showAccount && !isRelayOnly}

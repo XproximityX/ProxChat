@@ -18,10 +18,14 @@ export interface ChannelInfo {
   listedHasPin: boolean;
   /** PIN tags heard over BLE (0 = no PIN); empty = not heard nearby. */
   tags: number[];
+  /** Known only from this phone's server memory. */
+  remembered?: boolean;
+  /** The PIN that unlocked this channel's server before. */
+  knownPin?: string;
 }
 
 /** 'missing': no such channel anywhere we can see, so only an explicit Create may make it. */
-export type JoinResult = 'joined' | 'missing' | 'failed';
+export type JoinResult = 'joined' | 'missing' | 'badpin' | 'failed';
 
 interface HookProps {
   config: {
@@ -367,13 +371,14 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       } else if (custom && Array.from(memberships.current.keys()).filter(n => !isFreeChannel(n)).length >= MAX_CUSTOM_CHANNELS) {
         return refuse(`You are already in ${MAX_CUSTOM_CHANNELS} custom channels.`);
       }
-      if (mode === 'create' && info) return refuse(`Channel "${name}" already exists. Use Join instead.`);
+      if (mode === 'create' && info && !info.remembered) return refuse(`Channel "${name}" already exists. Use Join instead.`);
 
       const member: Membership = { pin: rawPin.trim(), mode, connecting: false, verified: false, blocked: false, retryAt: 0 };
       memberships.current.set(name, member);
-      const reject = (message: string, title?: string) => {
+      const reject = (message: string, title?: string): JoinResult => {
         if (memberships.current.get(name) === member) memberships.current.delete(name);
-        return refuse(message, title);
+        refuse(message, title);
+        return title === 'Invalid PIN' ? 'badpin' : 'failed';
       };
       const missing = (): JoinResult => {
         if (memberships.current.get(name) === member) memberships.current.delete(name);
@@ -406,10 +411,10 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
           else if (!locked.includes(pinTag(name, member.pin))) return reject(`Wrong PIN for ${name}.`, 'Invalid PIN');
           member.verified = true;
         } else if (info?.listed) {
-          if (info.listedHasPin) {
+          if (!info.listedHasPin) member.pin = '';
+          else if (!info.knownPin || member.pin !== info.knownPin) {
             return reject(`The PIN for ${name} cannot be checked: no server connection and nobody on it nearby.`);
           }
-          member.pin = '';
         } else {
           return missing();
         }

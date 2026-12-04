@@ -9,6 +9,8 @@ interface VadControlsProps {
   isSpeaking: boolean;
   noiseCancellation: boolean;
   onToggleNoiseCancellation: () => void;
+  audioRoute: 'speaker' | 'earpiece';
+  onToggleAudioRoute: () => void;
 }
 
 interface GateLevel {
@@ -68,6 +70,8 @@ export const VadControls: React.FC<VadControlsProps> = ({
   isSpeaking,
   noiseCancellation,
   onToggleNoiseCancellation,
+  audioRoute,
+  onToggleAudioRoute,
 }) => {
   const width = useRef(0);
   const change = (db: number) => onChangeTrim(Math.max(-MIC_TRIM_LIMIT_DB, Math.min(MIC_TRIM_LIMIT_DB, Math.round(db))));
@@ -92,6 +96,19 @@ export const VadControls: React.FC<VadControlsProps> = ({
         >
           <Text style={[styles.ncText, noiseCancellation ? styles.ncTextOn : styles.ncTextOff]}>
             Noise Cancel: {noiseCancellation ? 'ON' : 'OFF'}
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      <View style={styles.outputRow}>
+        <Text style={styles.trimLabel}>Audio Output</Text>
+        <TouchableOpacity
+          onPress={onToggleAudioRoute}
+          accessibilityLabel="Switch speaker or earpiece"
+          style={[styles.ncBtn, audioRoute === 'speaker' ? styles.ncBtnOn : styles.ncBtnOff]}
+        >
+          <Text style={[styles.ncText, audioRoute === 'speaker' ? styles.ncTextOn : styles.ncTextOff]}>
+            {audioRoute === 'speaker' ? 'Speaker' : 'Earpiece'}
           </Text>
         </TouchableOpacity>
       </View>
@@ -187,6 +204,12 @@ const styles = StyleSheet.create({
   statusBadgeSpeaking: {
     color: '#4ADE80',
     backgroundColor: '#14532D',
+  },
+  outputRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 10,
   },
   ncBtn: {
     paddingHorizontal: 10,
