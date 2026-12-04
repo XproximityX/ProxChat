@@ -6,7 +6,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { API_BASE_URL } from '../config/serverEndpoints';
 
-export const CATEGORIES = ['Industrial & Trades', 'Off-Grid & Prep', 'Outdoor & Marine', 'General', 'Corporate'] as const;
+/** A category the app does not know (an older 'Corporate' server) is shown under General. */
+export const CATEGORIES = ['Industrial & Trades', 'Off-Grid & Prep', 'Outdoor & Marine', 'General'] as const;
 export type Category = (typeof CATEGORIES)[number];
 export type Visibility = 'public' | 'unlisted';
 
@@ -14,6 +15,8 @@ export const MAIN = 'Main';
 /** Plan limits, enforced by the server. Sub-channels include Main. */
 export const MAX_SERVERS_PER_USER = 1;
 export const MAX_SUBCHANNELS_PER_SERVER = 8;
+/** The mesh carries 24 bytes of a channel name: a longer server name would leave no room for sub-channel names. */
+export const MAX_SERVER_NAME = 20;
 export const RECENT_MS = 72 * 3600_000;
 const SEPARATOR = ' / ';
 const REQUEST_TIMEOUT_MS = 6000;

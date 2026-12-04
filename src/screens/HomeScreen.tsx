@@ -48,6 +48,8 @@ interface ServerRoom {
 /** Server participant lists older than this no longer count (WAN lost): mesh and LiveKit take over. */
 const SERVER_ROSTER_TTL_MS = 10000;
 const SERVER_TREE_CACHE_KEY = 'voice_cached_server_tree_v1';
+/** Per account: another one signing in on this phone must not see them. */
+const myServersCacheKey = (user: string) => `voice_cached_my_servers_v1:${user.toLowerCase()}`;
 
 export const HomeScreen: React.FC = () => {
   const [session, setSession] = useState<Session | null>(null);
@@ -62,6 +64,8 @@ export const HomeScreen: React.FC = () => {
   const isFetchingRef = useRef(false);
   const [serverTree, setServerTree] = useState<VoiceServer[]>([]);
   const [ownedServers, setOwnedServers] = useState<string[]>([]);
+  /** This account's servers with all their sub-channels, also unlisted and long-empty ones. */
+  const [myServers, setMyServers] = useState<VoiceServer[]>([]);
   const [showBrowser, setShowBrowser] = useState(false);
   const [rosterFresh, setRosterFresh] = useState(false);
   const rosterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -374,6 +378,7 @@ export const HomeScreen: React.FC = () => {
       setServerRooms([]);
       setServerTree([]);
       setOwnedServers([]);
+      setMyServers([]);
       setSession(null);
     } finally {
       loggingOutRef.current = false;
@@ -418,6 +423,11 @@ export const HomeScreen: React.FC = () => {
           setServerTree((prev) => (JSON.stringify(prev) === json ? prev : tree));
           AsyncStorage.setItem(SERVER_TREE_CACHE_KEY, json).catch(() => {});
         }
+        if (Array.isArray(data.myServers)) {
+          const mine = parseServers(data.myServers);
+          setMyServers((prev) => (JSON.stringify(prev) === JSON.stringify(mine) ? prev : mine));
+          AsyncStorage.setItem(myServersCacheKey(session.username), JSON.stringify(mine)).catch(() => {});
+        }
         if (Array.isArray(data.ownedServers)) {
           const names: string[] = data.ownedServers.map(String);
           setOwnedServers((prev) => (JSON.stringify(prev) === JSON.stringify(names) ? prev : names));
@@ -453,6 +463,11 @@ export const HomeScreen: React.FC = () => {
       if (!raw) return;
       const cached: ServerRoom[] = JSON.parse(raw).map((r: ServerRoom) => ({ ...r, numParticipants: 0, participants: [] }));
       setServerRooms((prev) => (prev.length > 0 ? prev : cached));
+    }).catch(() => {});
+    AsyncStorage.getItem(myServersCacheKey(session.username)).then((raw) => {
+      if (!raw) return;
+      const cached = parseServers(JSON.parse(raw)).map((s) => ({ ...s, subChannels: s.subChannels.map((c) => ({ ...c, activeCount: 0 })) }));
+      setMyServers((prev) => (prev.length > 0 ? prev : cached));
     }).catch(() => {});
     AsyncStorage.getItem(SERVER_TREE_CACHE_KEY).then((raw) => {
       if (!raw) return;
@@ -585,6 +600,11 @@ export const HomeScreen: React.FC = () => {
     return 'joined';
   };
 
+  /** Who is in a channel: LiveKit, the server roster and mesh peers. */
+  const participantsOf = (name: string) =>
+    displayChannels.find((c) => c.name.toLowerCase() === name.toLowerCase())?.activeSpeakers
+      ?? mergeParticipants(name, [], rosterFor(name), meshState.peers);
+
   const handleLeave = async (name: string) => {
     await leaveChannel(name);
     await fetchServerRooms();
@@ -598,6 +618,7 @@ export const HomeScreen: React.FC = () => {
     setServerRooms([]);
     setServerTree([]);
     setOwnedServers([]);
+    setMyServers([]);
     setSession(null);
   };
 
@@ -1010,6 +1031,8 @@ export const HomeScreen: React.FC = () => {
       authToken={session.authToken}
       servers={serverTree}
       ownedServers={ownedServers}
+      myServers={myServers}
+      participantsOf={participantsOf}
       online={rosterFresh}
       history={memory.history}
       nearby={(tier === 'relay' ? [] : nearby).map((n) => ({
