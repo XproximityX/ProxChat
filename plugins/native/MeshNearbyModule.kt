@@ -67,6 +67,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         const val JITTER_MAX       = 14         // hard latency cap, then trim back to the prebuffer
         const val JITTER_FLUSH_MS  = 100L       // play a short tail even if it never reached the prebuffer
         const val STREAM_IDLE_MS   = 5_000L
+        const val MAX_STREAMS      = 16         // talkers with a jitter buffer at once
+        const val RX_SPEAKER_MS    = 100L       // UI playback indicator: one event per talker per 100 ms at most
         const val WEBRTC_MIC_FRESH_MS = 300L    // WebRTC samples newer than this => WebRTC owns the mic
         const val GW_MIC_GRACE_MS  = 1_500L     // GW: let LiveKit publish first before opening our own recorder
         const val REQ_MTU        = 247
@@ -326,6 +328,18 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         statCount[i] = 0; statAt[i] = now
         emit("MeshPacketStat", m)
     }
+    /** UI playback indicator for a talker whose voice was accepted for playback (JS holds it ~300 ms). bleHandler only. */
+    private val rxSpeakerAt = HashMap<String, Long>()
+    private fun emitRxSpeaker(sender: String, ch: String) {
+        if (sender.isEmpty()) return
+        val now = SystemClock.uptimeMillis()
+        val key = ch.lowercase() + "|" + sender
+        if (now - (rxSpeakerAt[key] ?: 0L) < RX_SPEAKER_MS) return
+        if (rxSpeakerAt.size >= 64) rxSpeakerAt.values.removeAll { now - it > 1000 }
+        rxSpeakerAt[key] = now
+        val m = Arguments.createMap(); m.putString("sender", sender); m.putString("channel", ch)
+        emit("MeshRxVoice", m)
+    }
     private fun emitPeers() {
         recomputeRoute()
         val arr = Arguments.createArray(); val now = System.currentTimeMillis()
@@ -496,7 +510,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         }
         if (isVoice(type) && !self && data.size > hdr && !(fromWan && wanMuted) && shouldPlay(sender, ch, tag)) {
             emitStat("rx")
-            enqueuePlayback(sender, decodeFramedAdpcm(data, hdr, data.size - hdr))
+            if (enqueuePlayback(sender, decodeFramedAdpcm(data, hdr, data.size - hdr))) emitRxSpeaker(sender, ch)
         }
         if (type == 0x03.toByte() && !self && data.size > hdr) {
             val json = String(data, hdr, data.size - hdr, Charsets.UTF_8)
@@ -562,7 +576,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         val tag = pinTagOf(channel)
         if (play && !wanMuted && shouldPlay(sender, wireName(channel), tag)) {
             emitStat("rx")
-            enqueuePlayback(sender, decodeFramedAdpcm(p, hdr, p.size - hdr))
+            if (enqueuePlayback(sender, decodeFramedAdpcm(p, hdr, p.size - hdr))) emitRxSpeaker(sender, channel)
         }
         if (flood) floodPacket(buildPacket(TYPE_VOICE, MAX_TTL, pid, false, sender, channel, p.copyOfRange(hdr, p.size), FLAG_WAN, tag))
     }
@@ -996,16 +1010,23 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     }
 
     // ───────────────────────────── Audio ─────────────────────────────
-    private fun enqueuePlayback(sender: String, samples: ShortArray) {
-        if (samples.isEmpty()) return
+    /** False when the frame was not queued (empty, or too many talkers at once). */
+    private fun enqueuePlayback(sender: String, samples: ShortArray): Boolean {
+        if (samples.isEmpty()) return false
         val now = SystemClock.uptimeMillis()
         rxLock.withLock {
-            val st = streams.getOrPut(sender) { RxStream() }
+            var st = streams[sender]
+            if (st == null) {
+                if (streams.size >= MAX_STREAMS) streams.values.removeAll { it.q.isEmpty() && now - it.lastAt > STREAM_IDLE_MS }
+                if (streams.size >= MAX_STREAMS) return false
+                st = RxStream(); streams[sender] = st
+            }
             if (st.q.isEmpty()) st.firstAt = now
             st.q.addLast(samples); st.lastAt = now
             if (st.q.size > JITTER_MAX) while (st.q.size > JITTER_PREBUFFER) st.q.removeFirst()
             rxCond.signal()
         }
+        return true
     }
 
     /** Caller holds rxLock. Pulls one 20 ms frame from every playing talker and mixes them; null = silence. */
@@ -1272,7 +1293,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         try { server?.clearServices() } catch (_: Exception) {}
         try { server?.close() } catch (_: Exception) {}
         gattServer = null; meshChar = null
-        ctrlUntil.clear(); addrRssi.clear(); taps.clear(); readyLinks = 0
+        ctrlUntil.clear(); addrRssi.clear(); taps.clear(); rxSpeakerAt.clear(); readyLinks = 0
     }
 
     private fun stopInternal() {

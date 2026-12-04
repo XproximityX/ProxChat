@@ -5,7 +5,7 @@ import { ChannelState } from '../types/channel';
 import { API_BASE_URL, LIVEKIT_WS_URL } from '../config/serverEndpoints';
 import { applyAudioRoute, AudioRoute, holdAudioSession, releaseAudioSession } from '../services/audioSession';
 import { LOCAL_TOKENS, MAX_CUSTOM_CHANNELS, Tier, isFreeChannel } from '../types/session';
-import { displayIdentity } from '../utils/participants';
+import { displayIdentity, matchesWire } from '../utils/participants';
 
 export type { AudioRoute };
 
@@ -45,6 +45,9 @@ class TokenError extends Error {
 }
 
 const RECOVERY_INTERVAL_MS = 4000;
+/** Talker indicator for voice played from the BLE mesh: native reports at most every 100 ms per talker. */
+const BLE_SPEAKER_HOLD_MS = 300;
+const WAN_PROXY_SPEAKER_HOLD_MS = 550;
 const TOKEN_TIMEOUT_MS = 6000;
 const REFUSED_RETRY_MS = 60000;
 const FATAL_DISCONNECTS: (DisconnectReason | undefined)[] = [
@@ -89,7 +92,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   /** Users heard through a WAN proxy: they have no LiveKit track to read a speaking state from. */
   const meshSpeakers = useRef<Map<string, number>>(new Map());
   const markMeshSpeaker = useCallback((channel: string, username: string) => {
-    meshSpeakers.current.set(`${channel}|${username}`, Date.now() + 550);
+    meshSpeakers.current.set(`${channel}|${username}`, Date.now() + WAN_PROXY_SPEAKER_HOLD_MS);
   }, []);
 
   const canUseWan = useCallback(
@@ -462,6 +465,64 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     return () => sub.remove();
   }, [isRoomLive]);
 
+  /** Recomputes who is talking in each channel; called by the 150 ms poll and at once on BLE talk-spurt edges. */
+  const publishSpeaking = useCallback(() => {
+    const now = Date.now();
+    const localGated = now < holdUntil.current;
+    setIsSpeaking(localGated);
+
+    const user = configRef.current.username.trim() || 'You';
+    const activeRemoteIds = new Set<string>();
+    remoteSpeakers.current.forEach(set => set.forEach(id => activeRemoteIds.add(id)));
+    // Pruned here, not per channel: with no channel joined expired entries were never removed.
+    meshSpeakers.current.forEach((until, key) => {
+      if (now >= until) meshSpeakers.current.delete(key);
+    });
+
+    const nextSpeaking: Record<string, string[]> = {};
+    for (const ch of channelsRef.current) {
+      const list: string[] = [];
+      if (localGated && !ch.isMuted) list.push(user);
+      rooms.current.get(ch.name)?.remoteParticipants.forEach(p => {
+        const hasLiveAudio = Array.from(p.audioTrackPublications.values()).some(pub => !pub.isMuted);
+        if (hasLiveAudio && activeRemoteIds.has(p.identity) && !list.includes(p.identity)) list.push(p.identity);
+      });
+      meshSpeakers.current.forEach((_until, key) => {
+        if (!key.startsWith(`${ch.name}|`)) return;
+        const who = key.slice(ch.name.length + 1);
+        if (!list.includes(who)) list.push(who);
+      });
+      nextSpeaking[ch.name] = list;
+    }
+    // A new object every 150 ms re-rendered the whole screen and reposted the notification 7x per second.
+    setSpeakingUsers(prev => (sameSpeaking(prev, nextSpeaking) ? prev : nextSpeaking));
+  }, []);
+
+  // BLE playback indicator: native reports every voice frame it accepted for playback (both platforms, throttled to
+  // one event per talker per 100 ms). Shown like a LiveKit talker and cleared ~300 ms after the last frame.
+  useEffect(() => {
+    if (!NativeModules.MeshNearbyModule) return;
+    const emitter = new NativeEventEmitter(NativeModules.MeshNearbyModule);
+    let decay: ReturnType<typeof setTimeout> | null = null;
+    const sub = emitter.addListener('MeshRxVoice', (evt: { sender?: string; channel?: string }) => {
+      const raw = evt?.channel ?? '';
+      const ch = channelsRef.current.find(c => matchesWire(raw, raw, c.name));
+      const who = (evt?.sender ?? '').replace(/^(GW|P2P):/, '');
+      if (!ch || !who) return;
+      const key = `${ch.name}|${who}`;
+      const now = Date.now();
+      const rising = (meshSpeakers.current.get(key) ?? 0) <= now;
+      meshSpeakers.current.set(key, Math.max(meshSpeakers.current.get(key) ?? 0, now + BLE_SPEAKER_HOLD_MS));
+      if (rising) publishSpeaking();
+      if (decay) clearTimeout(decay);
+      decay = setTimeout(() => { decay = null; publishSpeaking(); }, BLE_SPEAKER_HOLD_MS + 20);
+    });
+    return () => {
+      sub.remove();
+      if (decay) clearTimeout(decay);
+    };
+  }, [publishSpeaking]);
+
   useEffect(() => {
     let busy = false;
     const timer = setInterval(async () => {
@@ -493,38 +554,13 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
           }
         }
 
-        const localGated = Date.now() < holdUntil.current;
-        setIsSpeaking(localGated);
-
-        const user = config.username.trim() || 'You';
-        const activeRemoteIds = new Set<string>();
-        remoteSpeakers.current.forEach(set => set.forEach(id => activeRemoteIds.add(id)));
-
-        const nextSpeaking: Record<string, string[]> = {};
-        for (const ch of channelsRef.current) {
-          const list: string[] = [];
-          if (localGated && !ch.isMuted) list.push(user);
-          rooms.current.get(ch.name)?.remoteParticipants.forEach(p => {
-            const hasLiveAudio = Array.from(p.audioTrackPublications.values()).some(pub => !pub.isMuted);
-            if (hasLiveAudio && activeRemoteIds.has(p.identity) && !list.includes(p.identity)) list.push(p.identity);
-          });
-          meshSpeakers.current.forEach((until, key) => {
-            if (Date.now() >= until) meshSpeakers.current.delete(key);
-            else if (key.startsWith(`${ch.name}|`)) {
-              const who = key.slice(ch.name.length + 1);
-              if (!list.includes(who)) list.push(who);
-            }
-          });
-          nextSpeaking[ch.name] = list;
-        }
-        // A new object every 150 ms re-rendered the whole screen and reposted the notification 7x per second.
-        setSpeakingUsers(prev => (sameSpeaking(prev, nextSpeaking) ? prev : nextSpeaking));
+        publishSpeaking();
       } finally {
         busy = false;
       }
     }, 150);
     return () => clearInterval(timer);
-  }, [config.vadThreshold, config.username]);
+  }, [config.vadThreshold, publishSpeaking]);
 
   useEffect(
     () => () => {

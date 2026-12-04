@@ -13,8 +13,9 @@ type LogListener = (logs: LogEntry[]) => void;
 class MeshDebugLogger {
   private logs: LogEntry[] = [];
   private listeners: Set<LogListener> = new Set();
-  private maxLogs = 300;
+  private maxLogs = 200;
   private seq = 0;
+  private notifyTimer: ReturnType<typeof setTimeout> | null = null;
 
   private formatTime(date: Date): string {
     const hh = String(date.getHours()).padStart(2, '0');
@@ -33,10 +34,8 @@ class MeshDebugLogger {
       message,
     };
     this.logs.unshift(entry);
-    if (this.logs.length > this.maxLogs) {
-      this.logs.pop();
-    }
-    this.notify();
+    if (this.logs.length > this.maxLogs) this.logs.length = this.maxLogs;
+    this.scheduleNotify();
   }
 
   info(tag: string, msg: string) { this.log('INFO', tag, msg); }
@@ -59,7 +58,7 @@ class MeshDebugLogger {
 
   clear() {
     this.logs = [];
-    this.notify();
+    this.scheduleNotify();
   }
 
   exportText(): string {
@@ -68,7 +67,18 @@ class MeshDebugLogger {
       .join('\n');
   }
 
+  /** At most 4 snapshots a second, and none without a listener: a copy per line during a native log burst kept
+   *  the JS thread and GC busy for nothing. */
+  private scheduleNotify() {
+    if (this.listeners.size === 0 || this.notifyTimer) return;
+    this.notifyTimer = setTimeout(() => {
+      this.notifyTimer = null;
+      this.notify();
+    }, 250);
+  }
+
   private notify() {
+    if (this.listeners.size === 0) return;
     const snapshot = [...this.logs];
     this.listeners.forEach((fn) => fn(snapshot));
   }
