@@ -28,72 +28,6 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
 
-/** Voice gate with an ambient-compensating noise floor, in dBFS over 20 ms frames (same as iOS). */
-private class TxGate {
-    var floorDb = -50.0
-        private set
-    var thresholdDb = -38.0
-        private set
-    private val window = ArrayDeque<Double>()      // last 1 s of levels
-    private var hang = 0
-    private var lastAt = 0L
-    private var channel = ""
-
-    fun process(db: Double, now: Long, ch: String, trimDb: Double, boostDb: Double): Boolean {
-        // Neither a hangover nor the level history carries over a pause in capture (mute) or onto another channel.
-        if (now - lastAt > 300 || ch != channel) { hang = 0; window.clear() }
-        lastAt = now; channel = ch
-        // Digital silence (muted or dead input) says nothing about the room.
-        if (db > -90) {
-            window.addLast(db)
-            if (window.size > WINDOW_FRAMES) window.removeFirst()
-        }
-        thresholdDb = minOf(-3.0, floorDb + margin(floorDb) - trimDb)
-        val boost = if (hang == 0) boostDb else 0.0
-        val loud = db > minOf(-3.0, thresholdDb + boost)
-        if (loud) hang = HANG_FRAMES
-        val open = loud || hang > 0
-        if (!loud && hang > 0) hang--
-        if (db > -90) adapt(db, open)
-        return open
-    }
-
-    /** Speech swings by well over 5 dB within a second; machinery does not. Steady sound is therefore learned even while
-     *  it holds the gate open (walking into a plant room), otherwise the floor is frozen during speech and hangover. */
-    private fun adapt(db: Double, speech: Boolean) {
-        var target = db
-        var rate = 0.0                             // fraction of the gap closed per frame
-        val sorted = if (window.size == WINDOW_FRAMES) window.sorted() else null
-        if (sorted != null && sorted[WINDOW_FRAMES * 9 / 10] - sorted[WINDOW_FRAMES / 10] < 5) {
-            target = sorted[WINDOW_FRAMES / 2]; rate = 0.08         // ~0.25 s
-        } else if (db < floorDb) {
-            rate = 0.064                                            // ~0.3 s
-        } else if (!speech) {
-            rate = 0.013                                            // ~1.5 s
-        }
-        floorDb = (floorDb + (target - floorDb) * rate).coerceIn(-62.0, -6.0)
-    }
-
-    /** Required level above the floor: wide in quiet rooms, narrow where the mic's AGC compresses loud ambience. */
-    private fun margin(floor: Double): Double {
-        if (floor <= CURVE[0].first) return CURVE[0].second
-        for (i in 1 until CURVE.size) {
-            val (x1, y1) = CURVE[i]
-            if (floor <= x1) {
-                val (x0, y0) = CURVE[i - 1]
-                return y0 + (y1 - y0) * (floor - x0) / (x1 - x0)
-            }
-        }
-        return CURVE.last().second
-    }
-
-    private companion object {
-        const val WINDOW_FRAMES = 50
-        const val HANG_FRAMES = 23                 // 460 ms, so word endings are not clipped
-        val CURVE = listOf(-50.0 to 12.0, -38.0 to 8.0, -18.0 to 4.5, -12.0 to 3.5)
-    }
-}
-
 /**
  * BLE GATT voice mesh — Android counterpart of MeshNearbyModule.swift.
  *
@@ -137,7 +71,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         const val RX_SPEAKER_MS    = 100L       // UI playback indicator: one event per talker per 100 ms at most
         const val RX_VOICE_RMS     = 0.010f     // -40 dBFS: an open mic in a quiet room stays below this (same as iOS)
         const val RX_FLOOR_RATIO   = 2.5f       // and a noisy mic must rise this far above its own floor
-        const val RX_ECHO_BOOST_DB = 14.0      // on the TX gate while our speaker plays voice (same as iOS)
+        const val TX_VOICE_RMS     = 0.01259f   // TX noise gate: -38 dBFS (same as iOS)
+        const val TX_HANG_FRAMES   = 23         // 460 ms of 20 ms frames (at least 450 ms), so word endings are not clipped
+        const val RX_ECHO_GATE     = 5.0f       // +14 dB on the TX gate while our speaker plays voice (same as iOS)
         const val RX_ECHO_TAIL_MS  = 300L       // and for the acoustic tail after it
         const val WEBRTC_MIC_FRESH_MS = 300L    // WebRTC samples newer than this => WebRTC owns the mic
         const val GW_MIC_GRACE_MS  = 1_500L     // GW: let LiveKit publish first before opening our own recorder
@@ -386,8 +322,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     @Volatile private var lastRxAudioPlayedMs = 0L
 
     private var micThread: Thread? = null
-    private val txGate = TxGate()                  // capture thread only
-    @Volatile private var txTrimDb = 0.0           // user trim, positive = more sensitive
     private var playThread: Thread? = null
 
     // ───────────────────────────── JS events ─────────────────────────────
@@ -1264,27 +1198,27 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         var rs = Resampler(CAPTURE_RATE)
         val inBuf = ShortArray(320)                         // 20 ms @ 16 kHz
         val frame = ShortArray(FRAME_SAMPLES); var fill = 0
-        var lastFailLog = 0L; var wantSince = 0L; var lastGateEventAt = 0L; var fromWebRtc = false
+        var lastFailLog = 0L; var wantSince = 0L; var lastLevel = 0L; var fromWebRtc = false
         // Diagnostics for the last second (this thread only), see emitDiag.
         var dRec = 0; var dRecLive = 0; var dShared = 0; var dTx = 0; var dPeak = 0f; var dTotal = 0L
         var lastDiag = 0L; var micState = "idle"
         // TX noise gate (this thread only). Silence is not transmitted, over BLE or WAN.
-        var gateWasOpen = false
-        /** Runs one 20 ms frame through the gate and reports it to JS (at once on open/close, else every 100 ms), which
-         *  gates the LiveKit track and draws the meter. While incoming voice plays (plus its tail) a new utterance must
-         *  be louder, so a loudspeaker in the same room is not sent back. */
+        var txFloor = TX_VOICE_RMS / RX_FLOOR_RATIO; var txHang = 0; var txGateAt = 0L; var txGateChannel = ""
+        /** True while the frame belongs to speech: above -38 dBFS and 2.5x the adaptive noise floor, or within the
+         *  hangover after such a frame. While incoming voice plays (plus its tail) a new utterance must be 14 dB
+         *  louder, so a loudspeaker in the same room is not sent back; one already in its hangover is not affected. */
         fun txGateOpen(rms: Float, now: Long): Boolean {
-            val db = 20.0 * kotlin.math.log10(maxOf(rms.toDouble(), 1e-6))
-            val boost = if (now - lastRxAudioPlayedMs < RX_ECHO_TAIL_MS) RX_ECHO_BOOST_DB else 0.0
-            val open = txGate.process(db, now, activeChannel, txTrimDb, boost)
-            if (open != gateWasOpen || now - lastGateEventAt >= 100) {
-                gateWasOpen = open; lastGateEventAt = now
-                val m = Arguments.createMap()
-                m.putBoolean("open", open); m.putDouble("db", db)
-                m.putDouble("floorDb", txGate.floorDb); m.putDouble("thresholdDb", txGate.thresholdDb)
-                emit("MeshTxGate", m)
-            }
-            return open
+            // The floor follows quieter frames at once and louder ones slowly (~4 s), as in the RX gate.
+            txFloor = if (rms < txFloor) rms else txFloor + (rms - txFloor) * 0.005f
+            // A hangover never carries over a pause in capture (mute) or onto another channel.
+            val ch = activeChannel
+            if (now - txGateAt > 300 || txGateChannel != ch) txHang = 0
+            txGateAt = now; txGateChannel = ch
+            val boost = if (txHang == 0 && now - lastRxAudioPlayedMs < RX_ECHO_TAIL_MS) RX_ECHO_GATE else 1f
+            if (rms > TX_VOICE_RMS * boost && rms > txFloor * RX_FLOOR_RATIO * boost) { txHang = TX_HANG_FRAMES; return true }
+            if (txHang <= 0) return false
+            txHang--
+            return true
         }
         fun emitDiag(now: Long) {
             lastDiag = now
@@ -1331,6 +1265,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 val rms = kotlin.math.sqrt(sum / FRAME_SAMPLES).toFloat()
                 if (rms > dPeak) dPeak = rms
                 dTotal++
+                if (now - lastLevel >= 100) {
+                    if (rms > 0.012f) {
+                        lastLevel = now
+                        val lm = Arguments.createMap(); lm.putDouble("rms", rms.toDouble())
+                        emit("MeshAudioLevel", lm)
+                    }
+                }
                 if (!txGateOpen(rms, now)) continue
                 dTx++
                 val adpcm = encodeFramedAdpcm(frame, FRAME_SAMPLES)
@@ -1344,10 +1285,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 val isGw = endpointName.startsWith("GW:")
                 // A gateway with no mesh neighbours has nobody to send to: leave the mic to LiveKit.
                 val shouldCapture = loopbackActive || (micLive && activeChannel.isNotEmpty() && (!isGw || readyLinks > 0 || tapLocal))
-                // While LiveKit owns the mic its samples also run the gate, even with no mesh neighbour: JS gates the track by it.
-                val micOn = micLive && activeChannel.isNotEmpty()
-                wantMic = shouldCapture || micOn
-                if (!shouldCapture && !(micOn && SystemClock.uptimeMillis() - webrtcMicAt < WEBRTC_MIC_FRESH_MS)) {
+                wantMic = shouldCapture
+                if (!shouldCapture) {
                     micState = "idle"
                     closeRec(); fill = 0; wantSince = 0L; webrtcMic.clear()
                     try { Thread.sleep(20) } catch (_: InterruptedException) { break }
@@ -1586,11 +1525,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 o += 1 + n
             }
         }
-    }
-
-    @ReactMethod
-    fun setMicSensitivityTrim(dbOffset: Double) {
-        txTrimDb = if (dbOffset.isNaN()) 0.0 else dbOffset.coerceIn(-8.0, 8.0)
     }
 
     @ReactMethod

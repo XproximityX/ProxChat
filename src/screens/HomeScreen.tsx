@@ -6,7 +6,6 @@ import { meshLogger, LogEntry } from '../mesh/meshDebugLogger';
 import { meshAudioDiag, MeshAudioDiag, formatAudioDiag } from '../mesh/meshAudioDiag';
 import { ChannelInfo, JoinResult, useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
 import { VadControls } from '../components/VadControls';
-import { useMicTrim } from '../hooks/useMicTrim';
 import { ChannelCard } from '../components/ChannelCard';
 import { LoginScreen } from './LoginScreen';
 import { VoiceLogo } from '../components/VoiceLogo';
@@ -56,8 +55,8 @@ export const HomeScreen: React.FC = () => {
   /** Why the server logged us out, shown on the PIN screen. */
   const [notice, setNotice] = useState('');
   const forceLogoutRef = useRef<(code: string) => void>(() => {});
+  const [vadThreshold, setVadThreshold] = useState(0.5);
   const [noiseCancellation, setNoiseCancellation] = useState(true);
-  const [micTrimDb, setMicTrimDb] = useMicTrim();
   const [isVadExpanded, setIsVadExpanded] = useState(false);
   const [isMiniMode, setIsMiniMode] = useState(false);
   const [serverRooms, setServerRooms] = useState<ServerRoom[]>([]);
@@ -184,6 +183,7 @@ export const HomeScreen: React.FC = () => {
       wanAllowed: isPro,
       wanLeft,
       lookupChannel: (name) => lookupRef.current(name),
+      vadThreshold,
       noiseCancellation,
       onRoomConnectionChange: () => forceReachCheckRef.current?.(),
       onAuthExpired: handleAuthExpired,
@@ -880,9 +880,8 @@ export const HomeScreen: React.FC = () => {
 {isVadExpanded && (
             <View style={{ marginHorizontal: -16 }}>
               <VadControls
-                trimDb={micTrimDb}
-                onChangeTrim={setMicTrimDb}
-                micLive={isMeshMicLive}
+                vadThreshold={vadThreshold}
+                setVadThreshold={setVadThreshold}
                 isSpeaking={isSpeaking}
                 noiseCancellation={noiseCancellation}
                 onToggleNoiseCancellation={() => setNoiseCancellation((prev) => !prev)}

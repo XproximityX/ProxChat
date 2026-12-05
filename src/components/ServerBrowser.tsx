@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { KeyboardAvoidingView, Modal, Platform, SafeAreaView, ScrollView, StatusBar, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import {
   CATEGORIES,
+  Category,
   HistoryEntry,
   MAIN,
   MAX_SERVERS_PER_USER,
@@ -104,6 +105,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
   const [newRegion, setNewRegion] = useState<Region>(homeRegion);
+  const [newCategory, setNewCategory] = useState<Category>('Public');
   const [newVisibility, setNewVisibility] = useState<Visibility>('public');
   /** Recent servers are open unless closed here. */
   const [closedRecent, setClosedRecent] = useState<Record<string, boolean>>({});
@@ -162,6 +164,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   const openCreate = () => {
     setNewName('');
     setNewRegion(homeRegion);
+    setNewCategory('Public');
     setNewVisibility('public');
     setNewPin('');
     setSubFor(null);
@@ -175,7 +178,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   };
 
   const submitServer = () => request(async () => {
-    const server = await createServer(authToken, { name: newName, region: newRegion, visibility: newVisibility, pin: newPin });
+    const server = await createServer(authToken, { name: newName, region: newRegion, category: newCategory, visibility: newVisibility, pin: newPin });
     const room = server.name;
     if (newPin) props.onPinUnlocked(room, newPin);
     setCreating(false);
@@ -209,7 +212,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
       <View style={styles.formCard}>
         <Text style={styles.formTitle}>PIN for {roomLabel(pinFor.room)}</Text>
         <View style={styles.formRow}>
-          <Field style={{ flex: 1 }} placeholder="PIN (4)" keyboardType="number-pad" secureTextEntry autoFocus value={pin} onChangeText={setPin} />
+          <Field style={{ flex: 1 }} placeholder="PIN (4)" keyboardType="number-pad" secureTextEntry value={pin} onChangeText={setPin} />
           <Button label="Join" disabled={!pin.trim() || busy} onPress={() => join(pinFor.room, true, at, pin.trim())} />
           <Button label="Cancel" color="#1F2430" onPress={() => setPinFor(null)} />
         </View>
@@ -277,7 +280,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     const reserved = isReserved(subName);
     return (
       <View style={[styles.formCard, { marginLeft: depth * INDENT }]}>
-        <Field placeholder="Sub-channel name" maxLength={24} value={subName} onChangeText={setSubName} autoFocus />
+        <Field placeholder="Sub-channel name" maxLength={24} value={subName} onChangeText={setSubName} />
         {needsPin && <Field placeholder="Server PIN" keyboardType="number-pad" secureTextEntry value={subPin} onChangeText={setSubPin} />}
         {(reserved || message !== '') && <Text style={styles.error}>{reserved ? RESERVED : message}</Text>}
         <View style={styles.formRow}>
@@ -440,12 +443,15 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   );
   const createModal = (
     <Modal visible={creating} transparent animationType="fade" onRequestClose={closeCreate}>
-      <KeyboardAvoidingView style={styles.backdrop} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
-        <View style={styles.card}>
-          <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 18, gap: 12 }}>
+      {/* Top-anchored and never resized for the keyboard: KeyboardAvoidingView here made Android open and close it in a loop. */}
+      <View style={styles.backdrop}>
+        <ScrollView keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets contentContainerStyle={styles.backdropContent}>
+          <View style={styles.card}>
             <Text style={styles.heading}>New Server</Text>
             <Text style={styles.label}>Region</Text>
             <View style={styles.chips}>{REGIONS.map((r) => chip(r, newRegion === r, () => setNewRegion(r)))}</View>
+            <Text style={styles.label}>Category</Text>
+            <View style={styles.chips}>{CATEGORIES.map((c) => chip(c, newCategory === c, () => setNewCategory(c)))}</View>
             <Text style={styles.label}>Server name</Text>
             <Field placeholder="e.g. Dig Crew" maxLength={MAX_SERVER_NAME} value={newName} onChangeText={setNewName} />
             {reservedName && <Text style={styles.error}>{RESERVED}</Text>}
@@ -466,9 +472,9 @@ export const ServerBrowser: React.FC<Props> = (props) => {
               <Button label="Cancel" color="#1F2430" onPress={closeCreate} />
               <Button label="Create Server" color="#047857" disabled={busy || newName.trim().length < 2 || reservedName || longName || badPin} onPress={submitServer} />
             </View>
-          </ScrollView>
-        </View>
-      </KeyboardAvoidingView>
+          </View>
+        </ScrollView>
+      </View>
     </Modal>
   );
 
@@ -563,8 +569,9 @@ const styles = StyleSheet.create({
   formCard: { backgroundColor: '#000000', borderWidth: 1, borderColor: '#F59E0B', borderRadius: 10, padding: 12, gap: 10, marginVertical: 4 },
   formTitle: { color: '#FCD34D', fontSize: 13, fontWeight: '700' },
   formRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.85)', justifyContent: 'center', padding: 18 },
-  card: { maxHeight: '100%', backgroundColor: '#000000', borderWidth: 1, borderColor: '#30363D', borderRadius: 14, overflow: 'hidden' },
+  backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.85)' },
+  backdropContent: { paddingHorizontal: 18, paddingTop: Platform.OS === 'ios' ? 60 : (StatusBar.currentHeight ?? 24) + 12, paddingBottom: 48 },
+  card: { backgroundColor: '#000000', borderWidth: 1, borderColor: '#30363D', borderRadius: 14, padding: 18, gap: 12 },
   label: { color: '#E5E7EB', fontSize: 13, fontWeight: '700' },
   input: { backgroundColor: '#000000', color: '#FFFFFF', paddingHorizontal: 12, paddingVertical: 10, borderRadius: 10, borderWidth: 1, borderColor: '#2A303E', fontSize: 15 },
   button: { paddingHorizontal: 12, paddingVertical: 10, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },

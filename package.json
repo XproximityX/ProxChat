@@ -28,7 +28,8 @@
     "web": "expo start --web",
     "sim": "node tools/mesh-sim/server.js",
     "sim:exe": "node tools/mesh-sim/build.mjs",
-    "sim:test": "node tools/mesh-sim/stress-test.js"
+    "sim:test": "node tools/mesh-sim/stress-test.js",
+    "lint": "expo lint"
   },
   "private": true
 }

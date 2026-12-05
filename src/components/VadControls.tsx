@@ -1,11 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, NativeEventEmitter, NativeModules, GestureResponderEvent } from 'react-native';
-import { MIC_TRIM_LIMIT_DB } from '../hooks/useMicTrim';
+import React from 'react';
+import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 
 interface VadControlsProps {
-  trimDb: number;
-  onChangeTrim: (db: number) => void;
-  micLive: boolean;
+  vadThreshold: number;
+  setVadThreshold: (val: number) => void;
   isSpeaking: boolean;
   noiseCancellation: boolean;
   onToggleNoiseCancellation: () => void;
@@ -13,71 +11,23 @@ interface VadControlsProps {
   onToggleAudioRoute: () => void;
 }
 
-interface GateLevel {
-  open: boolean;
-  db: number;
-  floorDb: number;
-  thresholdDb: number;
-}
-
-/** Bottom of the meter; the top is 0 dBFS. */
-const METER_MIN_DB = -70;
-const meterPct = (db: number) => Math.max(0, Math.min(100, (1 - db / METER_MIN_DB) * 100));
-
-/** Subscribes here, not on the screen: only the open panel re-renders 10x per second. */
-const LevelMeter: React.FC<{ micLive: boolean }> = ({ micLive }) => {
-  const [level, setLevel] = useState<GateLevel | null>(null);
-  useEffect(() => {
-    if (!NativeModules.MeshNearbyModule) return;
-    let stale: ReturnType<typeof setTimeout> | null = null;
-    const sub = new NativeEventEmitter(NativeModules.MeshNearbyModule).addListener('MeshTxGate', (...args: readonly Object[]) => {
-      const evt = args[0] as GateLevel;
-      setLevel(evt);
-      if (stale) clearTimeout(stale);
-      stale = setTimeout(() => setLevel(null), 600);
-    });
-    return () => {
-      sub.remove();
-      if (stale) clearTimeout(stale);
-    };
-  }, []);
-
-  return (
-    <View style={styles.meter}>
-      <View style={styles.meterTrack}>
-        {level && (
-          <>
-            <View style={[styles.meterFill, level.open && styles.meterFillOpen, { width: `${meterPct(level.db)}%` }]} />
-            <View style={[styles.marker, { left: `${meterPct(level.thresholdDb)}%` }]} />
-          </>
-        )}
-      </View>
-      <Text style={styles.readout}>
-        {level
-          ? `Mic ${Math.round(level.db)}  ·  Gate ${Math.round(level.thresholdDb)}  ·  Ambient ${Math.round(level.floorDb)} dBFS`
-          : micLive
-            ? 'No level yet (needs the BLE mesh on)'
-            : 'Unmute the mic to see live levels'}
-      </Text>
-    </View>
-  );
-};
+const PRESETS = [
+  { label: 'Sensitive', value: 0.2 },
+  { label: 'Balanced', value: 0.5 },
+  { label: 'Strict', value: 0.8 },
+];
 
 export const VadControls: React.FC<VadControlsProps> = ({
-  trimDb,
-  onChangeTrim,
-  micLive,
+  vadThreshold,
+  setVadThreshold,
   isSpeaking,
   noiseCancellation,
   onToggleNoiseCancellation,
   audioRoute,
   onToggleAudioRoute,
 }) => {
-  const width = useRef(0);
-  const change = (db: number) => onChangeTrim(Math.max(-MIC_TRIM_LIMIT_DB, Math.min(MIC_TRIM_LIMIT_DB, Math.round(db))));
-  const touch = (e: GestureResponderEvent) => {
-    if (width.current > 0) change((e.nativeEvent.locationX / width.current) * 2 * MIC_TRIM_LIMIT_DB - MIC_TRIM_LIMIT_DB);
-  };
+  const stepDown = () => setVadThreshold(Math.max(0.05, Number((vadThreshold - 0.05).toFixed(2))));
+  const stepUp = () => setVadThreshold(Math.min(0.95, Number((vadThreshold + 0.05).toFixed(2))));
 
   return (
     <View style={[styles.container, isSpeaking && styles.containerSpeaking]}>
@@ -113,42 +63,36 @@ export const VadControls: React.FC<VadControlsProps> = ({
         </TouchableOpacity>
       </View>
 
-      <LevelMeter micLive={micLive} />
-
-      <View style={styles.trimHeader}>
-        <Text style={styles.trimLabel}>Mic Sensitivity Trim</Text>
-        <TouchableOpacity onPress={() => change(0)} hitSlop={8}>
-          <Text style={styles.valueText}>{trimDb === 0 ? '0 dB Auto' : `${trimDb > 0 ? '+' : ''}${trimDb} dB · Reset`}</Text>
-        </TouchableOpacity>
-      </View>
-
       <View style={styles.sliderRow}>
-        <TouchableOpacity onPress={() => change(trimDb - 1)} style={styles.stepBtn} accessibilityLabel="Less sensitive">
+        <TouchableOpacity onPress={stepDown} style={styles.stepBtn}>
           <Text style={styles.stepText}>−</Text>
         </TouchableOpacity>
 
-        <View
-          style={styles.slider}
-          onLayout={(e) => { width.current = e.nativeEvent.layout.width; }}
-          onStartShouldSetResponder={() => true}
-          onMoveShouldSetResponder={() => true}
-          onResponderTerminationRequest={() => false}
-          onResponderGrant={touch}
-          onResponderMove={touch}
-        >
-          {/* No touch targets inside, so that locationX is always relative to the slider. */}
-          <View pointerEvents="none" style={styles.barTrack}>
-            <View style={[styles.barFill, { width: `${((trimDb + MIC_TRIM_LIMIT_DB) / (2 * MIC_TRIM_LIMIT_DB)) * 100}%` }]} />
+        <View style={styles.barWrap}>
+          <View style={styles.barTrack}>
+            <View style={[styles.barFill, { width: `${Math.round(vadThreshold * 100)}%` }]} />
           </View>
-          <View
-            pointerEvents="none"
-            style={[styles.thumb, { left: `${((trimDb + MIC_TRIM_LIMIT_DB) / (2 * MIC_TRIM_LIMIT_DB)) * 100}%` }]}
-          />
+          <Text style={styles.valueText}>{Math.round(vadThreshold * 100)}%</Text>
         </View>
 
-        <TouchableOpacity onPress={() => change(trimDb + 1)} style={styles.stepBtn} accessibilityLabel="More sensitive">
+        <TouchableOpacity onPress={stepUp} style={styles.stepBtn}>
           <Text style={styles.stepText}>+</Text>
         </TouchableOpacity>
+      </View>
+
+      <View style={styles.presetRow}>
+        {PRESETS.map((p) => {
+          const active = Math.abs(vadThreshold - p.value) < 0.03;
+          return (
+            <TouchableOpacity
+              key={p.label}
+              onPress={() => setVadThreshold(p.value)}
+              style={[styles.presetBtn, active && styles.presetBtnActive]}
+            >
+              <Text style={[styles.presetText, active && styles.presetTextActive]}>{p.label}</Text>
+            </TouchableOpacity>
+          );
+        })}
       </View>
     </View>
   );
@@ -156,7 +100,7 @@ export const VadControls: React.FC<VadControlsProps> = ({
 
 const styles = StyleSheet.create({
   container: {
-    backgroundColor: '#000000',
+    backgroundColor: '#1A1D24',
     marginHorizontal: 16,
     marginTop: 4,
     padding: 12,
@@ -205,6 +149,11 @@ const styles = StyleSheet.create({
     color: '#4ADE80',
     backgroundColor: '#14532D',
   },
+  trimLabel: {
+    color: '#9CA3AF',
+    fontSize: 11,
+    fontWeight: '700',
+  },
   outputRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -239,6 +188,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
+    marginBottom: 8,
   },
   stepBtn: {
     width: 30,
@@ -253,71 +203,55 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '700',
   },
-  meter: {
-    marginBottom: 10,
-  },
-  meterTrack: {
-    height: 10,
-    backgroundColor: '#1F2937',
-    borderRadius: 3,
-    overflow: 'hidden',
-  },
-  meterFill: {
-    height: '100%',
-    backgroundColor: '#6B7280',
-  },
-  meterFillOpen: {
-    backgroundColor: '#22C55E',
-  },
-  marker: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    width: 2,
-    backgroundColor: '#F59E0B',
-  },
-  readout: {
-    color: '#9CA3AF',
-    fontSize: 11,
-    marginTop: 4,
-    fontVariant: ['tabular-nums'],
-  },
-  trimHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 6,
-  },
-  trimLabel: {
-    color: '#F3F4F6',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  slider: {
+  barWrap: {
     flex: 1,
-    height: 28,
-    justifyContent: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
   barTrack: {
+    flex: 1,
     height: 6,
-    backgroundColor: '#1F2937',
+    backgroundColor: '#0F1115',
     borderRadius: 3,
     overflow: 'hidden',
   },
   barFill: {
     height: '100%',
     backgroundColor: '#3B82F6',
-  },
-  thumb: {
-    position: 'absolute',
-    width: 16,
-    height: 16,
-    marginLeft: -8,
-    borderRadius: 8,
-    backgroundColor: '#FFFFFF',
+    borderRadius: 3,
   },
   valueText: {
     color: '#D1D5DB',
     fontSize: 12,
     fontWeight: '600',
+    width: 36,
+    textAlign: 'right',
+  },
+  presetRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  presetBtn: {
+    flex: 1,
+    paddingVertical: 5,
+    borderRadius: 6,
+    backgroundColor: '#111318',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#262B36',
+  },
+  presetBtnActive: {
+    backgroundColor: '#1E293B',
+    borderColor: '#3B82F6',
+  },
+  presetText: {
+    color: '#9CA3AF',
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  presetTextActive: {
+    color: '#60A5FA',
+    fontWeight: '700',
   },
 });

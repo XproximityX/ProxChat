@@ -130,8 +130,12 @@ export const lookupServer = (authToken: string, name: string) =>
 
 export const createServer = (
   authToken: string,
-  input: { name: string; region: Region; visibility: Visibility; pin: string },
-) => call(authToken, '/servers', input);
+  input: { name: string; region: Region; category: Category; visibility: Visibility; pin: string },
+) => call(authToken, '/servers', {
+  ...input,
+  region: input.region || 'AU/NZ',
+  category: input.category || 'Public',
+});
 
 export const createSubChannel = (authToken: string, serverId: string, name: string, pin: string) =>
   call(authToken, `/servers/${encodeURIComponent(serverId)}/subchannels`, { name, pin });
