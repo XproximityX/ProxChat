@@ -1,7 +1,15 @@
-import { Platform } from 'react-native';
-import { AudioSession, AppleAudioConfiguration, setupIOSAudioManagement } from '@livekit/react-native';
+import { NativeModules, Platform } from 'react-native';
+import {
+  AudioDeviceModule,
+  AudioEngineMuteMode,
+  AudioSession,
+  AppleAudioConfiguration,
+  setupIOSAudioManagement,
+} from '@livekit/react-native';
 
 export type AudioRoute = 'speaker' | 'earpiece';
+
+const { MeshNearbyModule } = NativeModules;
 
 const appleConfig = (route: AudioRoute): AppleAudioConfiguration => ({
   audioCategory: 'playAndRecord',
@@ -12,10 +20,17 @@ const appleConfig = (route: AudioRoute): AppleAudioConfiguration => ({
   audioMode: route === 'speaker' ? 'videoChat' : 'voiceChat',
 });
 
+let muteModeSet = false;
+
 /**
- * One AVAudioSession policy for both WebRTC and the native mesh engine.
+ * One AVAudioSession policy for both WebRTC and the native mesh engine, applied through LiveKit's RTCAudioSession.
+ * The mesh never writes category, mode or options itself (plugins/native/MeshNearbyModule.swift, prepareSession).
  * LiveKit's default switches to the `playback` category when its mic stops and deactivates the session when
  * its engine stops; either one kills the mesh AVAudioEngine that shares the session.
+ *
+ * A muted LiveKit mic restarts WebRTC's engine without input instead of muting its voice-processing unit: a muted
+ * unit stays allocated, and the mesh's own input for Alpha/Bravo next to it was silent. (It also drops the system
+ * mute cue on every push-to-talk.)
  */
 export function installIosAudioPolicy(route: AudioRoute): void {
   if (Platform.OS !== 'ios') return;
@@ -25,10 +40,61 @@ export function installIosAudioPolicy(route: AudioRoute): void {
     playout: config,
     deactivateOnStop: false,
   });
+  if (!muteModeSet) {
+    muteModeSet = true;
+    AudioDeviceModule.setMuteMode(AudioEngineMuteMode.RestartEngine).catch((err: Error) =>
+      console.error(`Audio: mute mode: ${err.message}`),
+    );
+  }
+}
+
+/**
+ * Hands the hardware microphone between WebRTC and the native mesh (src/audio/micHandoff.ts). With `on` it resolves
+ * only once the mesh has closed its own input, so WebRTC never opens a second one beside it.
+ */
+export async function setWebRtcCapture(on: boolean): Promise<void> {
+  if (!MeshNearbyModule) return;
+  await MeshNearbyModule.setWebRtcCapture(on);
 }
 
 let currentRoute: AudioRoute = 'speaker';
 const holders = new Set<'channels' | 'mesh'>();
+
+async function configureRoute(route: AudioRoute): Promise<void> {
+  if (Platform.OS === 'ios') {
+    installIosAudioPolicy(route);
+    await AudioSession.setAppleAudioConfiguration(appleConfig(route));
+    return;
+  }
+  await AudioSession.configureAudio({
+    android: {
+      audioTypeOptions: {
+        manageAudioFocus: true,
+        audioMode: 'inCommunication',
+        audioFocusMode: 'gain',
+        audioStreamType: 'voiceCall',
+        audioAttributesUsageType: 'voiceCommunication',
+        audioAttributesContentType: 'speech',
+      },
+      preferredOutputList:
+        route === 'speaker'
+          ? ['bluetooth', 'headset', 'speaker', 'earpiece']
+          : ['bluetooth', 'headset', 'earpiece', 'speaker'],
+    },
+  });
+}
+
+/** Needs a started session: Android's AudioSwitch only exists, and lists outputs, once it was started. */
+async function selectRoute(route: AudioRoute): Promise<void> {
+  if (Platform.OS === 'ios') {
+    // Clears any forced-speaker override so headsets and Bluetooth keep priority.
+    await AudioSession.selectAudioOutput('default');
+    return;
+  }
+  const outputs = await AudioSession.getAudioOutputs();
+  const target = outputs.includes('bluetooth') ? 'bluetooth' : outputs.includes('headset') ? 'headset' : route;
+  await AudioSession.selectAudioOutput(target);
+}
 
 /**
  * Keeps the audio session active until every holder has released it. On iOS the mesh holds it as long as it is on,
@@ -38,48 +104,28 @@ export async function holdAudioSession(holder: 'channels' | 'mesh'): Promise<voi
   const active = holders.size > 0;
   holders.add(holder);
   if (active) return;
-  await applyAudioRoute(currentRoute);
   try {
+    await configureRoute(currentRoute);
     await AudioSession.startAudioSession();
-  } catch {
+    await selectRoute(currentRoute);
+  } catch (err) {
     holders.delete(holder);
+    console.error(`Audio: session start: ${(err as Error).message}`);
   }
 }
 
 export async function releaseAudioSession(holder: 'channels' | 'mesh'): Promise<void> {
   if (!holders.delete(holder) || holders.size > 0) return;
-  await AudioSession.stopAudioSession().catch(() => {});
+  await AudioSession.stopAudioSession().catch((err: Error) => console.error(`Audio: session stop: ${err.message}`));
 }
 
-/** Call when a session starts or the user changes route, never on mute/unmute: it restarts the audio route. */
+/** Call when the user changes route, never on mute/unmute: it restarts the audio route. */
 export async function applyAudioRoute(route: AudioRoute): Promise<void> {
   currentRoute = route;
   try {
-    if (Platform.OS === 'ios') {
-      installIosAudioPolicy(route);
-      await AudioSession.setAppleAudioConfiguration(appleConfig(route));
-      // Clears any forced-speaker override so headsets and Bluetooth keep priority.
-      await AudioSession.selectAudioOutput('default');
-      return;
-    }
-    await AudioSession.configureAudio({
-      android: {
-        audioTypeOptions: {
-          manageAudioFocus: true,
-          audioMode: 'inCommunication',
-          audioFocusMode: 'gain',
-          audioStreamType: 'voiceCall',
-          audioAttributesUsageType: 'voiceCommunication',
-          audioAttributesContentType: 'speech',
-        },
-        preferredOutputList:
-          route === 'speaker'
-            ? ['bluetooth', 'headset', 'speaker', 'earpiece']
-            : ['bluetooth', 'headset', 'earpiece', 'speaker'],
-      },
-    });
-    const outputs = await AudioSession.getAudioOutputs().catch(() => [] as string[]);
-    const target = outputs.includes('bluetooth') ? 'bluetooth' : outputs.includes('headset') ? 'headset' : route;
-    await AudioSession.selectAudioOutput(target).catch(() => {});
-  } catch {}
+    await configureRoute(route);
+    if (holders.size > 0) await selectRoute(route);
+  } catch (err) {
+    console.error(`Audio: route ${route}: ${(err as Error).message}`);
+  }
 }

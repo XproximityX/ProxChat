@@ -8,6 +8,7 @@ import { ChannelCard } from '../components/ChannelCard';
 import { LoginScreen } from './LoginScreen';
 import { VoiceLogo } from '../components/VoiceLogo';
 import { useMeshRelay } from '../mesh/useMeshRelay';
+import { meshTarget } from '../audio/meshTarget';
 import { WifiGatewayIcon, OfflineP2pIcon } from '../components/MeshIcons';
 import { MiniHudView } from '../components/MiniHudView';
 import { initLockScreenComms, syncLockScreenNotification, LockActionId } from '../services/lockScreenNotification';
@@ -194,11 +195,12 @@ export const HomeScreen: React.FC = () => {
 
   /** The channel last joined or tapped; the first one if that was left. */
   const [focusedName, setFocusedName] = useState('');
-  const focused = channels.find((c) => c.name.toLowerCase() === focusedName.toLowerCase()) ?? channels.at(0);
-  // A live mic decides where the mesh transmits; focus only chooses among several, or while all are muted.
-  const activeMeshChannel = (focused && !focused.isMuted ? focused : channels.find((c) => !c.isMuted) ?? focused)?.name ?? '';
-  const isMeshMicLive = channels.some((c) => !c.isMuted);
-  const meshListenChannels = channels.filter((c) => c.isListening).map((c) => c.name);
+  const {
+    focused,
+    activeChannel: activeMeshChannel,
+    micLive: isMeshMicLive,
+    listen: meshListenChannels,
+  } = meshTarget(channels, focusedName);
   // The on-air name of this device; the callsign alone is what people see.
   const meshName = nodeId(session?.username ?? '', session?.deviceTag);
   const { meshState, toggleGateway, toggleOfflineP2p, forceMeshOff, toggleLoopback, forceReachabilityCheck } = useMeshRelay(

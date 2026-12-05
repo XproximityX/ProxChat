@@ -20,6 +20,7 @@ import com.livekit.reactnative.LiveKitReactNative
 import livekit.org.webrtc.AudioTrackSink
 import java.nio.ByteOrder
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
@@ -77,8 +78,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         const val TX_HANG_FRAMES   = 23         // 460 ms of 20 ms frames (at least 450 ms), so word endings are not clipped
         const val RX_ECHO_GATE     = 5.0f       // +14 dB on the TX gate while our speaker plays voice (same as iOS)
         const val RX_ECHO_TAIL_MS  = 300L       // and for the acoustic tail after it
-        const val WEBRTC_MIC_FRESH_MS = 300L    // WebRTC samples newer than this => WebRTC owns the mic
-        const val GW_MIC_GRACE_MS  = 1_500L     // GW: let LiveKit publish first before opening our own recorder
+        const val WEBRTC_MIC_FRESH_MS = 300L    // WebRTC samples newer than this => WebRTC's AudioRecord is still open
         const val REQ_MTU        = 247
         const val FLAG_GW = 1
         const val FLAG_WAN = 2
@@ -294,6 +294,19 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private val webrtcMic = LinkedBlockingDeque<MicChunk>(20)
     @Volatile private var webrtcMicAt = 0L
     @Volatile private var wantMic = false
+    /** JS (setWebRtcCapture): a LiveKit room captures the mic, or is about to open it. */
+    @Volatile private var webrtcCapture = false
+    /** The capture thread holds, or is opening, an AudioRecord of its own. */
+    @Volatile private var ownRecOpen = false
+    /** setWebRtcCapture(true) calls waiting for our own AudioRecord to close. */
+    private val micHandoffs = ConcurrentLinkedQueue<Promise>()
+    private fun settleHandoffs() {
+        if (ownRecOpen) return
+        while (true) {
+            val waiting = micHandoffs.poll() ?: return
+            waiting.resolve(true)
+        }
+    }
     private val webrtcSink = AudioTrackSink { data, bits, rate, channels, _, _ ->
         webrtcMicAt = SystemClock.uptimeMillis()
         if (wantMic && bits == 16 && channels > 0) {
@@ -1133,8 +1146,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         return null
     }
 
-    /** Single mic owner: while WebRTC records, share its samples; otherwise open our own AudioRecord.
-     *  Two AudioRecords at different rates restart the input HAL (and starve it on emulators). */
+    /** Single mic owner: while WebRTC records (or JS said it is about to), share its samples; otherwise open our own
+     *  AudioRecord. Two AudioRecords at different rates restart the input HAL (and starve both on emulators). */
     private fun captureLoop(gen: Int) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         var rec: AudioRecord? = null; var recRate = CAPTURE_RATE
@@ -1142,7 +1155,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         var rs = Resampler(CAPTURE_RATE)
         val inBuf = ShortArray(320)                         // 20 ms @ 16 kHz
         val frame = ShortArray(FRAME_SAMPLES); var fill = 0
-        var lastFailLog = 0L; var wantSince = 0L; var lastLevel = 0L
+        var lastFailLog = 0L; var lastLevel = 0L
         // TX noise gate (this thread only). Silence is not transmitted, over BLE or WAN.
         var txFloor = TX_VOICE_RMS / RX_FLOOR_RATIO; var txHang = 0; var txGateAt = 0L; var txGateChannel = ""
         /** True while the frame belongs to speech: above -38 dBFS and 2.5x the adaptive noise floor, or within the
@@ -1162,13 +1175,15 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             return true
         }
         fun closeRec() {
-            if (rec == null) return
+            if (rec == null) { ownRecOpen = false; settleHandoffs(); return }
             try { aec?.release() } catch (_: Exception) {}
             try { ns?.release() } catch (_: Exception) {}
             aec = null; ns = null
             try { rec?.stop() } catch (_: Exception) {}
             try { rec?.release() } catch (_: Exception) {}
             rec = null
+            ownRecOpen = false
+            settleHandoffs()
         }
         fun feed(pcm: ShortArray, count: Int, rate: Int) {
             if (rs.inRate != rate) { rs = Resampler(rate); fill = 0 }
@@ -1199,33 +1214,35 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         }
         try {
             while (alive(gen)) {
-                // Alpha and Bravo have no LiveKit track: the mesh is their only mic owner, gateway or not.
+                // Mesh voice is captured only when someone can receive it: always on Alpha and Bravo (no LiveKit
+                // track) and on a P2P node; a gateway on a WAN channel only with mesh neighbours or a WAN bridge tap.
                 val local = activeChannel.equals("Alpha", true) || activeChannel.equals("Bravo", true)
                 val isGw = endpointName.startsWith("GW:") && !local
-                // A gateway with no mesh neighbours has nobody to send to: leave the mic to LiveKit.
                 val shouldCapture = loopbackActive || (micLive && activeChannel.isNotEmpty() && (!isGw || readyLinks > 0 || tapLocal))
                 wantMic = shouldCapture
                 if (!shouldCapture) {
-                    closeRec(); fill = 0; wantSince = 0L; webrtcMic.clear()
+                    closeRec(); fill = 0; webrtcMic.clear()
                     try { Thread.sleep(20) } catch (_: InterruptedException) { break }
                     continue
                 }
                 val now = SystemClock.uptimeMillis()
-                if (wantSince == 0L) wantSince = now
-                if (now - webrtcMicAt < WEBRTC_MIC_FRESH_MS) {
-                    if (rec != null) { closeRec(); fill = 0 }
+                // WebRTC owns the mic while JS says a room captures (told before LiveKit opens it) or while its
+                // AudioRecord still delivers (it stays open while a published track is muted).
+                if (webrtcCapture || now - webrtcMicAt < WEBRTC_MIC_FRESH_MS) {
+                    if (rec != null) { closeRec(); fill = 0 } else settleHandoffs()
                     val c = try { webrtcMic.pollFirst(40, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { break }
                     if (c != null) feed(c.pcm, c.pcm.size, c.rate)
                     continue
                 }
                 if (rec == null) {
-                    if (isGw && !loopbackActive && now - wantSince < GW_MIC_GRACE_MS) {
-                        try { Thread.sleep(20) } catch (_: InterruptedException) { break }
-                        continue
-                    }
+                    // Claimed before the flag is read again (setWebRtcCapture does the reverse): either JS waits for
+                    // this recorder to close, or the recorder is never opened.
+                    ownRecOpen = true
+                    if (webrtcCapture) { ownRecOpen = false; settleHandoffs(); continue }
                     recRate = CAPTURE_RATE
                     val opened = openRecorder(CAPTURE_RATE) ?: openRecorder(SAMPLE_RATE).also { recRate = SAMPLE_RATE }
                     if (opened == null) {
+                        ownRecOpen = false; settleHandoffs()
                         if (now - lastFailLog > 5000) { lastFailLog = now; Log.e(TAG, "Audio: AudioRecord unavailable (RECORD_AUDIO?)") }
                         try { Thread.sleep(500) } catch (_: InterruptedException) { break }
                         continue
@@ -1244,7 +1261,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 }
                 feed(inBuf, read, recRate)
             }
-        } finally { wantMic = false; closeRec() }
+        } finally { wantMic = false; closeRec(); ownRecOpen = false; settleHandoffs() }
     }
 
     // ───────────────────────────── Lifecycle (bleHandler) ─────────────────────────────
@@ -1376,6 +1393,18 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             updateCodedOption()
         }
         p.resolve(true)
+    }
+
+    /** JS (src/audio/micHandoff.ts): a LiveKit room captures the mic, or is about to open it. Sent before LiveKit opens
+     *  the mic and resolved only once our own AudioRecord is closed, so WebRTC never records beside it; false once
+     *  the last room closed it. Without a running capture thread there is nothing to close. */
+    @ReactMethod
+    fun setWebRtcCapture(on: Boolean, p: Promise) {
+        webrtcCapture = on
+        if (!on || !ownRecOpen) { p.resolve(true); return }
+        micHandoffs.add(p)
+        // The capture thread may have closed its recorder (or ended) between the check above and the add.
+        settleHandoffs()
     }
 
     /** listen: channels whose mesh audio may play. wan: "channel|identity" already audible through LiveKit. */

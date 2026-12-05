@@ -243,10 +243,8 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var engineAec = false
   private var lastInPlaceAt: TimeInterval = 0
 
-  // audioLock: WebRTC mic liveness. A muted LiveKit track can keep WebRTC delivering exact zeros; counting that as
-  // "WebRTC owns the mic" discarded our own tap and sent silence.
-  private var webRtcSince: TimeInterval = 0
-  private var webRtcLiveAt: TimeInterval = 0
+  // audioLock: JS (setWebRtcCapture) says a LiveKit room captures the mic or is about to open it.
+  private var webRtcCapture = false
 
   // bleQueue: per-talker noise floor for the RX speaking gate.
   private var rxFloor: [String: Double] = [:]
@@ -365,10 +363,12 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     return cls.perform(sel)?.takeUnretainedValue() as? NSObject
   }
 
-  /// audioLock held. WebRTC owns the hardware mic while its buffers keep arriving, unless they have been nothing but
-  /// exact zeros for 3 s (a muted track): then our own input takes over instead of transmitting digital silence.
+  /// audioLock held. WebRTC owns the hardware mic while JS says a LiveKit room captures (told before the room opens it)
+  /// or while its buffers still arrive (after the last room closed it, until WebRTC has actually stopped its input).
+  /// Our own voice-processing input must never run beside WebRTC's: the second unit stays silent, and when that was
+  /// WebRTC's the LiveKit track carried silence.
   private func webRtcOwnsMicLocked(_ now: TimeInterval) -> Bool {
-    return now - webRtcMicAt < 0.3 && (now - webRtcSince < 3.0 || now - webRtcLiveAt < 3.0)
+    return webRtcCapture || now - webRtcMicAt < 0.3
   }
 
   /// WebRTC audio thread: keep it short.
@@ -376,16 +376,10 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let now = Date().timeIntervalSince1970
     let n = Int(buffer.frameLength)
     let rate = buffer.format.sampleRate
-    let ch = n > 0 ? buffer.int16ChannelData : nil
-    var live = false
-    if let ch = ch { let src = ch[0]; for i in 0..<n where src[i] != 0 { live = true; break } }
     audioLock.lock()
-    if now - webRtcMicAt >= 0.3 { webRtcSince = now }
     webRtcMicAt = now
-    if live { webRtcLiveAt = now }
-    let owns = webRtcOwnsMicLocked(now)
     // Every 10 ms buffer used to queue its own reconcile while our input was up: 100 rebuild checks per second.
-    let kick = engineHasInput && owns && !reconcileKickPending
+    let kick = engineHasInput && !reconcileKickPending
     if kick { reconcileKickPending = true }
     audioLock.unlock()
     if kick {
@@ -395,8 +389,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
         self.reconcileAudio()
       }
     }
-    // Only the owner's samples are sent: our own tap and WebRTC together would interleave two streams.
-    guard captureEnabled, owns, rate > 0, let ch = ch else { return }
+    guard captureEnabled, rate > 0, n > 0, let ch = buffer.int16ChannelData else { return }
     let src = ch[0]
     var samples = [Float](repeating: 0, count: n)
     for i in 0..<n { samples[i] = Float(src[i]) }
@@ -582,17 +575,16 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let liveTapAt = lastLiveTapAt
     audioLock.unlock()
 
-    // A gateway with no mesh neighbours has nobody to send to: leave the mic to LiveKit.
-    // Alpha and Bravo have no LiveKit track: the mesh is their only mic owner, gateway or not.
-    let leavesMicToLiveKit = isGateway && !channelLocal
-    let demand = loopbackActive || (micLive && channelActive && (!leavesMicToLiveKit || hasLinks || tapLocal))
+    // Mesh voice is captured only when someone can receive it: always on Alpha and Bravo (no LiveKit track) and on a
+    // P2P node; a gateway on a WAN channel only with mesh neighbours or a WAN bridge tap (LiveKit carries it otherwise).
+    let meshAudience = channelLocal || !isGateway || hasLinks || tapLocal
+    let demand = loopbackActive || (micLive && channelActive && meshAudience)
     captureEnabled = demand
     if demand {
       if micWantedSince == 0 { micWantedSince = now }
       lastMicWantedAt = now
     } else { micWantedSince = 0 }
-    // Gateway: give LiveKit 1.5 s to publish first. After mute, stay warm 10 s so push-to-talk is instant.
-    let graceOver = loopbackActive || !leavesMicToLiveKit || now - micWantedSince > 1.5
+    // After mute our own input stays warm 10 s so push-to-talk is instant, unless WebRTC takes the mic.
     let keepWarm = engineHasInput && now - lastMicWantedAt < 10
     let permitted = AVAudioSession.sharedInstance().recordPermission == .granted
     if permitted && !wasPermitted {
@@ -601,7 +593,11 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       rebuildGap = 0.5; lastRebuildAt = 0
     }
     wasPermitted = permitted
-    let wantInput = permitted && !webRtcOwnsMic && ((demand && graceOver) || keepWarm)
+    // While WebRTC owns the mic the mesh sends its samples (onWebRtcMic): never a second input beside it.
+    let wantInput = permitted && !webRtcOwnsMic && (demand || keepWarm)
+    // Handing the mic to WebRTC never waits for the rebuild limits below: the output-only engine that replaces ours
+    // creates no voice-processing unit, and setWebRtcCapture resolves (and LiveKit opens its mic) only after this.
+    let handoff = engineHasInput && webRtcOwnsMic
 
     // The engine keeps playing silence while the node is on, whether or not a LiveKit room exists. An active session
     // alone does not count as background audio: with the mic muted and nobody talking iOS suspended the app and
@@ -613,33 +609,35 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       let deaf = engineHasInput && demand && !stalled && now - max(liveTapAt, engineStartedAt, micWantedSince) > 2.0
       let broken = (stalled || deaf) && now >= nextInputRebuildAt
       if eng.isRunning && engineHasInput == wantInput && !broken { pumpPlayback(); return }
-      // Stopped by a route or configuration change (screen off/on, a call, Bluetooth): start the same engine again
-      // before tearing it down. Every rebuild creates a new voice-processing unit, and those are rate limited below.
-      if !eng.isRunning && engineHasInput == wantInput && now - lastInPlaceAt > 2.0 {
-        lastInPlaceAt = now
-        if restartInPlace(eng) { pumpPlayback(); return }
-      }
-      if now - lastRebuildAt < rebuildGap { if eng.isRunning { pumpPlayback() }; return }
-      if broken && engineHasInput == wantInput {
-        inputStalls += 1
-        nextInputRebuildAt = now + min(20, pow(2, Double(min(inputStalls, 5))))   // 2, 4, 8, 16, 20 s
-        if deaf {
-          // A fresh unit fixes an input that came up before the session did. One that is just as silent the second
-          // time will stay so: alternate with/without echo cancellation until one of them hears something.
-          deafRebuilds += 1
-          if deafRebuilds >= 2 {
-            skipAec = engineAec
-            NSLog("%@", "MeshNearby WARN Audio: input silent with aec=\(engineAec) (\(deafRebuilds)x): retrying aec=\(!skipAec && !voiceProcessingFailed)")
+      if !handoff {
+        // Stopped by a route or configuration change (screen off/on, a call, Bluetooth): start the same engine again
+        // before tearing it down. Every rebuild creates a new voice-processing unit, and those are rate limited below.
+        if !eng.isRunning && engineHasInput == wantInput && now - lastInPlaceAt > 2.0 {
+          lastInPlaceAt = now
+          if restartInPlace(eng) { pumpPlayback(); return }
+        }
+        if now - lastRebuildAt < rebuildGap { if eng.isRunning { pumpPlayback() }; return }
+        if broken && engineHasInput == wantInput {
+          inputStalls += 1
+          nextInputRebuildAt = now + min(20, pow(2, Double(min(inputStalls, 5))))   // 2, 4, 8, 16, 20 s
+          if deaf {
+            // A fresh unit fixes an input that came up before the session did. One that is just as silent the second
+            // time will stay so: alternate with/without echo cancellation until one of them hears something.
+            deafRebuilds += 1
+            if deafRebuilds >= 2 {
+              skipAec = engineAec
+              NSLog("%@", "MeshNearby WARN Audio: input silent with aec=\(engineAec) (\(deafRebuilds)x): retrying aec=\(!skipAec && !voiceProcessingFailed)")
+            }
           }
         }
+        // Back-to-back rebuilds (an engine that keeps stopping) slow down to one per 4 s.
+        rebuildGap = now - lastRebuildAt < 5 ? min(4, rebuildGap * 2) : 0.5
+        lastRebuildAt = now
       }
-      // Back-to-back rebuilds (flapping mic owner, an engine that keeps stopping) slow down to one per 4 s.
-      rebuildGap = now - lastRebuildAt < 5 ? min(4, rebuildGap * 2) : 0.5
-      lastRebuildAt = now
       stopEngine()
     }
     // Nothing to hear or send (a phone call may own the hardware): retry at leisure.
-    guard now - lastEngineFailAt > (wantInput || recentRx ? 1.0 : 5.0) else { return }
+    guard handoff || now - lastEngineFailAt > (wantInput || recentRx ? 1.0 : 5.0) else { return }
     startEngine(withInput: wantInput)
     pumpPlayback()
   }
@@ -653,29 +651,22 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     reconcileAudio()
   }
 
-  /// Category, options and activation come before anything touches the input node: an engine whose input was
-  /// first read under another session reports 0 Hz or delivers silence until it is rebuilt.
+  /// Category and activation come before anything touches the input node: an engine whose input was first read under
+  /// another session reports 0 Hz or delivers silence until it is rebuilt.
+  ///
+  /// Category, mode and options belong to LiveKit's RTCAudioSession, configured from JS (src/services/audioSession.ts,
+  /// playAndRecord + mixWithOthers + allowBluetooth) before the node starts. Writing them here as well bypassed
+  /// RTCAudioSession's configuration lock, raced WebRTC's own engine configuration and forced route changes mid-call.
+  /// False until JS has configured the session; the 250 ms reconcile tries again.
   private func prepareSession(forInput: Bool) -> Bool {
-    // LiveKit (JS policy) owns mode and route once it configured the session: rewriting them here forced a route
-    // change mid-call and overrode the earpiece/Bluetooth choice. On a cold start nothing has, so set it all.
     let session = AVAudioSession.sharedInstance()
-    do {
-      if session.category != .playAndRecord {
-        try session.setCategory(.playAndRecord, mode: .videoChat,
-                                options: [.mixWithOthers, .allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
-      } else {
-        // Without mixWithOthers a backgrounded app may not reactivate its session after an interruption.
-        let need: AVAudioSession.CategoryOptions = [.mixWithOthers, .allowBluetooth]
-        if !session.categoryOptions.isSuperset(of: need) {
-          try session.setCategory(.playAndRecord, mode: session.mode, options: session.categoryOptions.union(need))
-        }
-      }
-      try session.setActive(true)
-    } catch {
-      noteAudioError("session: \(error.localizedDescription)")
+    guard session.category == .playAndRecord else {
+      noteAudioError("session not configured by LiveKit yet (category \(session.category.rawValue))")
       return false
     }
-    if forInput && !session.isInputAvailable { noteAudioError("session reports no input") ; return false }
+    // An already active session (LiveKit's) may refuse a repeated activation; the engine still starts on it.
+    do { try session.setActive(true) } catch { noteAudioError("activate: \(error.localizedDescription)") }
+    if forInput && !session.isInputAvailable { noteAudioError("session reports no input") }
     return true
   }
 
@@ -685,9 +676,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
 
   private func startEngine(withInput: Bool) {
     let now = Date().timeIntervalSince1970
-    // A session error is reported but no longer skips the input: an already active session (LiveKit's) refusing a
-    // category tweak left the mic off for good. Before a23a330 the input was always tried, and that worked.
-    _ = prepareSession(forInput: withInput)
+    guard prepareSession(forInput: withInput) else { return }   // next reconcile tick, once JS configured it
     // Without a usable input the engine still plays: incoming voice and background audio do not depend on the mic.
     if withInput, let built = buildEngine(withInput: true) { install(built, input: true); return }
     if withInput { lastEngineFailAt = now }
@@ -1464,6 +1453,17 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     if !ch.isEmpty { requestMicPermission() }
     audioQueue.async { [weak self] in self?.reconcileAudio() }
     resolver(true)
+  }
+
+  /// JS (src/audio/micHandoff.ts): a LiveKit room captures the mic, or is about to open it. Sent before LiveKit opens
+  /// the mic and resolved only once our own input is closed, so WebRTC's voice-processing input never starts beside
+  /// ours; false once the last room closed it. Without a running node there is no input to close.
+  @objc func setWebRtcCapture(_ on: Bool, resolve resolver: @escaping RCTPromiseResolveBlock, reject rejecter: @escaping RCTPromiseRejectBlock) {
+    audioLock.lock(); webRtcCapture = on; audioLock.unlock()
+    audioQueue.async { [weak self] in
+      self?.reconcileAudio()
+      resolver(true)
+    }
   }
 
   /// listen: channels whose mesh audio may play. wan: "channel|identity" already audible through LiveKit.

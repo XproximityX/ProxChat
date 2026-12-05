@@ -1,9 +1,12 @@
 ﻿import { useState, useCallback, useEffect, useRef } from 'react';
 import { Alert, AppState, NativeEventEmitter, NativeModules, PermissionsAndroid, Platform } from 'react-native';
-import { DisconnectReason, RemoteAudioTrack, Room, RoomEvent, Track } from 'livekit-client';
+import { DisconnectReason, RemoteAudioTrack, RemoteTrackPublication, Room, RoomEvent, Track } from 'livekit-client';
 import { ChannelState } from '../types/channel';
 import { API_BASE_URL, LIVEKIT_WS_URL } from '../config/serverEndpoints';
-import { applyAudioRoute, AudioRoute, holdAudioSession, releaseAudioSession } from '../services/audioSession';
+import { applyAudioRoute, AudioRoute, holdAudioSession, releaseAudioSession, setWebRtcCapture } from '../services/audioSession';
+import { MicHandoff } from '../audio/micHandoff';
+import { applyRemoteAudio } from '../audio/remotePlayback';
+import { meshLevelIsSpeech, SPEAKING_HOLD_MS, statsShowSpeech, voxMinLevel } from '../audio/vox';
 import { LOCAL_TOKENS, MAX_CUSTOM_CHANNELS, Tier, isLocalChannel } from '../types/session';
 import { displayIdentity, matchesWire } from '../utils/participants';
 import { callsignOf, sameNode, wireIdentity } from '../utils/identity';
@@ -110,6 +113,10 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   const micSyncing = useRef<Set<Room>>(new Set());
   const micDirty = useRef<Set<Room>>(new Set());
   const micToggledAt = useRef<WeakMap<Room, number>>(new WeakMap());
+  const [micHandoff] = useState(() => new MicHandoff(setWebRtcCapture, () => rooms.current.values()));
+  const syncMicOwner = useCallback(() => {
+    micHandoff.sync().catch((err: Error) => console.error(`Mic owner: ${err.message}`));
+  }, [micHandoff]);
   const holdUntil = useRef<number>(0);
   /** Channels whose mic is open only while its button is held. */
   const talking = useRef<Set<string>>(new Set());
@@ -158,35 +165,13 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     );
   }, [updateChannels]);
 
-  /**
-   * Remote playback gate. Tracks stay subscribed and are gated by volume: unsubscribing on every remote
-   * mute/unmute renegotiated the peer connection on each push-to-talk and cut the first syllables.
-   */
   const syncRemoteAudio = useCallback(() => {
-    const playing = new Set<string>();
-    const audible: string[] = [];
-    for (const ch of channelsRef.current) {
-      const room = rooms.current.get(ch.name);
-      if (!room) continue;
-      room.remoteParticipants.forEach(participant => {
-        const idKey = participant.identity.trim().toLowerCase();
-        participant.audioTrackPublications.forEach(pub => {
-          if (!pub.isDesired) pub.setSubscribed(true);
-          const live = !pub.isMuted;
-          // Someone talking in two shared channels is played once.
-          const play = ch.isListening && !(live && playing.has(idKey));
-          if (play && live) playing.add(idKey);
-          pub.setEnabled(ch.isListening);
-          const track = pub.track;
-          if (track instanceof RemoteAudioTrack) {
-            const volume = play ? 1 : 0;
-            if (track.getVolume() !== volume) track.setVolume(volume);
-            // As the mesh names that device, so native can drop its BLE copy.
-            if (live && room.state === 'connected') audible.push(`${ch.name}|${wireIdentity(participant.identity)}`);
-          }
-        });
-      });
-    }
+    // Named as the mesh names that device, so native can drop its BLE copy.
+    const audible = applyRemoteAudio<RemoteTrackPublication>(
+      channelsRef.current,
+      name => rooms.current.get(name),
+      pub => (pub.track instanceof RemoteAudioTrack ? pub.track : undefined),
+    ).map(t => `${t.channel}|${wireIdentity(t.identity)}`);
     setWanAudible(prev => (prev.join('\n') === audible.join('\n') ? prev : audible));
   }, []);
 
@@ -217,7 +202,8 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
           }
           micToggledAt.current.set(room, Date.now());
         }
-        await room.localParticipant.setMicrophoneEnabled(!ch.isMuted, {
+        // Opening waits until the native mesh has closed its own input: never two capturers on one microphone.
+        await micHandoff.setRoomMic(room, !ch.isMuted, {
           echoCancellation: true,
           noiseSuppression: ns,
           autoGainControl: ns,
@@ -229,8 +215,9 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     } finally {
       micSyncing.current.delete(room);
       micDirty.current.delete(room);
+      syncMicOwner();
     }
-  }, []);
+  }, [micHandoff, syncMicOwner]);
 
   /** Throws TokenError for a server refusal, anything else for "WAN not usable right now". */
   const connectRoom = useCallback(
@@ -298,6 +285,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
               if (m && FATAL_DISCONNECTS.includes(reason)) m.blocked = true;
               syncMembers(name);
               syncRemoteAudio();
+              syncMicOwner();
             }
             notify();
           })
@@ -325,7 +313,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
         member.connecting = false;
       }
     },
-    [canUseWan, ensureAudioSession, syncMembers, syncMic, syncRemoteAudio]
+    [canUseWan, ensureAudioSession, syncMembers, syncMic, syncMicOwner, syncRemoteAudio]
   );
 
   const leaveChannel = useCallback(
@@ -342,9 +330,10 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
         return next;
       });
       await room?.disconnect().catch(() => {});
+      syncMicOwner();
       if (memberships.current.size === 0) await releaseAudioSession('channels');
     },
-    [updateChannels]
+    [syncMicOwner, updateChannels]
   );
 
   const joinChannel = useCallback(
@@ -586,10 +575,10 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     const emitter = new NativeEventEmitter(NativeModules.MeshNearbyModule);
     const sub = emitter.addListener('MeshAudioLevel', (evt: { rms?: number }) => {
       const rms = typeof evt.rms === 'number' ? evt.rms : 0;
-      if (rms < Math.max(0.012, configRef.current.vadThreshold * 0.015)) return;
+      if (!meshLevelIsSpeech(rms, configRef.current.vadThreshold)) return;
       if (channelsRef.current.some(c => !c.isMuted && !isRoomLive(c.name))) {
         const rising = holdUntil.current <= Date.now();
-        holdUntil.current = Date.now() + 550;
+        holdUntil.current = Date.now() + SPEAKING_HOLD_MS;
         if (rising) publishSpeakingRef.current();
       }
     });
@@ -664,28 +653,15 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       if (busy) return;
       busy = true;
       try {
-        // Linear amplitude: 0.025 (-32 dBFS) at the Balanced preset. The former 0.1 (-20 dBFS) missed normal speech.
-        const minLevel = 0.005 + config.vadThreshold * 0.04;
+        const minLevel = voxMinLevel(config.vadThreshold);
         for (const [name, room] of Array.from(rooms.current.entries())) {
           const ch = channelsRef.current.find(c => c.name === name);
           if (!ch || ch.isMuted) continue;
           const sender = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track?.sender;
           if (!sender) continue;
           const stats = await sender.getStats().catch(() => null);
-          if (!stats) continue;
-          let speech = false;
-          stats.forEach((report: { type?: string; kind?: string; audioLevel?: number }) => {
-            if (
-              (report.type === 'media-source' || report.type === 'track') &&
-              report.kind === 'audio' &&
-              typeof report.audioLevel === 'number' &&
-              report.audioLevel >= minLevel
-            ) {
-              speech = true;
-            }
-          });
-          if (speech) {
-            holdUntil.current = Date.now() + 550;
+          if (stats && statsShowSpeech(stats, minLevel)) {
+            holdUntil.current = Date.now() + SPEAKING_HOLD_MS;
             break;
           }
         }
@@ -705,9 +681,10 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       rooms.current.clear();
       remoteSpeakers.current.clear();
       open.forEach(r => r.disconnect().catch(() => {}));
+      syncMicOwner();
       releaseAudioSession('channels');
     },
-    []
+    [syncMicOwner]
   );
 
   return {

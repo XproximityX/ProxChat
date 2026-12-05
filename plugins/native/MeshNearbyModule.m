@@ -11,6 +11,9 @@ RCT_EXTERN_METHOD(setActiveMeshChannel:(NSString *)channel
                   tx:(BOOL)tx
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(setWebRtcCapture:(BOOL)on
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject)
 RCT_EXTERN_METHOD(setMeshRxFilter:(NSArray *)listen
                   wan:(NSArray *)wan
                   resolve:(RCTPromiseResolveBlock)resolve
