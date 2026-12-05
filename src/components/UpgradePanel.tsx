@@ -7,7 +7,14 @@ import { isLease } from '../services/lease';
 import { ProductId, STORE_BUILD, STORE_PRODUCTS, buy, loadPrices, restorePurchases, watchStore } from '../services/storePurchase';
 import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
 
-const APPLE_EULA = 'https://www.apple.com/legal/internet-services/itunes/dev/stdeula/';
+const PRIVACY_URL = 'https://proxnode.co.nz/privacy';
+const TERMS_URL = 'https://proxnode.co.nz/terms';
+
+const BORDER: Record<ProductId, string> = {
+  proxchat_t2_monthly: '#3B82F6',
+  proxchat_t2_annual: '#22C55E',
+  proxchat_t3_lifetime: colors.gold,
+};
 
 interface Props {
   /** T3 LIFETIME has nothing left to buy. */
@@ -76,7 +83,7 @@ export const UpgradePanel: React.FC<Props> = ({ lifetime, onChanged }) => {
           disabled={busy}
           onPress={() => run(() => buy(product.id))}
           accessibilityRole="button"
-          style={[styles.product, !product.subscription && styles.productGold]}
+          style={[styles.product, { borderColor: BORDER[product.id] }]}
         >
           <View style={styles.productText}>
             <Text style={[styles.title, !product.subscription && { color: colors.gold }]}>{product.title}</Text>
@@ -101,9 +108,10 @@ export const UpgradePanel: React.FC<Props> = ({ lifetime, onChanged }) => {
           account settings. Buying T3 LIFETIME does not cancel a running subscription.
         </Text>
       )}
-      {Platform.OS === 'ios' && (
-        <Text style={styles.link} accessibilityRole="link" onPress={() => Linking.openURL(APPLE_EULA)}>Terms of Use (EULA)</Text>
-      )}
+      <View style={styles.legalLinks}>
+        <Text style={styles.link} accessibilityRole="link" onPress={() => Linking.openURL(PRIVACY_URL)}>Privacy Policy</Text>
+        <Text style={styles.link} accessibilityRole="link" onPress={() => Linking.openURL(TERMS_URL)}>Terms of Use</Text>
+      </View>
 
       {!STORE_BUILD && !lifetime && (
         <>
@@ -132,8 +140,7 @@ export const UpgradePanel: React.FC<Props> = ({ lifetime, onChanged }) => {
 
 const styles = StyleSheet.create({
   box: { gap: space.sm },
-  product: { flexDirection: 'row', alignItems: 'center', gap: space.md, padding: space.md, borderRadius: radius.md, borderWidth: 1, borderColor: colors.borderStrong, backgroundColor: colors.surface1 },
-  productGold: { borderColor: colors.gold },
+  product: { flexDirection: 'row', alignItems: 'center', gap: space.md, padding: space.md, borderRadius: radius.md, borderWidth: 1, backgroundColor: colors.surface1 },
   productText: { flex: 1 },
   title: { color: colors.text, fontSize: 15, fontWeight: '700' },
   note: { color: colors.textMuted, fontSize: 12 },
@@ -143,6 +150,7 @@ const styles = StyleSheet.create({
   message: { color: colors.warnText, fontSize: 13 },
   legal: { color: colors.textDim, fontSize: 11, lineHeight: 15 },
   link: { color: colors.accentText, fontSize: 13, fontWeight: '600', paddingVertical: space.xs },
+  legalLinks: { flexDirection: 'row', flexWrap: 'wrap', gap: space.lg },
   voucher: { flexDirection: 'row', gap: space.sm },
   input: { flex: 1, height: size.input, paddingHorizontal: space.md, borderRadius: radius.sm, borderWidth: 1, borderColor: colors.borderSubtle, color: colors.text, backgroundColor: colors.bg },
   redeem: { paddingHorizontal: space.lg },

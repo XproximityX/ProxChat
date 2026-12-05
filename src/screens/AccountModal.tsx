@@ -104,7 +104,6 @@ export const AccountModal: React.FC<Props> = ({ visible, tier, onClose, onDelete
             <Row first label="Account ID" value={lease?.accountId ?? '—'} />
             <Row label="Plan" value={plan} />
             <Row label="Device slot" value={slot > 0 && trusted ? `Device ${slot} of ${maxDevices}` : '—'} />
-            <Row label="Slots in use" value={trusted ? `${trusted.allowedDeviceIds.length} of ${maxDevices}` : '—'} />
             {perpetual ? (
               <Row label="Offline Pro" value="Perpetual (No Expiry)" />
             ) : (
