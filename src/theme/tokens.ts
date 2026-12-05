@@ -31,6 +31,13 @@ export const colors = {
   dangerBorder: '#5B1D22',
   dangerText: '#FCA5A5',
 
+  /** Category and sub-category rows: cyan, so they never read as a gold (silent) voice channel. */
+  folder: '#0891B2',
+  folderText: '#67E8F9',
+  folderSurface: '#0E0E0E',
+  /** Tree guide lines. */
+  rail: '#2A2A2A',
+
   /** Someone talking on a channel whose audio is muted here. */
   mutedTalk: '#007AFF',
 } as const;

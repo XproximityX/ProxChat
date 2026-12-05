@@ -7,15 +7,19 @@ import {
   TouchableOpacity,
   SafeAreaView,
   ActivityIndicator,
+  Animated,
+  KeyboardAvoidingView,
+  Platform,
   ScrollView,
+  StatusBar,
   Keyboard,
   Share,
   StyleSheet,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as LocalAuthentication from 'expo-local-authentication';
-import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
 import { VoiceLogo } from '../components/VoiceLogo';
+import { useHeartbeat } from '../hooks/useHeartbeat';
 import { requestAuthViaGateway } from '../mesh/MeshRelayManager';
 import {
   AuthResult,
@@ -77,29 +81,52 @@ const SecondaryButton: React.FC<ButtonProps> = ({ label, disabled, onPress }) =>
   </TouchableOpacity>
 );
 
-const GhostButton: React.FC<ButtonProps> = ({ label, disabled, onPress }) => (
-  <TouchableOpacity disabled={disabled} onPress={onPress} style={styles.ghost}>
-    <Text style={styles.ghostText}>{label}</Text>
-  </TouchableOpacity>
-);
-
-/** Header and form directly on the canvas. */
+/** Header and form on pure black; the keyboard shrinks the scroll area instead of covering it. */
 const Page: React.FC<{ title: string; subtitle: string; children: React.ReactNode }> = ({ title, subtitle, children }) => (
-  <AnimatedWorkBandBg>
-    <SafeAreaView style={styles.screen}>
+  <SafeAreaView style={styles.screen}>
+    <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
         <View style={styles.header}>
           <VoiceLogo size={46} />
-          <View style={{ flex: 1 }}>
+          <View style={styles.flex}>
             <Text style={styles.title}>{title}</Text>
             <Text style={styles.subtitle}>{subtitle}</Text>
           </View>
         </View>
         {children}
       </ScrollView>
-    </SafeAreaView>
-  </AnimatedWorkBandBg>
+    </KeyboardAvoidingView>
+  </SafeAreaView>
 );
+
+const Tabs: React.FC<{ mode: Mode; disabled: boolean; onChange: (mode: Mode) => void }> = ({ mode, disabled, onChange }) => (
+  <View style={styles.tabs}>
+    {([['create', 'New Account'], ['signin', 'I Have an Account']] as const).map(([value, label]) => (
+      <TouchableOpacity
+        key={value}
+        disabled={disabled}
+        onPress={() => onChange(value)}
+        accessibilityRole="tab"
+        accessibilityState={{ selected: mode === value }}
+        style={[styles.tab, mode === value && styles.tabOn]}
+      >
+        <Text numberOfLines={1} style={[styles.tabText, mode === value && { color: colors.text }]}>{label}</Text>
+      </TouchableOpacity>
+    ))}
+  </View>
+);
+
+/** Gold with the heartbeat of the GW and P2P badges. */
+const RelayButton: React.FC<ButtonProps> = ({ label, disabled, onPress }) => {
+  const scale = useHeartbeat(!disabled);
+  return (
+    <Animated.View style={[styles.relayWrap, { transform: [{ scale }] }]}>
+      <TouchableOpacity disabled={disabled} onPress={onPress} accessibilityRole="button" style={styles.relay}>
+        <Text style={styles.relayText}>{label}</Text>
+      </TouchableOpacity>
+    </Animated.View>
+  );
+};
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice = '' }) => {
   const [mode, setMode] = useState<Mode>('signin');
@@ -112,6 +139,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice
   const [created, setCreated] = useState<{ account: StoredAccount; recoveryKey: string } | null>(null);
   const [biometricsAvailable, setBiometricsAvailable] = useState(false);
   const [initializing, setInitializing] = useState(true);
+  /** The new Recovery Key was confirmed as saved. */
+  const [keySaved, setKeySaved] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const triesRef = useRef({ count: 0, until: 0 });
@@ -215,6 +244,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice
   const handleCreate = () => run(async () => {
     const result = await authRequest('register', { ...(await getDevice()), callsign: callsign.trim(), pin });
     if (!result.ok || !result.recoveryKey) { showFailure(result, 'Creating an account needs an internet connection'); return; }
+    setKeySaved(false);
     setCreated({ account: await saveSignIn(result), recoveryKey: result.recoveryKey });
   });
 
@@ -241,7 +271,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice
     onLoginSuccess({ serverIp: 'local', username: relay, authToken: 'relay-only', tier: 'relay', wanRemainingSec: null, deviceTag: deviceTag(deviceId) });
   };
 
-  const relayButton = <GhostButton disabled={loading} label="Relay Only Mode (No Login)" onPress={handleRelayOnlyMode} />;
+  const relayButton = <RelayButton disabled={loading} label="Relay Only Mode (No Login)" onPress={handleRelayOnlyMode} />;
   const message = error || notice;
   const errorText = message.length > 0 && <Text style={styles.error}>{message}</Text>;
   const newPinValid = /^\d{4,6}$/.test(pin);
@@ -249,16 +279,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice
   // Older username accounts use their password as the PIN.
   const legacyId = accountId.trim() !== '' && !/^px/i.test(accountId.trim());
   const idField = (
-    <Field label="ACCOUNT ID" placeholder="PX-123456" autoCapitalize="none" value={accountId} onChangeText={setAccountId} />
+    <Field label="ACCOUNT ID (PX-XXXXXX)" placeholder="PX-123456" autoCapitalize="none" value={accountId} onChangeText={setAccountId} />
   );
 
   if (initializing) {
     return (
-      <AnimatedWorkBandBg>
-        <SafeAreaView style={[styles.screen, styles.center]}>
-          <ActivityIndicator size="large" color={colors.accent} />
-        </SafeAreaView>
-      </AnimatedWorkBandBg>
+      <SafeAreaView style={[styles.screen, styles.center]}>
+        <ActivityIndicator size="large" color={colors.accent} />
+      </SafeAreaView>
     );
   }
 
@@ -266,7 +294,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice
     const { account, recoveryKey: key } = created;
     const details = `ProxChat Account ID: ${account.lease.accountId}\nRecovery Key: ${key}`;
     return (
-      <Page title="Account Created" subtitle="Screenshot or copy this now">
+      <Page title="Account Created" subtitle="Save your Recovery Key now">
         {[['ACCOUNT ID', account.lease.accountId], ['RECOVERY KEY (SHOWN ONCE)', key]].map(([label, value]) => (
           <View key={label} style={styles.keyBox}>
             <Text style={styles.label}>{label}</Text>
@@ -276,8 +304,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice
         <Text style={styles.warning}>
           You need the Account ID to sign in, and the Recovery Key if you forget your PIN. The key cannot be shown again.
         </Text>
-        <SecondaryButton label="Copy / Share" onPress={() => { Share.share({ message: details }).catch(() => {}); }} />
-        <PrimaryButton label="I Saved It — Continue" onPress={() => { enter(account); }} />
+        <SecondaryButton label="Copy / Save Recovery Key" onPress={() => { Share.share({ message: details }).catch(() => {}); }} />
+        <TouchableOpacity
+          onPress={() => setKeySaved((v) => !v)}
+          accessibilityRole="checkbox"
+          accessibilityState={{ checked: keySaved }}
+          style={[styles.check, keySaved && styles.checkOn]}
+        >
+          <Text style={styles.checkMark}>{keySaved ? '☑' : '☐'}</Text>
+          <Text style={styles.checkText}>I have saved my Account ID and Recovery Key somewhere safe</Text>
+        </TouchableOpacity>
+        <PrimaryButton label="Continue" disabled={!keySaved} onPress={() => { enter(account); }} />
       </Page>
     );
   }
@@ -301,11 +338,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice
   if (mode === 'create') {
     return (
       <Page title="Create Account" subtitle="Free • Local Alpha & Bravo • 30 min WAN per day">
+        <Tabs mode={mode} disabled={loading} onChange={switchMode} />
         <Field label="CALLSIGN (OPTIONAL)" placeholder="Shown to others" autoCapitalize="none" maxLength={20} value={callsign} onChangeText={setCallsign} />
         <Field label="PIN (4–6 DIGITS)" placeholder="••••" keyboardType="number-pad" maxLength={6} {...pinProps} />
         {errorText}
         <PrimaryButton label="Create Account" busy={loading} disabled={!newPinValid} onPress={handleCreate} />
-        <SecondaryButton disabled={loading} label="I already have an account" onPress={() => switchMode('signin')} />
         {relayButton}
       </Page>
     );
@@ -326,25 +363,20 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice
 
   return (
     <Page title="ProxChat" subtitle="Sign in once • works offline with your PIN">
+      <Tabs mode={mode} disabled={loading} onChange={switchMode} />
       {idField}
       <Field label="PIN" placeholder="••••" keyboardType={legacyId ? 'default' : 'number-pad'} {...pinProps} />
       {errorText}
       <PrimaryButton label="Sign In" busy={loading} disabled={!accountId.trim() || pin.length < (legacyId ? 1 : 4)} onPress={handleSignIn} />
-      <View style={styles.pair}>
-        <View style={styles.half}>
-          <SecondaryButton disabled={loading} label="Create Account" onPress={() => switchMode('create')} />
-        </View>
-        <View style={styles.half}>
-          <SecondaryButton disabled={loading} label="Recover Account" onPress={() => switchMode('recover')} />
-        </View>
-      </View>
+      <SecondaryButton disabled={loading} label="Forgot PIN? Use Recovery Key" onPress={() => switchMode('recover')} />
       {relayButton}
     </Page>
   );
 };
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: 'transparent' },
+  screen: { flex: 1, backgroundColor: colors.bg, paddingTop: Platform.OS === 'android' ? StatusBar.currentHeight ?? 24 : 0 },
+  flex: { flex: 1 },
   center: { justifyContent: 'center', alignItems: 'center' },
   content: { flexGrow: 1, justifyContent: 'center', padding: space.xl, gap: space.md },
   header: { flexDirection: 'row', alignItems: 'center', gap: space.md, marginBottom: space.md },
@@ -359,12 +391,19 @@ const styles = StyleSheet.create({
   primary: { height: size.input, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.accentFill },
   primaryDisabled: { backgroundColor: colors.surface2 },
   primaryText: { color: colors.text, fontSize: 16, fontWeight: '700' },
-  pair: { flexDirection: 'row', gap: space.sm },
-  half: { flex: 1 },
+  tabs: { flexDirection: 'row', gap: space.xs, padding: space.xs, borderRadius: radius.md, borderWidth: 1, borderColor: colors.borderSubtle },
+  tab: { flex: 1, height: size.control, borderRadius: radius.sm, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.xs },
+  tabOn: { backgroundColor: colors.accentFill },
+  tabText: { color: colors.textMuted, fontSize: 13, fontWeight: '700' },
+  check: { minHeight: size.input, flexDirection: 'row', alignItems: 'center', gap: space.sm, padding: space.md, borderRadius: radius.md, borderWidth: 1, borderColor: colors.borderStrong },
+  checkOn: { borderColor: colors.success, backgroundColor: colors.successSoft },
+  checkMark: { color: colors.text, fontSize: 20 },
+  checkText: { color: colors.text, fontSize: 13, fontWeight: '600', flex: 1 },
   secondary: { height: size.control, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.sm, backgroundColor: colors.surface2, borderWidth: hairline, borderColor: colors.borderStrong },
   secondaryText: { color: colors.textSecondary, fontSize: 13, fontWeight: '600' },
-  ghost: { height: size.control, alignItems: 'center', justifyContent: 'center', marginTop: space.sm },
-  ghostText: { color: colors.textDim, fontSize: 12, fontWeight: '600' },
+  relayWrap: { alignSelf: 'center', marginTop: space.sm },
+  relay: { height: size.control, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.xl, borderRadius: radius.pill, borderWidth: 1, borderColor: colors.warn, backgroundColor: colors.warnSoft },
+  relayText: { color: colors.warnText, fontSize: 12, fontWeight: '700' },
   keyBox: { backgroundColor: colors.surface1, borderWidth: hairline, borderColor: colors.success, borderRadius: radius.md, padding: space.md, gap: space.xs },
   keyValue: { color: colors.text, fontSize: 20, fontWeight: '800', letterSpacing: 1, ...tabular },
 });

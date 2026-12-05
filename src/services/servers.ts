@@ -174,7 +174,7 @@ export const createSubChannel = (authToken: string, serverId: string, name: stri
 // ───────────── Local memory ─────────────
 
 const historyKey = (user: string) => `proxchat_server_history_v1:${user.toLowerCase()}`;
-const PINS_KEY = 'proxchat_server_pins_v1';
+export const PINS_KEY = 'proxchat_server_pins_v1';
 /** SecureStore values should stay under about 2 KB. */
 const MAX_PINS = 30;
 

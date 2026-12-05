@@ -31,6 +31,9 @@ import { useServerMemory } from '../hooks/useServerMemory';
 import { BrowserJoinResult, ServerBrowser } from '../components/ServerBrowser';
 import { MAIN, VoiceServer, parseServers, roomLabel, serverNameOf, subNameOf } from '../services/servers';
 import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
+import { useHeartbeat } from '../hooks/useHeartbeat';
+import { UpgradeBanner } from '../components/UpgradeBanner';
+import { eraseLocalData, forgetQuota, requestAccountDeletion } from '../services/accountDeletion';
 import { LOCAL_TOKENS, LOCAL_CHANNELS, MAX_FREE_PER_CHANNEL, Session, isLocalChannel, utcDay } from '../types/session';
 
 const LOGOUT_NOTICES: Record<string, string> = {
@@ -46,6 +49,8 @@ interface ServerRoom {
   hasPin: boolean;
   /** Free accounts connected through LiveKit. */
   freeCount?: number;
+  /** Someone connected there is transmitting. */
+  isSpeaking?: boolean;
 }
 
 /** Server participant lists older than this no longer count (WAN lost): mesh and LiveKit take over. */
@@ -66,6 +71,8 @@ export const HomeScreen: React.FC = () => {
   /** Why the server logged us out, shown on the PIN screen. */
   const [notice, setNotice] = useState('');
   const forceLogoutRef = useRef<(code: string) => void>(() => {});
+  /** Account deletion switched the mesh off: the next sign-in switches it back on. */
+  const meshStoppedRef = useRef(false);
   const [vadThreshold, setVadThreshold] = useState(0.5);
   const [noiseCancellation, setNoiseCancellation] = useState(true);
   const [isVadExpanded, setIsVadExpanded] = useState(false);
@@ -219,7 +226,7 @@ export const HomeScreen: React.FC = () => {
   } = meshTarget(channels, focusedName);
   // The on-air name of this device; the callsign alone is what people see.
   const meshName = nodeId(session?.username ?? '', session?.deviceTag);
-  const { meshState, toggleGateway, toggleOfflineP2p, forceMeshOff, toggleLoopback, forceReachabilityCheck } = useMeshRelay(
+  const { meshState, toggleGateway, toggleOfflineP2p, forceMeshOff, setAutoMode, toggleLoopback, forceReachabilityCheck } = useMeshRelay(
     session?.serverIp ?? '',
     meshName,
     activeMeshChannel,
@@ -237,6 +244,16 @@ export const HomeScreen: React.FC = () => {
     const members = mergeParticipants(c.name, c.activeSpeakers, rosterFor(c.name), meshState.peers);
     return { ...c, activeSpeakers: members, memberCount: members.length };
   });
+  /** Cloud rooms our own voice is going out on now, and those it went out on since the last poll. */
+  const talkingNowRef = useRef<string[]>([]);
+  const talkedRef = useRef(new Set<string>());
+  useEffect(() => {
+    const self = session?.username.trim() || 'You';
+    talkingNowRef.current = Object.entries(speakingUsers)
+      .filter(([name, who]) => !isLocalChannel(name) && who.includes(self))
+      .map(([name]) => name);
+    for (const name of talkingNowRef.current) talkedRef.current.add(name);
+  }, [speakingUsers, session?.username]);
   const proxyAuthBusyRef = useRef(false);
   const { carrier, carrying, nearby, onRoomData, freeDevicesOn } = useWanBridge(
     {
@@ -352,18 +369,8 @@ export const HomeScreen: React.FC = () => {
 
   const gwAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'gateway' && meshState.peers.length > 0;
   const p2pAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'offline_p2p' && meshState.peers.length > 0;
-  const heartbeatScale = useRef(new Animated.Value(1)).current;
-  useEffect(() => {
-    if (!gwAutoActive && !p2pAutoActive) { heartbeatScale.setValue(1); return; }
-    const loop = Animated.loop(Animated.sequence([
-      Animated.timing(heartbeatScale, { toValue: 1.12, duration: 140, useNativeDriver: true }),
-      Animated.timing(heartbeatScale, { toValue: 1.0, duration: 120, useNativeDriver: true }),
-      Animated.timing(heartbeatScale, { toValue: 1.09, duration: 140, useNativeDriver: true }),
-      Animated.timing(heartbeatScale, { toValue: 1.0, duration: 750, useNativeDriver: true }),
-    ]));
-    loop.start();
-    return () => loop.stop();
-  }, [gwAutoActive, p2pAutoActive, heartbeatScale]);
+  const heartbeatScale = useHeartbeat(gwAutoActive || p2pAutoActive);
+  const relayScale = useHeartbeat(session?.authToken === 'relay-only');
   const actionsRef = useRef({
     toggleAllBroadcasting: () => {},
     toggleAllListening: () => {},
@@ -422,7 +429,10 @@ export const HomeScreen: React.FC = () => {
     try {
       // With our session token the server also reports the account's current tier.
       const sentToken = LOCAL_TOKENS.includes(session.authToken) ? '' : session.authToken;
-      const res = await fetch(`${API_BASE_URL}/rooms?t=${Date.now()}`, {
+      const talked = Array.from(new Set([...talkedRef.current, ...talkingNowRef.current]));
+      talkedRef.current.clear();
+      const talking = sentToken ? talked.map((name) => `&talking=${encodeURIComponent(name)}`).join('') : '';
+      const res = await fetch(`${API_BASE_URL}/rooms?t=${Date.now()}${talking}`, {
         headers: {
           'Cache-Control': 'no-cache',
           Connection: 'close',
@@ -437,12 +447,13 @@ export const HomeScreen: React.FC = () => {
       }
       if (res.ok && Array.isArray(data.rooms)) {
         // An older server still lists Alpha and Bravo: their cloud rosters do not apply to the local channels.
-        const mapped = data.rooms.filter((r: { name?: string }) => !isLocalChannel(String(r.name ?? ''))).map((r: { name?: string; numParticipants?: number; participants?: unknown; hasPin?: boolean; freeCount?: number }): ServerRoom => ({
+        const mapped = data.rooms.filter((r: { name?: string }) => !isLocalChannel(String(r.name ?? ''))).map((r: { name?: string; numParticipants?: number; participants?: unknown; hasPin?: boolean; freeCount?: number; isSpeaking?: boolean }): ServerRoom => ({
           name: String(r.name ?? ''),
           numParticipants: Number(r.numParticipants ?? 0),
           participants: Array.isArray(r.participants) ? r.participants.map(String) : [],
           hasPin: Boolean(r.hasPin),
           freeCount: Number(r.freeCount ?? 0),
+          isSpeaking: Boolean(r.isSpeaking),
         }));
         setServerRooms((prev) => (JSON.stringify(prev) === JSON.stringify(mapped) ? prev : mapped));
         setRosterFresh(true);
@@ -491,7 +502,7 @@ export const HomeScreen: React.FC = () => {
     // Names for offline use only, and never over a live poll result.
     AsyncStorage.getItem('voice_cached_rooms_v1').then((raw) => {
       if (!raw) return;
-      const cached: ServerRoom[] = JSON.parse(raw).map((r: ServerRoom) => ({ ...r, numParticipants: 0, participants: [] }));
+      const cached: ServerRoom[] = JSON.parse(raw).map((r: ServerRoom) => ({ ...r, numParticipants: 0, participants: [], isSpeaking: false }));
       setServerRooms((prev) => (prev.length > 0 ? prev : cached));
     }).catch(() => {});
     AsyncStorage.getItem(myServersCacheKey(session.username)).then((raw) => {
@@ -541,7 +552,14 @@ export const HomeScreen: React.FC = () => {
     return (
       <LoginScreen
         notice={notice}
-        onLoginSuccess={(next) => { setNotice(''); setSession(next); }}
+        onLoginSuccess={(next) => {
+          if (meshStoppedRef.current) {
+            meshStoppedRef.current = false;
+            setAutoMode();
+          }
+          setNotice('');
+          setSession(next);
+        }}
       />
     );
   }
@@ -688,6 +706,13 @@ export const HomeScreen: React.FC = () => {
     displayChannels.find((c) => c.name.toLowerCase() === name.toLowerCase())?.activeSpeakers
       ?? mergeParticipants(name, [], rosterFor(name), meshState.peers);
 
+  /** Our own LiveKit/mesh talkers first; for channels we are not in, what the server last said. */
+  const isTalking = (name: string) => {
+    const key = name.toLowerCase();
+    return Object.entries(speakingUsers).some(([room, who]) => room.toLowerCase() === key && who.length > 0)
+      || (rosterFresh && serverRooms.some((r) => r.name.toLowerCase() === key && r.isSpeaking === true));
+  };
+
   const handleLeave = async (name: string) => {
     await leaveChannel(name);
     await fetchServerRooms();
@@ -709,6 +734,49 @@ export const HomeScreen: React.FC = () => {
     for (const ch of channels) await leaveChannel(ch.name);
     setServerRooms([]);
     setSession(null);
+  };
+
+  /** Resolves with what went wrong, or '' once the account and everything about it on this phone is gone. */
+  const deleteAccount = async (): Promise<string> => {
+    if (!session || LOCAL_TOKENS.includes(session.authToken)) return 'Connect to the internet to delete your account.';
+    if (loggingOutRef.current) return 'Already signing out.';
+    // Holds back the forced logout that our own revoked session would trigger.
+    loggingOutRef.current = true;
+    let polling = false;
+    try {
+      const result = await requestAccountDeletion(session.authToken);
+      if (!result.deleted) {
+        if (result.status === 401) handleAuthExpired();
+        return result.error;
+      }
+      setShowBrowser(false);
+      setShowAccount(false);
+      setShowSocial(false);
+      setIsMiniMode(false);
+      for (const ch of channels) await leaveChannel(ch.name).catch((e: Error) => console.warn(`Leave: ${e.message}`));
+      forceMeshOff();
+      meshStoppedRef.current = true;
+      // A poll under way would write its caches back after we erased them.
+      while (isFetchingRef.current) await new Promise((r) => setTimeout(r, 50));
+      isFetchingRef.current = true;
+      polling = true;
+      await eraseLocalData();
+      setServerRooms([]);
+      setServerTree([]);
+      setOwnedServers([]);
+      setMyServers([]);
+      setClearedRooms([]);
+      setFocusedName('');
+      setPinPrompt(null);
+      setNotice('Your account was permanently deleted.');
+      setSession(null);
+      // The quota countdown saves once more as it stops.
+      setTimeout(forgetQuota, 500);
+      return '';
+    } finally {
+      if (polling) isFetchingRef.current = false;
+      loggingOutRef.current = false;
+    }
   };
 
   const isRelayOnly = session?.authToken === 'relay-only';
@@ -776,14 +844,12 @@ export const HomeScreen: React.FC = () => {
         </View>
 
         {isRelayOnly && (
-          <View style={[styles.banner, { borderColor: colors.warn, backgroundColor: colors.warnSoft }]}>
+          <Animated.View style={[styles.banner, styles.relayBadge, { transform: [{ scale: relayScale }] }]}>
             <Text style={[styles.bannerText, { color: colors.warnText }]}>RELAY ONLY MODE — {session.username}</Text>
-          </View>
+          </Animated.View>
         )}
         {tier === 'free' && (
-          <TouchableOpacity onPress={() => setShowAccount(true)} style={[styles.banner, { borderColor: colors.accent }]}>
-            <Text style={[styles.bannerText, { color: colors.accentText }]}>Upgrade to Pro</Text>
-          </TouchableOpacity>
+          <UpgradeBanner onPress={() => setShowAccount(true)} />
         )}
         {tier === 'free' && wanRemaining !== null && (
           <View style={[styles.banner, { borderColor: wanRemaining > 0 ? colors.accent : colors.warn }]}>
@@ -1002,6 +1068,8 @@ export const HomeScreen: React.FC = () => {
       ownedServers={ownedServers}
       myServers={myServers}
       participantsOf={participantsOf}
+      isTalking={isTalking}
+      onDeleteAccount={deleteAccount}
       online={rosterFresh}
       history={memory.history}
       nearby={(tier === 'relay' ? [] : nearby).map((n) => ({
@@ -1041,6 +1109,7 @@ export const HomeScreen: React.FC = () => {
       visible={showAccount && !isRelayOnly}
       tier={isPro ? 'pro' : 'free'}
       onClose={() => setShowAccount(false)}
+      onDeleteAccount={deleteAccount}
     />
 
     </AnimatedWorkBandBg>
@@ -1058,6 +1127,7 @@ const styles = StyleSheet.create({
   pills: { flexDirection: 'row', alignItems: 'center', gap: space.xs },
   statusPill: { height: size.compact, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: space.xs, paddingHorizontal: space.sm, borderRadius: radius.pill, borderWidth: 1 },
   statusPillText: { fontSize: 11, fontWeight: '700' },
+  relayBadge: { alignSelf: 'center', borderWidth: 1, borderColor: colors.warn, backgroundColor: colors.warnSoft },
   exitPill: { backgroundColor: colors.dangerSoft, borderColor: colors.dangerBorder },
   banner: { borderWidth: hairline, borderRadius: radius.sm, backgroundColor: colors.surface1, paddingHorizontal: space.md, paddingVertical: space.sm, alignItems: 'center' },
   bannerText: { fontSize: 12, fontWeight: '700', ...tabular },

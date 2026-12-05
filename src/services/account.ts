@@ -5,7 +5,7 @@ import { Session, parseTier, utcDay } from '../types/session';
 import { Lease, LeaseState, checkClock, isLease, leaseMaxDevices, leaseTier, verifyLease } from './lease';
 
 const ACCOUNT_KEY = 'proxchat_account_v2';
-const DEVICE_KEY = 'proxchat_device_id_v1';
+export const DEVICE_KEY = 'proxchat_device_id_v1';
 /** Username + password store of older builds. */
 const LEGACY_KEY = 'voice_saved_credentials_v1';
 /** A renewal that changes nothing but its timestamps is written this seldom (the heartbeat renews every 1.5 s). */

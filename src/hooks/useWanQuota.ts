@@ -3,7 +3,7 @@ import * as SecureStore from 'expo-secure-store';
 import { API_BASE_URL } from '../config/serverEndpoints';
 import { FREE_WAN_SEC, LOCAL_TOKENS, Session, parseTier, utcDay } from '../types/session';
 
-const STORE_KEY = 'voice_wan_quota_v1';
+export const QUOTA_STORE_KEY = 'voice_wan_quota_v1';
 const SYNC_MS = 30000;
 /** The app was suspended for longer than this: no audio played, so do not charge for it. */
 const MAX_STEP_SEC = 30;
@@ -48,7 +48,7 @@ export function useWanQuota(
     const q: Quota = { user, day: utcDay(), remaining: initial ?? FREE_WAN_SEC, pending: 0 };
     const save = () => {
       lastSave = Date.now();
-      return SecureStore.setItemAsync(STORE_KEY, JSON.stringify(q)).catch(() => {});
+      return SecureStore.setItemAsync(QUOTA_STORE_KEY, JSON.stringify(q)).catch(() => {});
     };
 
     const sync = async () => {
@@ -115,7 +115,7 @@ export function useWanQuota(
 
     let timer: ReturnType<typeof setInterval> | null = null;
     (async () => {
-      const raw = tier === 'free' ? await SecureStore.getItemAsync(STORE_KEY).catch(() => null) : null;
+      const raw = tier === 'free' ? await SecureStore.getItemAsync(QUOTA_STORE_KEY).catch(() => null) : null;
       if (stopped) return;
       try {
         const old: Quota | null = raw ? JSON.parse(raw) : null;

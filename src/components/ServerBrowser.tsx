@@ -29,6 +29,9 @@ import { LOCAL_TOKENS, Tier, isLocalChannel } from '../types/session';
 import { utf8Length } from '../utils/identity';
 import { localRegion } from '../utils/region';
 import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
+import { AccountModal } from '../screens/AccountModal';
+import { FolderBadge, SpeakerIcon, speakerState } from './TreeIcons';
+import { UpgradeBanner } from './UpgradeBanner';
 
 /** 'locked': a PIN is needed (or the one given was wrong). */
 export type BrowserJoinResult = 'joined' | 'locked' | 'failed';
@@ -50,6 +53,10 @@ interface Props {
   /** Those servers with all their sub-channels; empty if the server does not send them. */
   myServers: VoiceServer[];
   participantsOf: (room: string) => string[];
+  /** Someone is transmitting in the room right now. */
+  isTalking: (room: string) => boolean;
+  /** For the account sheet that Upgrade to Pro opens here; resolves with what went wrong, or ''. */
+  onDeleteAccount: () => Promise<string>;
   /** False while the tree shown is a cached one. */
   online: boolean;
   history: HistoryEntry[];
@@ -143,9 +150,12 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   const [closedFolders, setClosedFolders] = useState<Record<string, boolean>>({});
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  /** Shown from inside this modal: iOS cannot present a second sibling modal over it. */
+  const [showAccount, setShowAccount] = useState(false);
 
   useEffect(() => {
     if (visible) return;
+    setShowAccount(false);
     setQuery('');
     setFound(null);
     setPinFor(null);
@@ -273,7 +283,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     </>
   );
 
-  /** A "# channel" line, one tap to join (or focus), with the callsigns of who is inside underneath. */
+  /** A voice channel line, one tap to join (or focus), with the callsigns of who is inside underneath. */
   const channelRow = (
     { room, label, hasPin, at, count, detail, extra }:
     { room: string; label: string; hasPin: boolean; at: string; count: number; detail?: string; extra?: React.ReactNode },
@@ -283,17 +293,17 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     const online = Math.max(count, names.length);
     return (
       <View key={at}>
-        <View style={[styles.node, isJoined && styles.nodeJoined]}>
+        <View style={[styles.node, styles.voiceRow, isJoined && styles.nodeJoined]}>
           <TouchableOpacity onPress={() => join(room, hasPin, at)} style={styles.nodeMain}>
             <View style={styles.nodeLine}>
-              <Text style={[styles.hash, isJoined && styles.joinedText]}>#</Text>
+              <SpeakerIcon state={speakerState(props.isTalking(room), online)} />
               <Text numberOfLines={1} style={[styles.channelName, isJoined && styles.joinedText]}>{label}</Text>
               {hasPin && <Text style={styles.lock}>🔒</Text>}
               {detail !== undefined && <Text numberOfLines={1} style={styles.detail}>{detail}</Text>}
             </View>
             {names.map((n) => <Text key={n} numberOfLines={1} style={styles.people}>● {n}</Text>)}
           </TouchableOpacity>
-          {!isJoined && online > 0 && <Text style={styles.count}>{online} online</Text>}
+          {!isJoined && online > 0 && <Text style={styles.countBadge}>{online} online</Text>}
           {isJoined && joinedControls(room)}
           {extra ?? <View style={styles.star} />}
         </View>
@@ -307,10 +317,10 @@ export const ServerBrowser: React.FC<Props> = (props) => {
 
   /** The expandable line of a server; its channels go underneath. */
   const serverLine = (name: string, open: boolean, onPress: () => void, detail: string, hasPin: boolean, extra?: React.ReactNode) => (
-    <View style={styles.node}>
+    <View style={[styles.node, styles.folderRow]}>
       <TouchableOpacity onPress={onPress} style={styles.nodeMain} accessibilityState={{ expanded: open }}>
         <View style={styles.nodeLine}>
-          <Text style={styles.caret}>{open ? '▾' : '▸'}</Text>
+          <FolderBadge open={open} />
           <Text numberOfLines={1} style={styles.serverName}>{name}</Text>
           {hasPin && <Text style={styles.lock}>🔒</Text>}
           <Text numberOfLines={1} style={styles.detail}>{detail}</Text>
@@ -385,10 +395,10 @@ export const ServerBrowser: React.FC<Props> = (props) => {
             .reduce((sum, c) => sum + usersIn(c.roomKey, c.activeCount), 0);
           return (
             <View key={key}>
-              <View style={styles.node}>
+              <View style={[styles.node, styles.folderRow]}>
                 <TouchableOpacity onPress={() => setClosedFolders((o) => ({ ...o, [key]: open }))} style={styles.nodeMain} accessibilityState={{ expanded: open }}>
                   <View style={styles.nodeLine}>
-                    <Text style={styles.caret}>{open ? '▾' : '▸'}</Text>
+                    <FolderBadge open={open} />
                     <Text numberOfLines={1} style={styles.folderName}>{name}</Text>
                     {users > 0 && <Text style={styles.detail}>{users} online</Text>}
                   </View>
@@ -503,12 +513,12 @@ export const ServerBrowser: React.FC<Props> = (props) => {
       {props.localRooms.map((r) => {
         const isJoined = joined.has(lower(r.name));
         return (
-          <View key={r.name} style={[styles.node, isJoined && styles.nodeJoined]}>
+          <View key={r.name} style={[styles.node, styles.voiceRow, isJoined && styles.nodeJoined]}>
             <TouchableOpacity onPress={() => join(r.name, false, `local:${r.name}`)} style={[styles.nodeMain, styles.nodeLine]}>
-              <Text style={[styles.hash, isJoined && styles.joinedText]}>#</Text>
+              <SpeakerIcon state={speakerState(props.isTalking(r.name), r.count)} />
               <Text numberOfLines={1} style={[styles.channelName, isJoined && styles.joinedText]}>{roomLabel(r.name)}</Text>
             </TouchableOpacity>
-            {r.count > 0 && <Text style={styles.count}>{r.count} online</Text>}
+            {r.count > 0 && <Text style={styles.countBadge}>{r.count} online</Text>}
             {isJoined && joinedControls(r.name)}
             <Text style={styles.bleBadge}>BLE</Text>
           </View>
@@ -529,10 +539,10 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     const open = q.length > 0 || (openRegions[key] ?? true);
     return (
       <View key={key}>
-        <View style={styles.node}>
+        <View style={[styles.node, styles.folderRow]}>
           <TouchableOpacity onPress={() => setOpenRegions((o) => ({ ...o, [key]: !open }))} style={styles.nodeMain} accessibilityState={{ expanded: open }}>
             <View style={styles.nodeLine}>
-              <Text style={styles.caret}>{open ? '▾' : '▸'}</Text>
+              <FolderBadge open={open} />
               <Text numberOfLines={1} style={styles.categoryName}>{category}</Text>
               {users > 0 && <Text style={styles.detail}>{users} online</Text>}
             </View>
@@ -628,6 +638,11 @@ export const ServerBrowser: React.FC<Props> = (props) => {
             {isPro && <Button label="+ New Server" disabled={atServerLimit} onPress={() => openCreate()} />}
             <Button label="Close" onPress={props.onClose} />
           </View>
+          {tier === 'free' && (
+            <View style={styles.upgrade}>
+              <UpgradeBanner onPress={() => setShowAccount(true)} />
+            </View>
+          )}
           {localSection}
           <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.tree}>
             {nearbySection}
@@ -673,6 +688,12 @@ export const ServerBrowser: React.FC<Props> = (props) => {
           </ScrollView>
         </KeyboardAvoidingView>
         {createModal}
+        <AccountModal
+          visible={showAccount}
+          tier={isPro ? 'pro' : 'free'}
+          onClose={() => setShowAccount(false)}
+          onDeleteAccount={props.onDeleteAccount}
+        />
       </SafeAreaView>
     </Modal>
   );
@@ -687,26 +708,27 @@ const styles = StyleSheet.create({
   sectionTitle: { color: colors.textMuted, fontSize: 12, fontWeight: '700', letterSpacing: 0.5, marginBottom: space.xs, ...tabular },
   region: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: space.sm, minHeight: 40, borderBottomWidth: hairline, borderBottomColor: colors.borderSubtle },
   regionText: { color: colors.accentText, fontSize: 14, fontWeight: '700', flexShrink: 1 },
-  branch: { marginLeft: 5, paddingLeft: 7, borderLeftWidth: 1, borderLeftColor: colors.borderSubtle },
-  node: { flexDirection: 'row', alignItems: 'center', gap: space.sm, minHeight: 40, borderRadius: radius.sm },
+  upgrade: { paddingHorizontal: space.lg, paddingBottom: space.md },
+  branch: { marginLeft: 6, paddingLeft: 6, borderLeftWidth: 1, borderLeftColor: colors.rail },
+  node: { flexDirection: 'row', alignItems: 'center', gap: space.sm, minHeight: 44, borderRadius: radius.sm },
+  folderRow: { backgroundColor: colors.folderSurface, borderWidth: 1, borderColor: colors.rail, borderLeftWidth: 3, borderLeftColor: colors.folder, paddingLeft: space.sm, paddingRight: space.xs, marginTop: space.xs },
+  voiceRow: { paddingLeft: space.sm, borderRadius: 0, borderBottomWidth: 1, borderBottomColor: colors.borderSubtle },
   nodeJoined: { backgroundColor: colors.successSoft },
-  nodeMain: { flex: 1, minWidth: 0, minHeight: 40, justifyContent: 'center', paddingVertical: space.xs },
+  nodeMain: { flex: 1, minWidth: 0, minHeight: 44, justifyContent: 'center', paddingVertical: space.xs },
   nodeLine: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start', gap: space.xs },
-  caret: { color: colors.textMuted, fontSize: 13, width: 12 },
   serverName: { color: colors.text, fontSize: 15, fontWeight: '700', flexShrink: 1 },
-  categoryName: { color: colors.textSecondary, fontSize: 14, fontWeight: '700', flexShrink: 1 },
-  folderName: { color: colors.textSecondary, fontSize: 14, fontWeight: '600', flexShrink: 1 },
-  hash: { color: colors.textDim, fontSize: 15, fontWeight: '700', width: 12 },
-  channelName: { color: colors.textSecondary, fontSize: 14, fontWeight: '600', flexShrink: 1 },
+  categoryName: { color: colors.folderText, fontSize: 13, fontWeight: '700', letterSpacing: 0.6, textTransform: 'uppercase', flexShrink: 1 },
+  folderName: { color: colors.folderText, fontSize: 12, fontWeight: '700', letterSpacing: 0.4, textTransform: 'uppercase', flexShrink: 1 },
+  channelName: { color: colors.text, fontSize: 14, fontWeight: '600', flexShrink: 1 },
   lock: { fontSize: 11 },
   detail: { color: colors.textDim, fontSize: 11, ...tabular },
-  people: { color: colors.successText, fontSize: 12, marginLeft: 18, marginTop: 2 },
-  count: { color: colors.textMuted, fontSize: 11, ...tabular },
-  star: { minWidth: 32, minHeight: 40, alignItems: 'center', justifyContent: 'center' },
+  people: { color: colors.successText, fontSize: 12, marginLeft: 26, marginTop: 2 },
+  countBadge: { color: colors.textSecondary, fontSize: 11, fontWeight: '600', backgroundColor: colors.surface2, borderRadius: radius.sm, paddingHorizontal: space.xs, paddingVertical: 2, overflow: 'hidden', ...tabular },
+  star: { minWidth: 32, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
   joinedText: { color: colors.successText },
   joinedTag: { color: colors.successText, fontSize: 10, fontWeight: '800' },
   focusedTag: { color: colors.accentText },
-  pill: { height: 28, justifyContent: 'center', paddingHorizontal: space.sm, borderRadius: radius.pill, borderWidth: hairline, borderColor: colors.borderStrong, backgroundColor: colors.surface2 },
+  pill: { height: 30, justifyContent: 'center', paddingHorizontal: space.sm, borderRadius: radius.pill, borderWidth: hairline, borderColor: colors.borderStrong, backgroundColor: colors.surface2 },
   pillText: { color: colors.textSecondary, fontSize: 11, fontWeight: '600' },
   leavePill: { borderColor: colors.dangerBorder, backgroundColor: colors.dangerSoft },
   leaveText: { color: colors.dangerText, fontSize: 11, fontWeight: '700' },

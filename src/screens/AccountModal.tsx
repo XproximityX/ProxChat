@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Modal, Platform, SafeAreaView, ScrollView, StatusBar, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Alert, Modal, Platform, SafeAreaView, ScrollView, StatusBar, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { StoredAccount, getDevice, readAccount } from '../services/account';
 import { isLifetime, leaseMaxDevices, leaseTier, perpetualOf, verifyLease } from '../services/lease';
 import { purchaseMonthly } from '../services/storePurchase';
@@ -9,6 +9,8 @@ interface Props {
   visible: boolean;
   tier: 'free' | 'pro';
   onClose: () => void;
+  /** Resolves with what went wrong, or '' once the account is gone. */
+  onDeleteAccount: () => Promise<string>;
 }
 
 const STORE_NAME = Platform.OS === 'ios' ? 'App Store' : 'Google Play';
@@ -20,7 +22,9 @@ const Row: React.FC<{ label: string; value: string; first?: boolean }> = ({ labe
   </View>
 );
 
-export const AccountModal: React.FC<Props> = ({ visible, tier, onClose }) => {
+export const AccountModal: React.FC<Props> = ({ visible, tier, onClose, onDeleteAccount }) => {
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
   const [account, setAccount] = useState<StoredAccount | null>(null);
   const [deviceId, setDeviceId] = useState('');
   const [showUpgrade, setShowUpgrade] = useState(false);
@@ -35,6 +39,7 @@ export const AccountModal: React.FC<Props> = ({ visible, tier, onClose }) => {
     if (!visible) return;
     setMessage('');
     setShowUpgrade(false);
+    setDeleteError('');
   }, [visible]);
 
   // Separate, so that a tier change does not wipe the message that announces it.
@@ -50,6 +55,38 @@ export const AccountModal: React.FC<Props> = ({ visible, tier, onClose }) => {
   const slot = trusted ? trusted.allowedDeviceIds.indexOf(deviceId) + 1 : 0;
   const maxDevices = account ? leaseMaxDevices(account) : 1;
   const subscribe = async () => setMessage((await purchaseMonthly()).message);
+
+  const runDelete = async () => {
+    setDeleting(true);
+    setDeleteError('');
+    try {
+      setDeleteError(await onDeleteAccount());
+    } catch {
+      setDeleteError('Something went wrong. Try again.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  /** Two steps: what is lost, then a last confirmation. */
+  const confirmDelete = () => {
+    const id = lease?.accountId ?? 'this account';
+    Alert.alert(
+      'Delete Account?',
+      `This permanently erases ${id}, your server, your friends and party, your plan and cloud access, and the account data saved on this phone. It cannot be undone.\n\nA ${STORE_NAME} subscription is not cancelled by this: cancel it in the ${STORE_NAME}.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Continue',
+          style: 'destructive',
+          onPress: () => Alert.alert('Are you sure?', `${id} and its Recovery Key will stop working for good.`, [
+            { text: 'Keep Account', style: 'cancel' },
+            { text: 'Delete Forever', style: 'destructive', onPress: () => { runDelete(); } },
+          ]),
+        },
+      ],
+    );
+  };
 
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
@@ -98,6 +135,15 @@ export const AccountModal: React.FC<Props> = ({ visible, tier, onClose }) => {
           )}
 
           {message !== '' && <Text style={styles.notice}>{message}</Text>}
+
+          <View style={styles.security}>
+            <Text style={styles.sectionTitle}>SECURITY</Text>
+            <TouchableOpacity disabled={deleting} onPress={confirmDelete} accessibilityRole="button" style={styles.danger}>
+              {deleting ? <ActivityIndicator color={colors.dangerText} /> : <Text style={styles.dangerText}>Delete Account</Text>}
+            </TouchableOpacity>
+            <Text style={styles.hint}>Permanently erases your Account ID, your server and your cloud access.</Text>
+            {deleteError !== '' && <Text style={styles.notice}>{deleteError}</Text>}
+          </View>
         </ScrollView>
       </SafeAreaView>
     </Modal>
@@ -118,6 +164,11 @@ const styles = StyleSheet.create({
   notice: { color: colors.warnText, fontSize: 13 },
   upgrade: { paddingVertical: space.lg, gap: space.md },
   upgradeTitle: { color: colors.text, fontSize: 15, fontWeight: '700' },
+  security: { gap: space.sm, marginTop: space.lg },
+  sectionTitle: { color: colors.textMuted, fontSize: 12, fontWeight: '700', letterSpacing: 0.5 },
+  danger: { height: size.input, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: colors.danger, backgroundColor: colors.dangerSoft },
+  dangerText: { color: colors.dangerText, fontSize: 15, fontWeight: '700' },
+  hint: { color: colors.textDim, fontSize: 12 },
   primary: { height: size.input, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.accentFill },
   primaryText: { color: colors.text, fontSize: 15, fontWeight: '700' },
 });
