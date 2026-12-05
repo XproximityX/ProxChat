@@ -211,7 +211,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     // ───────────────────────────── State ─────────────────────────────
     data class PeerInfo(
         val name: String, val role: String, var gwHops: Int, var reportedParent: String,
-        var rssi: Int, var bleAddr: String?, var lastSeen: Long, var channel: String = ""
+        var rssi: Int, var bleAddr: String?, var lastSeen: Long, var channel: String = "",
+        /** Radio hops from this phone, from the TTL the last packet arrived with (1 = direct neighbour). */
+        var hops: Int = 1
     )
 
     /** One direction-agnostic BLE pipe to a remote device, with its own serialized send queue. */
@@ -251,6 +253,10 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     @Volatile private var pinTags: Map<String, Int> = emptyMap()
 
     // Owned by bleHandler thread:
+    /** For the relay screen (getMeshStats): packets passed on since the node started, and the latest talker. */
+    private var relayedCount = 0
+    private var lastRelaySender = ""
+    private var lastRelayVia = "ble"
     private var myGwHops = 255; private var myBestParent = ""
     private var btAdapter: BluetoothAdapter? = null
     private var gattServer: BluetoothGattServer? = null
@@ -519,7 +525,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             val rssi = addrRssi[bid] ?: existing?.rssi ?: -65
             peers[sender] = PeerInfo(sender, role, gwHops,
                 if (type == 0x01.toByte()) repParent else (existing?.reportedParent ?: ""),
-                rssi, bid, System.currentTimeMillis(), ch)
+                rssi, bid, System.currentTimeMillis(), ch, (MAX_TTL - ttl + 1).coerceIn(1, MAX_TTL.toInt()))
             // The same user after a GW<->P2P switch replaces the old entry instead of counting twice.
             val alias = when {
                 sender.startsWith("GW:") -> "P2P:" + sender.substring(3)
@@ -535,9 +541,11 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         // its own room connects is still carried (make-before-break).
         val onWanAlready = (flags and (FLAG_WAN or FLAG_NO_WAN)) != 0 ||
             ((flags and FLAG_GW) != 0 && (flags and FLAG_FLOOD) == 0)
-        if (isVoice(type) && !self && !onWanAlready && tapMesh.contains(ch.lowercase()) && tag == pinTagOf(ch)) {
-            tap("mesh", ch, sender, data)
-        }
+        val uplink = isVoice(type) && !self && !onWanAlready && tapMesh.contains(ch.lowercase()) && tag == pinTagOf(ch)
+        if (uplink) tap("mesh", ch, sender, data)
+        // Counted once per packet. Hellos are housekeeping; with only one neighbour there is nobody to pass it to.
+        if (uplink) countRelay(sender, "up")
+        else if (type != 0x01.toByte() && ttl > 1 && peers.size > 1) countRelay(sender, "ble")
         if (isVoice(type) && !self && data.size > hdr && !(fromWan && wanMuted)) {
             if (shouldPlay(sender, ch, tag)) {
                 val pcm = decodeFramedAdpcm(data, hdr, data.size - hdr)
@@ -553,6 +561,10 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             emit("MeshControlMessage", m)
         }
         if (ttl > 1) { val rel = data.copyOf(); rel[1] = (ttl - 1).toByte(); floodPacket(rel, srcAddr) }
+    }
+
+    private fun countRelay(sender: String, via: String) {
+        relayedCount++; lastRelaySender = sender; lastRelayVia = via
     }
 
     private fun sendHelloNow() {
@@ -616,7 +628,10 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 emitRxSpeaker(sender, channel, decodeFramedAdpcm(p, hdr, p.size - hdr))
             }
         }
-        if (flood) floodPacket(buildPacket(TYPE_VOICE, MAX_TTL, pid, false, sender, channel, p.copyOfRange(hdr, p.size), FLAG_WAN, tag))
+        if (flood) {
+            if (readyLinks > 0) countRelay(sender, "wan")
+            floodPacket(buildPacket(TYPE_VOICE, MAX_TTL, pid, false, sender, channel, p.copyOfRange(hdr, p.size), FLAG_WAN, tag))
+        }
     }
 
     // ───────────────────────────── Per-link write queue (bleHandler) ─────────────────────────────
@@ -1460,6 +1475,29 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 injectOne(raw.copyOfRange(o + 1, o + 1 + n), channel, play, flood)
                 o += 1 + n
             }
+        }
+    }
+
+    /** Snapshot for the relay screen: relay counter and every live peer with hops, RSSI and packet age. */
+    @ReactMethod
+    fun getMeshStats(p: Promise) {
+        bleHandler.post {
+            val now = System.currentTimeMillis()
+            val arr = Arguments.createArray()
+            for ((id, info) in peers) {
+                if (now - info.lastSeen >= PEER_TTL_MS) continue
+                val m = Arguments.createMap()
+                m.putString("id", id); m.putString("name", info.name); m.putString("role", info.role)
+                m.putString("channel", info.channel); m.putInt("hops", info.hops)
+                // RSSI is only known for devices our scanner has seen, and belongs to the last-hop radio link.
+                info.bleAddr?.let { addrRssi[it] }?.let { m.putInt("rssi", it) }
+                m.putDouble("ageMs", (now - info.lastSeen).toDouble())
+                arr.pushMap(m)
+            }
+            val out = Arguments.createMap()
+            out.putInt("relayed", relayedCount); out.putString("lastSender", lastRelaySender)
+            out.putString("lastVia", lastRelayVia); out.putArray("peers", arr)
+            p.resolve(out)
         }
     }
 

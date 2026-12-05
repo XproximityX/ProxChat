@@ -171,7 +171,14 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     /// (its peripheral + its central). Used only to skip duplicate BLE voice to MC-connected peers.
     var directBleIds: Set<UUID> = []
     var channel: String = ""
+    /// Radio hops from this phone, from the TTL the last packet arrived with (1 = direct neighbour).
+    var hops: Int = 1
   }
+
+  /// For the relay screen (getMeshStats), bleQueue: packets passed on, and the latest talker.
+  private var relayedCount = 0
+  private var lastRelaySender = ""
+  private var lastRelayVia = "ble"
 
   private var central: CBCentralManager?
   private var peripheralMgr: CBPeripheralManager?
@@ -556,6 +563,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       }
     }
     if flood {
+      if !peers.isEmpty { countRelay(sender, "wan") }
       floodPacket(buildPacket(type: typeVoice, ttl: maxTTL, pid: pid, isGw: false, sender: sender, ch: channel, body: body,
                               extraFlags: flagWan, pinTag: tag))
     }
@@ -1114,6 +1122,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
         info.directBleIds.insert(sid)
       }
       info.channel = ch
+      info.hops = max(1, Int(maxTTL) - Int(ttl) + 1)
       peers[sender] = info
       // The same user after a GW<->P2P switch replaces the old entry instead of counting twice.
       var replaced = false
@@ -1126,9 +1135,11 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     // without the PIN can talk into a PIN room through us. A GW: talker riding a proxy (flagFlood) while its own room
     // connects is still carried (make-before-break).
     let onWanAlready = (flags & (flagWan | flagNoWan)) != 0 || ((flags & 1) != 0 && (flags & flagFlood) == 0)
-    if isVoiceType(type) && !fromSelf && !onWanAlready && tapMesh.contains(ch.lowercased()) && tag == pinTagOf(ch) {
-      tap("mesh", ch, sender, Data(bytes))
-    }
+    let uplink = isVoiceType(type) && !fromSelf && !onWanAlready && tapMesh.contains(ch.lowercased()) && tag == pinTagOf(ch)
+    if uplink { tap("mesh", ch, sender, Data(bytes)) }
+    // Counted once per packet. Hellos are housekeeping; with only one neighbour there is nobody to pass it to.
+    if uplink { countRelay(sender, "up") }
+    else if type != 0x01 && ttl > 1 && peers.count > 1 { countRelay(sender, "ble") }
     if isVoiceType(type) && !fromSelf && bytes.count > hdr && !(fromWan && wanMuted) {
       if shouldPlay(sender, ch, tag) {
         let pcm = decodeFramedAdpcm(Data(bytes[hdr..<bytes.count]))
@@ -1143,6 +1154,10 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       DispatchQueue.main.async { self.sendEvent(withName: "MeshControlMessage", body: ["sender": sender, "json": json]) }
     }
     if ttl > 1 { var rel = Data(bytes); rel.replaceSubrange(1..<2, with: [ttl - 1]); floodPacket(rel, exclude: source) }
+  }
+
+  private func countRelay(_ sender: String, _ via: String) {
+    relayedCount += 1; lastRelaySender = sender; lastRelayVia = via
   }
 
   private func sendHelloNow() {
@@ -1532,6 +1547,24 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
         self.injectOne(Array(bytes[(o + 1)..<(o + 1 + n)]), channel: channel, play: play, flood: flood)
         o += 1 + n
       }
+    }
+  }
+
+  /// Snapshot for the relay screen: relay counter and every live peer with hops, RSSI and packet age.
+  @objc func getMeshStats(_ resolver: @escaping RCTPromiseResolveBlock, reject rejecter: @escaping RCTPromiseRejectBlock) {
+    bleQueue.async {
+      let now = Date().timeIntervalSince1970
+      var list: [[String: Any]] = []
+      for (id, info) in self.peers where (now - info.ts) < 12.0 {
+        var m: [String: Any] = ["id": id, "name": info.name, "role": info.role, "channel": info.channel,
+                                "hops": info.hops, "ageMs": (now - info.ts) * 1000]
+        // RSSI is only known for devices our scanner has seen, and belongs to the last-hop radio link.
+        if let bid = info.bleId, let rssi = self.peripheralRssi[bid] { m["rssi"] = rssi }
+        list.append(m)
+      }
+      let out: [String: Any] = ["relayed": self.relayedCount, "lastSender": self.lastRelaySender,
+                                "lastVia": self.lastRelayVia, "peers": list]
+      resolver(out)
     }
   }
 

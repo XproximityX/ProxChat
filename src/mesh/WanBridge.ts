@@ -34,6 +34,7 @@ const AUTH_RETRY_MS = 5000;
 const MAX_PROXIES = 3;
 const MAX_VOICE_PAYLOAD = 1200;
 const PROXY_PREFIX = 'proxy-';
+const CARRIER_RANK: Record<Tier, number> = { relay: 0, free: 1, pro: 2 };
 /** The revocation list and our receipts are repeated this seldom. */
 const GOSSIP_MS = 30000;
 /** WAN is back but our own room is not connected yet: stay on the proxy and ask for the connection again this often. */
@@ -261,7 +262,7 @@ export class WanBridge {
     for (const name of bridged) this.sendWant(now, name, this.deps.getRoom(name));
     for (const p of this.proxies.values()) this.sendWant(now, `${PROXY_PREFIX}${p.t2}`, p.room);
 
-    // A relay never touches WAN; a free account stops when its daily minutes are gone.
+    // A relay never plays or talks on WAN (it only carries others); a free account stops when its minutes are gone.
     const muteWan = c.tier === 'relay' || (c.tier === 'free' && !c.wanLeft);
     this.pushNative(
       c.micChannels.some((name) => this.wantersOf(name).length > 0 && isLive(this.deps.getRoom(name))),
@@ -427,7 +428,7 @@ export class WanBridge {
       tier: c.tier,
       // While a proxy still carries us we do not offer to carry others, and a carrier (also an older build, which
       // drops a proxy whose user reports WAN) keeps carrying us until our own room is connected.
-      wan: c.reachable && c.tier !== 'relay' && need !== 'keep',
+      wan: c.reachable && need !== 'keep',
       needsWanProxy: need !== 'none',
       activeChannel: c.activeChannel,
       ...(this.deps.revocations ? { rv: this.deps.revocations.version() } : {}),
@@ -587,8 +588,9 @@ export class WanBridge {
       return;
     }
     const candidates = Array.from(this.statuses.values())
-      .filter((s) => s.wan && s.tier !== 'relay' && now >= (this.avoid.get(norm(s.name)) ?? 0))
-      .sort((a, b) => (a.tier === b.tier ? (a.name < b.name ? -1 : 1) : a.tier === 'free' ? -1 : 1));
+      .filter((s) => s.wan && now >= (this.avoid.get(norm(s.name)) ?? 0))
+      // A dedicated relay first, then free phones, then other pro users.
+      .sort((a, b) => (a.tier === b.tier ? (a.name < b.name ? -1 : 1) : CARRIER_RANK[a.tier] - CARRIER_RANK[b.tier]));
     if (candidates.length === 0) return;
     const id = Math.random().toString(36).slice(2, 10);
     this.request = { id, carrier: candidates[0].name, channel: c.activeChannel, on: false, sentAt: 0, tries: 0, heardAt: now };
@@ -646,7 +648,7 @@ export class WanBridge {
   private async serve(msg: ControlMessage, sender: string) {
     const c = this.cfg;
     const channel = String(msg.channelName ?? '');
-    if (c.tier === 'relay' || !c.reachable || !c.meshOn || !channel || typeof msg.t2AuthToken !== 'string') return;
+    if (!c.tier || !c.reachable || !c.meshOn || !channel || typeof msg.t2AuthToken !== 'string') return;
     if (isLocalChannel(channel)) return; // BLE only
     const key = norm(bare(sender));
     const cur = this.proxies.get(key);

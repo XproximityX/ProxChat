@@ -35,6 +35,8 @@ RCT_EXTERN_METHOD(injectWanVoice:(NSString *)data
                   channel:(NSString *)channel
                   play:(BOOL)play
                   flood:(BOOL)flood)
+RCT_EXTERN_METHOD(getMeshStats:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject)
 RCT_EXTERN_METHOD(startLoopbackTest:(BOOL)enable
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)

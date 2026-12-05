@@ -6,6 +6,7 @@ import { ChannelInfo, JoinResult, useMultiChannelLiveKit } from '../hooks/useMul
 import { VadControls } from '../components/VadControls';
 import { ChannelCard } from '../components/ChannelCard';
 import { LoginScreen } from './LoginScreen';
+import { RelayNodeScreen } from './RelayNodeScreen';
 import { VoiceLogo } from '../components/VoiceLogo';
 import { useMeshRelay } from '../mesh/useMeshRelay';
 import { meshTarget } from '../audio/meshTarget';
@@ -370,7 +371,6 @@ export const HomeScreen: React.FC = () => {
   const gwAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'gateway' && meshState.peers.length > 0;
   const p2pAutoActive = meshState.manualOverride === 'auto' && meshState.activeMode === 'offline_p2p' && meshState.peers.length > 0;
   const heartbeatScale = useHeartbeat(gwAutoActive || p2pAutoActive);
-  const relayScale = useHeartbeat(session?.authToken === 'relay-only');
   const actionsRef = useRef({
     toggleAllBroadcasting: () => {},
     toggleAllListening: () => {},
@@ -557,9 +557,26 @@ export const HomeScreen: React.FC = () => {
             meshStoppedRef.current = false;
             setAutoMode();
           }
+          // A relay is nothing without the mesh, so a mesh switched off by hand comes back on.
+          if (next.authToken === 'relay-only') setAutoMode();
           setNotice('');
           setSession(next);
         }}
+      />
+    );
+  }
+
+  // A relay has no radio HUD: no channels, browser or PTT, only the node and its mesh.
+  if (session.authToken === 'relay-only') {
+    return (
+      <RelayNodeScreen
+        label={session.username}
+        deviceTag={session.deviceTag}
+        peers={meshState.peers}
+        meshOn={meshState.manualOverride !== 'off'}
+        online={meshState.isServerReachable}
+        carrying={carrying}
+        onExit={() => setSession(null)}
       />
     );
   }
@@ -581,7 +598,7 @@ export const HomeScreen: React.FC = () => {
     );
   }
   // Alpha and Bravo are always offered, also offline. Pro channels heard over BLE are offered to free accounts
-  // too; pro accounts also see the whole server list. A relay only gets Alpha and Bravo.
+  // too; pro accounts also see the whole server list.
   const listedRooms = isPro
     ? serverRooms.filter((r) => !isLocalChannel(r.name) && !clearedRooms.includes(r.name.toLowerCase()))
     : [];
@@ -730,12 +747,6 @@ export const HomeScreen: React.FC = () => {
     setSession(null);
   };
 
-  const handleCloseRelay = async () => {
-    for (const ch of channels) await leaveChannel(ch.name);
-    setServerRooms([]);
-    setSession(null);
-  };
-
   /** Resolves with what went wrong, or '' once the account and everything about it on this phone is gone. */
   const deleteAccount = async (): Promise<string> => {
     if (!session || LOCAL_TOKENS.includes(session.authToken)) return 'Connect to the internet to delete your account.';
@@ -779,7 +790,6 @@ export const HomeScreen: React.FC = () => {
     }
   };
 
-  const isRelayOnly = session?.authToken === 'relay-only';
   const meshOff = meshState.manualOverride === 'off';
   const gwTone = meshTone(meshOff, meshState.manualOverride === 'gateway' || gwAutoActive);
   const p2pTone = meshTone(meshOff, meshState.manualOverride === 'offline_p2p' || p2pAutoActive);
@@ -810,7 +820,6 @@ export const HomeScreen: React.FC = () => {
       >
         <View style={styles.header}>
           <TouchableOpacity
-            disabled={isRelayOnly}
             onPress={() => setShowAccount(true)}
             accessibilityLabel="Open Account"
             style={styles.brand}
@@ -819,7 +828,7 @@ export const HomeScreen: React.FC = () => {
             <View style={styles.brandText}>
               <Text numberOfLines={1} style={styles.title}>ProxChat</Text>
               <Text numberOfLines={1} style={styles.handle}>
-                @{session.username}{isRelayOnly ? '' : isPro ? (lifetime ? ' • LIFETIME ›' : ' • PRO ›') : ' • FREE ›'}
+                @{session.username}{isPro ? (lifetime ? ' • LIFETIME ›' : ' • PRO ›') : ' • FREE ›'}
               </Text>
             </View>
           </TouchableOpacity>
@@ -837,17 +846,12 @@ export const HomeScreen: React.FC = () => {
                 <Text style={[styles.statusPillText, { color: p2pTone.fg }]}>P2P</Text>
               </TouchableOpacity>
             </Animated.View>
-            <TouchableOpacity onPress={isRelayOnly ? handleCloseRelay : handleLogout} style={[styles.statusPill, styles.exitPill]}>
-              <Text style={[styles.statusPillText, { color: colors.dangerText }]}>{isRelayOnly ? 'Close Relay' : 'Exit'}</Text>
+            <TouchableOpacity onPress={handleLogout} style={[styles.statusPill, styles.exitPill]}>
+              <Text style={[styles.statusPillText, { color: colors.dangerText }]}>Exit</Text>
             </TouchableOpacity>
           </View>
         </View>
 
-        {isRelayOnly && (
-          <Animated.View style={[styles.banner, styles.relayBadge, { transform: [{ scale: relayScale }] }]}>
-            <Text style={[styles.bannerText, { color: colors.warnText }]}>RELAY ONLY MODE — {session.username}</Text>
-          </Animated.View>
-        )}
         {tier === 'free' && (
           <UpgradeBanner onPress={() => setShowAccount(true)} />
         )}
@@ -907,17 +911,15 @@ export const HomeScreen: React.FC = () => {
             <Text numberOfLines={1} style={styles.serversText}>Servers</Text>
           </TouchableOpacity>
           <View style={[styles.deckSide, styles.deckSideEnd]}>
-            {!isRelayOnly && (
-              <TouchableOpacity
-                onPress={() => setShowSocial(true)}
-                accessibilityRole="button"
-                accessibilityLabel={hasPendingInvites ? 'Open Friends and Party, invites pending' : 'Open Friends and Party'}
-                style={[styles.control, styles.iconControl]}
-              >
-                <PeopleIcon color={colors.text} />
-                {hasPendingInvites && <View style={styles.badgeDot} />}
-              </TouchableOpacity>
-            )}
+            <TouchableOpacity
+              onPress={() => setShowSocial(true)}
+              accessibilityRole="button"
+              accessibilityLabel={hasPendingInvites ? 'Open Friends and Party, invites pending' : 'Open Friends and Party'}
+              style={[styles.control, styles.iconControl]}
+            >
+              <PeopleIcon color={colors.text} />
+              {hasPendingInvites && <View style={styles.badgeDot} />}
+            </TouchableOpacity>
           </View>
         </View>
 
@@ -1092,7 +1094,7 @@ export const HomeScreen: React.FC = () => {
     />
 
     <SocialModal
-      visible={showSocial && !isRelayOnly}
+      visible={showSocial}
       social={social}
       activeChannel={invitable ? { name: invitable, title: channelTitle(invitable) } : null}
       onClose={() => setShowSocial(false)}
@@ -1106,7 +1108,7 @@ export const HomeScreen: React.FC = () => {
     />
 
     <AccountModal
-      visible={showAccount && !isRelayOnly}
+      visible={showAccount}
       tier={isPro ? 'pro' : 'free'}
       onClose={() => setShowAccount(false)}
       onDeleteAccount={deleteAccount}
@@ -1127,7 +1129,6 @@ const styles = StyleSheet.create({
   pills: { flexDirection: 'row', alignItems: 'center', gap: space.xs },
   statusPill: { height: size.compact, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: space.xs, paddingHorizontal: space.sm, borderRadius: radius.pill, borderWidth: 1 },
   statusPillText: { fontSize: 11, fontWeight: '700' },
-  relayBadge: { alignSelf: 'center', borderWidth: 1, borderColor: colors.warn, backgroundColor: colors.warnSoft },
   exitPill: { backgroundColor: colors.dangerSoft, borderColor: colors.dangerBorder },
   banner: { borderWidth: hairline, borderRadius: radius.sm, backgroundColor: colors.surface1, paddingHorizontal: space.md, paddingVertical: space.sm, alignItems: 'center' },
   bannerText: { fontSize: 12, fontWeight: '700', ...tabular },
