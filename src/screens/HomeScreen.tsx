@@ -26,7 +26,7 @@ import { useWanBridge } from '../mesh/useWanBridge';
 import { useWanQuota } from '../hooks/useWanQuota';
 import { useServerMemory } from '../hooks/useServerMemory';
 import { BrowserJoinResult, ServerBrowser } from '../components/ServerBrowser';
-import { SubCategory, VoiceServer, parseServers, parseSubCategories, roomLabel, serverNameOf } from '../services/servers';
+import { VoiceServer, parseServers, roomLabel, serverNameOf } from '../services/servers';
 import { LOCAL_TOKENS, LOCAL_CHANNELS, MAX_FREE_PER_CHANNEL, Session, isLocalChannel, utcDay } from '../types/session';
 
 const LOGOUT_NOTICES: Record<string, string> = {
@@ -47,7 +47,6 @@ interface ServerRoom {
 /** Server participant lists older than this no longer count (WAN lost): mesh and LiveKit take over. */
 const SERVER_ROSTER_TTL_MS = 10000;
 const SERVER_TREE_CACHE_KEY = 'voice_cached_server_tree_v1';
-const SUBCATEGORY_CACHE_KEY = 'voice_cached_subcategories_v1';
 /** Per account: another one signing in on this phone must not see them. */
 const myServersCacheKey = (user: string) => `voice_cached_my_servers_v1:${user.toLowerCase()}`;
 
@@ -63,7 +62,6 @@ export const HomeScreen: React.FC = () => {
   const [serverRooms, setServerRooms] = useState<ServerRoom[]>([]);
   const isFetchingRef = useRef(false);
   const [serverTree, setServerTree] = useState<VoiceServer[]>([]);
-  const [subCategories, setSubCategories] = useState<SubCategory[]>([]);
   const [ownedServers, setOwnedServers] = useState<string[]>([]);
   /** This account's servers with all their sub-channels, also unlisted and long-empty ones. */
   const [myServers, setMyServers] = useState<VoiceServer[]>([]);
@@ -378,7 +376,6 @@ export const HomeScreen: React.FC = () => {
       setShowAccount(false);
       setServerRooms([]);
       setServerTree([]);
-      setSubCategories([]);
       setOwnedServers([]);
       setMyServers([]);
       setSession(null);
@@ -426,12 +423,6 @@ export const HomeScreen: React.FC = () => {
           setServerTree((prev) => (JSON.stringify(prev) === json ? prev : tree));
           AsyncStorage.setItem(SERVER_TREE_CACHE_KEY, json).catch(() => {});
         }
-        if (Array.isArray(data.subCategories)) {
-          const folders = parseSubCategories(data.subCategories);
-          const json = JSON.stringify(folders);
-          setSubCategories((prev) => (JSON.stringify(prev) === json ? prev : folders));
-          AsyncStorage.setItem(SUBCATEGORY_CACHE_KEY, json).catch(() => {});
-        }
         if (Array.isArray(data.myServers)) {
           const mine = parseServers(data.myServers);
           setMyServers((prev) => (JSON.stringify(prev) === JSON.stringify(mine) ? prev : mine));
@@ -477,11 +468,6 @@ export const HomeScreen: React.FC = () => {
       if (!raw) return;
       const cached = parseServers(JSON.parse(raw)).map((s) => ({ ...s, subChannels: s.subChannels.map((c) => ({ ...c, activeCount: 0 })) }));
       setMyServers((prev) => (prev.length > 0 ? prev : cached));
-    }).catch(() => {});
-    AsyncStorage.getItem(SUBCATEGORY_CACHE_KEY).then((raw) => {
-      if (!raw) return;
-      const cached = parseSubCategories(JSON.parse(raw));
-      setSubCategories((prev) => (prev.length > 0 ? prev : cached));
     }).catch(() => {});
     AsyncStorage.getItem(SERVER_TREE_CACHE_KEY).then((raw) => {
       if (!raw) return;
@@ -639,7 +625,6 @@ export const HomeScreen: React.FC = () => {
     await updateAccount((a) => ({ ...a, locked: true }));
     setServerRooms([]);
     setServerTree([]);
-    setSubCategories([]);
     setOwnedServers([]);
     setMyServers([]);
     setSession(null);
@@ -1073,7 +1058,6 @@ export const HomeScreen: React.FC = () => {
       onTogglePin={memory.togglePin}
       onPinUnlocked={memory.setPin}
       onRefresh={refreshNow}
-      subCategories={subCategories}
     />
 
     <AccountModal

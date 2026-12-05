@@ -1,5 +1,5 @@
 /**
- * The region -> server -> sub-channel tree, and what this phone remembers about it: joined channels (72 h, or pinned) and
+ * The region -> category -> server -> sub-category -> voice channel tree, and what this phone remembers about it: joined channels (72 h, or pinned) and
  * the PIN of each server it has unlocked.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -13,14 +13,14 @@ export type Region = (typeof REGIONS)[number];
 export const CATEGORIES = ['Public', 'Industry & Trades', 'Outdoor & Marine', 'Off-Grid & Lifestyle'] as const;
 export type Category = (typeof CATEGORIES)[number];
 export type Visibility = 'listed' | 'unlisted';
-/** Folders may nest this deep under a category, e.g. Company -> Branch -> Site -> Project. */
-export const MAX_SUBCATEGORY_DEPTH = 4;
-export const MAX_SUBCATEGORY_NAME = 24;
+/** Sub-categories nest this deep inside a server, e.g. Company -> Branch -> Site -> Plant. */
+export const MAX_FOLDER_DEPTH = 4;
+export const MAX_FOLDER_NAME = 24;
+export const MAX_FOLDERS_PER_SERVER = 32;
 
-/** A folder of the tree; `path` ends with its own name. */
-export interface SubCategory {
-  region: Region;
-  category: Category;
+/** A sub-category of one server; `path` runs from the server's root and ends with its own name. */
+export interface Folder {
+  id: string;
   path: string[];
 }
 
@@ -40,6 +40,8 @@ const REQUEST_TIMEOUT_MS = 6000;
 export interface SubChannel {
   id: string;
   name: string;
+  /** The sub-category it sits in; empty at the server's root. */
+  folderPath: string[];
   /** The LiveKit room and mesh channel name. */
   roomKey: string;
   activeCount: number;
@@ -52,11 +54,11 @@ export interface VoiceServer {
   /** One of the permanent Regional Landing Servers. */
   isLandingHub: boolean;
   category: Category;
-  subCategories: string[];
   visibility: Visibility;
   hasPin: boolean;
   /** Including those not listed because they are empty. */
   subChannelCount: number;
+  folders: Folder[];
   subChannels: SubChannel[];
 }
 
@@ -92,6 +94,9 @@ export const roomLabel = (room: string) =>
 
 const sameRoom = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
+const parsePath = (raw: unknown): string[] =>
+  Array.isArray(raw) ? raw.slice(0, MAX_FOLDER_DEPTH).map(String) : [];
+
 /** Timestamps are left out on purpose: they change on every poll and would re-render the screen. */
 export function parseServers(raw: unknown): VoiceServer[] {
   if (!Array.isArray(raw)) return [];
@@ -102,34 +107,28 @@ export function parseServers(raw: unknown): VoiceServer[] {
     region: REGIONS.find((r) => r === s?.region) ?? 'AU/NZ',
     isLandingHub: Boolean(s?.isLandingHub),
     category: CATEGORIES.find((c) => c === s?.category) ?? 'Public',
-    subCategories: Array.isArray(s?.subCategories) ? s.subCategories.slice(0, MAX_SUBCATEGORY_DEPTH).map(String) : [],
     visibility: s?.visibility === 'unlisted' ? 'unlisted' : 'listed',
     hasPin: Boolean(s?.hasPin),
     subChannelCount: Number(s?.subChannelCount ?? s?.subChannels?.length ?? 0),
+    // A tree cached or sent by an older server has no folders.
+    folders: (Array.isArray(s?.folders) ? s.folders : [])
+      .map((f: Partial<Folder>): Folder => ({ id: String(f?.id ?? ''), path: parsePath(f?.path) }))
+      .filter((f: Folder) => f.path.length > 0),
     subChannels: (Array.isArray(s?.subChannels) ? s.subChannels : []).map((c: Partial<SubChannel>): SubChannel => ({
       id: String(c.id ?? ''),
       name: String(c.name ?? ''),
+      folderPath: parsePath(c.folderPath),
       roomKey: String(c.roomKey ?? ''),
       activeCount: Number(c.activeCount ?? 0),
     })),
   }));
 }
 
-export function parseSubCategories(raw: unknown): SubCategory[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.flatMap((f) => {
-    const region = REGIONS.find((r) => r === f?.region);
-    const category = CATEGORIES.find((c) => c === f?.category);
-    const path = Array.isArray(f?.path) ? f.path.map(String) : [];
-    return region && category && path.length > 0 && path.length <= MAX_SUBCATEGORY_DEPTH ? [{ region, category, path }] : [];
-  });
-}
-
-async function request(authToken: string, path: string, body?: object): Promise<{ server?: unknown; subCategory?: unknown }> {
+async function request(authToken: string, path: string, body?: object): Promise<{ server?: unknown }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   let res: Response;
-  let data: { server?: unknown; subCategory?: unknown; error?: string };
+  let data: { server?: unknown; error?: string };
   try {
     res = await fetch(`${API_BASE_URL}${path}`, {
       method: body ? 'POST' : 'GET',
@@ -158,24 +157,19 @@ export const lookupServer = (authToken: string, name: string) =>
 
 export const createServer = (
   authToken: string,
-  input: { name: string; region: Region; category: Category; subCategories: string[]; visibility: Visibility; pin: string },
+  input: { name: string; region: Region; category: Category; visibility: Visibility; pin: string },
 ) => call(authToken, '/servers', {
   ...input,
   region: input.region || 'AU/NZ',
   category: input.category || 'Public',
 });
 
-export const createSubCategory = async (authToken: string, folder: SubCategory) => {
-  const { subCategory } = await request(authToken, '/subcategories', {
-    region: folder.region,
-    category: folder.category,
-    subCategories: folder.path,
-  });
-  if (!subCategory) throw new Error('The server cannot create sub-categories yet.');
-};
+/** A sub-category inside a server, at its root (empty `parentPath`) or under an existing one. */
+export const createFolder = (authToken: string, serverId: string, name: string, parentPath: string[], pin: string) =>
+  call(authToken, `/servers/${encodeURIComponent(serverId)}/folders`, { name, parentPath, pin });
 
-export const createSubChannel = (authToken: string, serverId: string, name: string, pin: string) =>
-  call(authToken, `/servers/${encodeURIComponent(serverId)}/subchannels`, { name, pin });
+export const createSubChannel = (authToken: string, serverId: string, name: string, folderPath: string[], pin: string) =>
+  call(authToken, `/servers/${encodeURIComponent(serverId)}/subchannels`, { name, folderPath, pin });
 
 // ───────────── Local memory ─────────────
 
