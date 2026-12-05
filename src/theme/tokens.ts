@@ -32,11 +32,15 @@ export const colors = {
   dangerText: '#FCA5A5',
 
   /** Category and sub-category rows: cyan, so they never read as a gold (silent) voice channel. */
-  folder: '#0891B2',
-  folderText: '#67E8F9',
-  folderSurface: '#0E0E0E',
+  folder: '#06B6D4',
+  folderText: '#C5E4EA',
   /** Tree guide lines. */
-  rail: '#2A2A2A',
+  rail: '#22262E',
+  /** Voice channel pills in the tree. */
+  voiceSurface: '#0F1115',
+
+  /** Pro and Relay accents. */
+  gold: '#D4AF37',
 
   /** Someone talking on a channel whose audio is muted here. */
   mutedTalk: '#007AFF',

@@ -100,7 +100,14 @@ const Button: React.FC<{ label: string; onPress: () => void; primary?: boolean; 
   </TouchableOpacity>
 );
 
-/** The uniform create pill of the tree. */
+/** The compact create button of a server, category or sub-category row. */
+const Plus: React.FC<{ onPress: () => void; disabled?: boolean; accessibilityLabel: string }> = ({ onPress, disabled, accessibilityLabel }) => (
+  <TouchableOpacity disabled={disabled} onPress={onPress} hitSlop={8} style={[styles.plus, disabled && { opacity: 0.35 }]} accessibilityRole="button" accessibilityLabel={accessibilityLabel}>
+    <Text style={styles.plusText}>+</Text>
+  </TouchableOpacity>
+);
+
+/** A choice in the inline menu that + opens, and the Leave button. */
 const Pill: React.FC<{ label: string; onPress: () => void; disabled?: boolean; accessibilityLabel: string }> = ({ label, onPress, disabled, accessibilityLabel }) => (
   <TouchableOpacity disabled={disabled} onPress={onPress} hitSlop={4} style={[styles.pill, disabled && { opacity: 0.4 }]} accessibilityLabel={accessibilityLabel}>
     <Text style={styles.pillText}>{label}</Text>
@@ -142,7 +149,9 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   /** Recent servers are open unless closed here. */
   const [closedRecent, setClosedRecent] = useState<Record<string, boolean>>({});
   const [newPin, setNewPin] = useState('');
-  /** The open "+ Sub-Category" or "+ Voice Channel" form: in which server row, and under which sub-category. */
+  /** The row whose + choice is open. */
+  const [menu, setMenu] = useState<string | null>(null);
+  /** The open "New Sub-Category" or "New Voice Channel" form: in which server row, and under which sub-category. */
   const [adding, setAdding] = useState<{ kind: 'folder' | 'channel'; at: string; path: string[] } | null>(null);
   const [addName, setAddName] = useState('');
   const [addPin, setAddPin] = useState('');
@@ -161,6 +170,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     setPinFor(null);
     setCreating(false);
     setAdding(null);
+    setMenu(null);
     setMessage('');
   }, [visible]);
 
@@ -283,6 +293,12 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     </>
   );
 
+  /** Right-aligned count of an occupied channel, in the colour of its speaker. */
+  const userCount = (users: number, talking: boolean) =>
+    users > 0 ? (
+      <Text style={[styles.count, { color: talking ? colors.success : colors.warn }]} accessibilityLabel={`${users} online`}>{users}</Text>
+    ) : null;
+
   /** A voice channel line, one tap to join (or focus), with the callsigns of who is inside underneath. */
   const channelRow = (
     { room, label, hasPin, at, count, detail, extra }:
@@ -291,20 +307,21 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     const isJoined = joined.has(lower(room));
     const names = participantsOf(room);
     const online = Math.max(count, names.length);
+    const talking = props.isTalking(room);
     return (
       <View key={at}>
         <View style={[styles.node, styles.voiceRow, isJoined && styles.nodeJoined]}>
           <TouchableOpacity onPress={() => join(room, hasPin, at)} style={styles.nodeMain}>
             <View style={styles.nodeLine}>
-              <SpeakerIcon state={speakerState(props.isTalking(room), online)} />
+              <SpeakerIcon state={speakerState(talking, online)} />
               <Text numberOfLines={1} style={[styles.channelName, isJoined && styles.joinedText]}>{label}</Text>
               {hasPin && <Text style={styles.lock}>🔒</Text>}
               {detail !== undefined && <Text numberOfLines={1} style={styles.detail}>{detail}</Text>}
             </View>
             {names.map((n) => <Text key={n} numberOfLines={1} style={styles.people}>● {n}</Text>)}
           </TouchableOpacity>
-          {!isJoined && online > 0 && <Text style={styles.countBadge}>{online} online</Text>}
           {isJoined && joinedControls(room)}
+          {userCount(online, talking)}
           {extra ?? <View style={styles.star} />}
         </View>
         {pinRow(at)}
@@ -317,7 +334,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
 
   /** The expandable line of a server; its channels go underneath. */
   const serverLine = (name: string, open: boolean, onPress: () => void, detail: string, hasPin: boolean, extra?: React.ReactNode) => (
-    <View style={[styles.node, styles.folderRow]}>
+    <View style={styles.node}>
       <TouchableOpacity onPress={onPress} style={styles.nodeMain} accessibilityState={{ expanded: open }}>
         <View style={styles.nodeLine}>
           <FolderBadge open={open} />
@@ -331,6 +348,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   );
 
   const openAdd = (kind: 'folder' | 'channel', at: string, path: string[]) => {
+    setMenu(null);
     setAdding({ kind, at, path });
     setAddName('');
     setAddPin('');
@@ -364,20 +382,33 @@ export const ServerBrowser: React.FC<Props> = (props) => {
 
   const channelsFull = (s: VoiceServer) => s.subChannelCount >= (s.isLandingHub ? MAX_SUBCHANNELS_PER_HUB : MAX_SUBCHANNELS_PER_SERVER);
 
-  /** The two create buttons of a server (empty path) or of one of its sub-categories. */
-  const addButtons = (s: VoiceServer, at: string, path: string[]) => {
-    const noFolder = path.length >= MAX_FOLDER_DEPTH || s.folders.length >= MAX_FOLDERS_PER_SERVER;
-    const noChannel = channelsFull(s);
-    const where = [s.name, ...path].join(' › ');
-    return (
-      <>
+  const menuKey = (at: string, path: string[]) => `${at}|${path.join('/')}`.toLowerCase();
+  const foldersFull = (s: VoiceServer, path: string[]) => path.length >= MAX_FOLDER_DEPTH || s.folders.length >= MAX_FOLDERS_PER_SERVER;
+
+  /** The + of a server (empty path) or of one of its sub-categories. */
+  const addButton = (s: VoiceServer, at: string, path: string[]) => (
+    <Plus
+      disabled={foldersFull(s, path) && channelsFull(s)}
+      onPress={() => {
+        const key = menuKey(at, path);
+        setAdding(null);
+        setMessage('');
+        setMenu((m) => (m === key ? null : key));
+      }}
+      accessibilityLabel={`Add to ${[s.name, ...path].join(' › ')}`}
+    />
+  );
+
+  /** What that + offers. */
+  const addMenu = (s: VoiceServer, at: string, path: string[]) =>
+    menu === menuKey(at, path) ? (
+      <View style={styles.actions}>
         {path.length < MAX_FOLDER_DEPTH && (
-          <Pill label={path.length === 0 ? '+ Sub-Category' : '+ Sub'} disabled={noFolder} onPress={() => openAdd('folder', at, path)} accessibilityLabel={`New sub-category in ${where}`} />
+          <Pill label="New Sub-Category" disabled={foldersFull(s, path)} onPress={() => openAdd('folder', at, path)} accessibilityLabel={`New sub-category in ${[s.name, ...path].join(' › ')}`} />
         )}
-        <Pill label={path.length === 0 ? '+ Voice Channel' : '+ Voice'} disabled={noChannel} onPress={() => openAdd('channel', at, path)} accessibilityLabel={`New voice channel in ${where}`} />
-      </>
-    );
-  };
+        <Pill label="New Voice Channel" disabled={channelsFull(s)} onPress={() => openAdd('channel', at, path)} accessibilityLabel={`New voice channel in ${[s.name, ...path].join(' › ')}`} />
+      </View>
+    ) : null;
 
   /** What a server (empty path) or sub-category holds: its sub-categories, then its voice channels. */
   const folderContents = (s: VoiceServer, at: string, path: string[]): React.ReactNode => {
@@ -395,7 +426,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
             .reduce((sum, c) => sum + usersIn(c.roomKey, c.activeCount), 0);
           return (
             <View key={key}>
-              <View style={[styles.node, styles.folderRow]}>
+              <View style={styles.node}>
                 <TouchableOpacity onPress={() => setClosedFolders((o) => ({ ...o, [key]: open }))} style={styles.nodeMain} accessibilityState={{ expanded: open }}>
                   <View style={styles.nodeLine}>
                     <FolderBadge open={open} />
@@ -403,9 +434,10 @@ export const ServerBrowser: React.FC<Props> = (props) => {
                     {users > 0 && <Text style={styles.detail}>{users} online</Text>}
                   </View>
                 </TouchableOpacity>
-                {open && addButtons(s, at, child)}
+                {open && addButton(s, at, child)}
               </View>
               <Branch>
+                {open && addMenu(s, at, child)}
                 {adding?.at === at && samePath(adding.path, child) && addForm(s)}
                 {open && folderContents(s, at, child)}
               </Branch>
@@ -431,18 +463,21 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     const active = users > 0 || s.subChannels.some((c) => joined.has(lower(c.roomKey)));
     const open = q.length > 0 || (openServers[s.id] ?? (openByDefault || active));
     return (
-      <View key={key}>
+      <View key={key} style={styles.serverCard}>
         {serverLine(
           title,
           open,
           () => setOpenServers((o) => ({ ...o, [s.id]: !open })),
           [s.isLandingHub ? '' : s.visibility === 'unlisted' ? 'Unlisted' : 'Listed', users > 0 ? `${users} online` : ''].filter(Boolean).join(' · '),
           s.hasPin,
-          s.isLandingHub ? <View style={styles.star} /> : star(s.name, s.hasPin),
+          <>
+            {open && addButton(s, key, [])}
+            {s.isLandingHub ? <View style={styles.star} /> : star(s.name, s.hasPin)}
+          </>,
         )}
         {open && (
           <Branch>
-            <View style={styles.actions}>{addButtons(s, key, [])}</View>
+            {addMenu(s, key, [])}
             {adding?.at === key && adding.path.length === 0 && addForm(s)}
             {folderContents(s, key, [])}
           </Branch>
@@ -487,7 +522,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     const listed = servers.find((s) => lower(serverKeyOf(s)) === key);
     const hasPin = entries.some((e) => e.hasPin);
     return (
-      <View key={key}>
+      <View key={key} style={styles.serverCard}>
         {serverLine(name, open, () => setClosedRecent((o) => ({ ...o, [key]: open })),
           entries.some((e) => e.pinned) ? 'pinned' : ago(entries[0].lastJoinedAt), hasPin)}
         {open && (
@@ -512,14 +547,15 @@ export const ServerBrowser: React.FC<Props> = (props) => {
       <Text style={styles.sectionTitle}>LOCAL CHANNELS (BLUETOOTH MESH ONLY)</Text>
       {props.localRooms.map((r) => {
         const isJoined = joined.has(lower(r.name));
+        const talking = props.isTalking(r.name);
         return (
           <View key={r.name} style={[styles.node, styles.voiceRow, isJoined && styles.nodeJoined]}>
             <TouchableOpacity onPress={() => join(r.name, false, `local:${r.name}`)} style={[styles.nodeMain, styles.nodeLine]}>
-              <SpeakerIcon state={speakerState(props.isTalking(r.name), r.count)} />
+              <SpeakerIcon state={speakerState(talking, r.count)} />
               <Text numberOfLines={1} style={[styles.channelName, isJoined && styles.joinedText]}>{roomLabel(r.name)}</Text>
             </TouchableOpacity>
-            {r.count > 0 && <Text style={styles.countBadge}>{r.count} online</Text>}
             {isJoined && joinedControls(r.name)}
+            {userCount(r.count, talking)}
             <Text style={styles.bleBadge}>BLE</Text>
           </View>
         );
@@ -539,7 +575,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     const open = q.length > 0 || (openRegions[key] ?? true);
     return (
       <View key={key}>
-        <View style={[styles.node, styles.folderRow]}>
+        <View style={styles.node}>
           <TouchableOpacity onPress={() => setOpenRegions((o) => ({ ...o, [key]: !open }))} style={styles.nodeMain} accessibilityState={{ expanded: open }}>
             <View style={styles.nodeLine}>
               <FolderBadge open={open} />
@@ -547,7 +583,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
               {users > 0 && <Text style={styles.detail}>{users} online</Text>}
             </View>
           </TouchableOpacity>
-          <Pill label="+ Server" disabled={atServerLimit} onPress={() => openCreate({ region, category })} accessibilityLabel={`New server in ${region} ${category}`} />
+          <Plus disabled={atServerLimit} onPress={() => openCreate({ region, category })} accessibilityLabel={`New server in ${region} ${category}`} />
         </View>
         {open && <Branch>{listed.map((s) => serverNode(s, 'tree', false, s.isLandingHub ? 'Landing Hub' : s.name))}</Branch>}
       </View>
@@ -577,10 +613,16 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   };
 
   const nearby = props.nearby.filter((n) => !q || lower(n.name).includes(q));
-  const nearbySection = (
+  /** An empty section takes one line, so that the tree below sits higher. */
+  const emptySection = (title: string, text: string) => (
+    <View style={styles.emptyRow}>
+      <Text style={styles.emptyTitle}>{title}</Text>
+      <Text numberOfLines={1} style={[styles.empty, styles.emptyText]}>{text}</Text>
+    </View>
+  );
+  const nearbySection = nearby.length === 0 ? emptySection('NEARBY BLE MESH', 'none detected') : (
     <Section title="NEARBY BLE MESH">
       {nearby.map((n) => channelRow({ room: n.name, label: roomLabel(n.name), hasPin: n.hasPin, at: `near:${n.name}`, count: n.count, detail: 'in BLE range' }))}
-      {nearby.length === 0 && <Text style={styles.empty}>No channels detected nearby.</Text>}
     </Section>
   );
 
@@ -636,13 +678,9 @@ export const ServerBrowser: React.FC<Props> = (props) => {
           <View style={styles.header}>
             <Text style={[styles.heading, { flex: 1 }]}>Servers</Text>
             {isPro && <Button label="+ New Server" disabled={atServerLimit} onPress={() => openCreate()} />}
+            {tier === 'free' && <UpgradeBanner onPress={() => setShowAccount(true)} />}
             <Button label="Close" onPress={props.onClose} />
           </View>
-          {tier === 'free' && (
-            <View style={styles.upgrade}>
-              <UpgradeBanner onPress={() => setShowAccount(true)} />
-            </View>
-          )}
           {localSection}
           <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.tree}>
             {nearbySection}
@@ -663,10 +701,11 @@ export const ServerBrowser: React.FC<Props> = (props) => {
                   <Section title={`MY SERVER (${Math.max(owned, mine.length)}/${MAX_SERVERS_PER_USER})`}>{mine.map((s) => serverNode(s, 'mine', true))}</Section>
                 )}
 
-                <Section title="PINNED & RECENT (72H)">
-                  {Array.from(recent, ([key, entries]) => recentNode(key, entries))}
-                  {recent.size === 0 && <Text style={styles.empty}>Channels you join stay here for 72 hours. Star one to keep it.</Text>}
-                </Section>
+                {recent.size === 0 ? emptySection('PINNED & RECENT (72H)', q ? 'no match' : 'join or star a channel') : (
+                  <Section title="PINNED & RECENT (72H)">
+                    {Array.from(recent, ([key, entries]) => recentNode(key, entries))}
+                  </Section>
+                )}
 
                 <Section title={props.online ? 'GLOBAL REGIONS' : 'GLOBAL REGIONS (OFFLINE COPY)'}>
                   <View style={[styles.formRow, { marginBottom: 6 }]}>
@@ -704,26 +743,32 @@ const styles = StyleSheet.create({
   header: { flexDirection: 'row', alignItems: 'center', gap: space.sm, paddingHorizontal: space.lg, paddingVertical: space.md },
   heading: { color: colors.text, fontSize: 19, fontWeight: '800' },
   quick: { paddingHorizontal: space.lg, paddingBottom: space.sm, borderBottomWidth: hairline, borderBottomColor: colors.borderStrong },
-  tree: { padding: space.lg, gap: space.lg, paddingBottom: 48 },
+  tree: { padding: space.lg, gap: space.md, paddingBottom: 48 },
+  emptyRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: space.sm },
+  emptyTitle: { color: colors.textMuted, fontSize: 12, fontWeight: '700', letterSpacing: 0.5 },
+  emptyText: { flexShrink: 1 },
   sectionTitle: { color: colors.textMuted, fontSize: 12, fontWeight: '700', letterSpacing: 0.5, marginBottom: space.xs, ...tabular },
   region: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: space.sm, minHeight: 40, borderBottomWidth: hairline, borderBottomColor: colors.borderSubtle },
   regionText: { color: colors.accentText, fontSize: 14, fontWeight: '700', flexShrink: 1 },
-  upgrade: { paddingHorizontal: space.lg, paddingBottom: space.md },
-  branch: { marginLeft: 6, paddingLeft: 6, borderLeftWidth: 1, borderLeftColor: colors.rail },
-  node: { flexDirection: 'row', alignItems: 'center', gap: space.sm, minHeight: 44, borderRadius: radius.sm },
-  folderRow: { backgroundColor: colors.folderSurface, borderWidth: 1, borderColor: colors.rail, borderLeftWidth: 3, borderLeftColor: colors.folder, paddingLeft: space.sm, paddingRight: space.xs, marginTop: space.xs },
-  voiceRow: { paddingLeft: space.sm, borderRadius: 0, borderBottomWidth: 1, borderBottomColor: colors.borderSubtle },
+  // 16 px per level: margin, the 1 px guide line (under the parent's chevron) and padding.
+  branch: { marginLeft: 5, paddingLeft: 10, borderLeftWidth: 1, borderLeftColor: colors.rail },
+  /** The only box of the tree: one around each server. */
+  serverCard: { borderWidth: 1, borderColor: colors.borderSubtle, borderRadius: radius.md, paddingHorizontal: space.sm, paddingVertical: space.xs, marginVertical: space.xs },
+  node: { flexDirection: 'row', alignItems: 'center', gap: space.sm, minHeight: 44 },
+  voiceRow: { backgroundColor: colors.voiceSurface, borderRadius: radius.sm, marginVertical: 3, paddingLeft: space.sm },
   nodeJoined: { backgroundColor: colors.successSoft },
   nodeMain: { flex: 1, minWidth: 0, minHeight: 44, justifyContent: 'center', paddingVertical: space.xs },
   nodeLine: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start', gap: space.xs },
   serverName: { color: colors.text, fontSize: 15, fontWeight: '700', flexShrink: 1 },
-  categoryName: { color: colors.folderText, fontSize: 13, fontWeight: '700', letterSpacing: 0.6, textTransform: 'uppercase', flexShrink: 1 },
-  folderName: { color: colors.folderText, fontSize: 12, fontWeight: '700', letterSpacing: 0.4, textTransform: 'uppercase', flexShrink: 1 },
+  categoryName: { color: colors.folderText, fontSize: 14, fontWeight: '600', flexShrink: 1 },
+  folderName: { color: colors.folderText, fontSize: 13, fontWeight: '600', flexShrink: 1 },
   channelName: { color: colors.text, fontSize: 14, fontWeight: '600', flexShrink: 1 },
   lock: { fontSize: 11 },
   detail: { color: colors.textDim, fontSize: 11, ...tabular },
   people: { color: colors.successText, fontSize: 12, marginLeft: 26, marginTop: 2 },
-  countBadge: { color: colors.textSecondary, fontSize: 11, fontWeight: '600', backgroundColor: colors.surface2, borderRadius: radius.sm, paddingHorizontal: space.xs, paddingVertical: 2, overflow: 'hidden', ...tabular },
+  count: { minWidth: 16, textAlign: 'right', fontSize: 13, fontWeight: '800', ...tabular },
+  plus: { width: 28, height: 28, alignItems: 'center', justifyContent: 'center' },
+  plusText: { color: colors.folder, fontSize: 20, lineHeight: 24, fontWeight: '600' },
   star: { minWidth: 32, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
   joinedText: { color: colors.successText },
   joinedTag: { color: colors.successText, fontSize: 10, fontWeight: '800' },
@@ -733,7 +778,7 @@ const styles = StyleSheet.create({
   leavePill: { borderColor: colors.dangerBorder, backgroundColor: colors.dangerSoft },
   leaveText: { color: colors.dangerText, fontSize: 11, fontWeight: '700' },
   actions: { flexDirection: 'row', flexWrap: 'wrap', gap: space.sm, paddingVertical: space.xs },
-  bleBadge: { color: colors.accentText, fontSize: 10, fontWeight: '800', borderWidth: hairline, borderColor: colors.borderStrong, borderRadius: radius.sm, paddingHorizontal: space.xs, paddingVertical: 2 },
+  bleBadge: { color: colors.accentText, fontSize: 10, fontWeight: '800', paddingRight: space.sm },
   formCard: { backgroundColor: colors.surface1, borderWidth: hairline, borderColor: colors.warn, borderRadius: radius.md, padding: space.md, gap: space.sm, marginVertical: space.xs },
   formTitle: { color: colors.warnText, fontSize: 13, fontWeight: '700' },
   formRow: { flexDirection: 'row', alignItems: 'center', gap: space.sm },

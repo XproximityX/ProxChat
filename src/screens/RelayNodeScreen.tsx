@@ -13,12 +13,13 @@ import {
 } from 'react-native';
 import { useHeartbeat } from '../hooks/useHeartbeat';
 import type { MeshPeer } from '../mesh/MeshRelayManager';
+import { MAX_RELAY_PROXIES } from '../mesh/WanBridge';
 import { RelayEvent, RelayPeer, useRelayStats } from '../mesh/useRelayStats';
 import { PROXNODE_HOST } from '../config/serverEndpoints';
 import { callsignOf, sameNode, splitNode } from '../utils/identity';
 import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
 
-const GOLD = '#D4AF37';
+const GOLD = colors.gold;
 const CYAN = '#06B6D4';
 const GREEN = colors.success;
 const RING = '#1A1A1A';
@@ -31,6 +32,14 @@ const PULSE_MS = 700;
 const MAX_NODES = 14;
 /** Destinations a single relayed packet is animated to. */
 const MAX_PULSE_TARGETS = 4;
+const SIM_PACKET_MS = 450;
+
+/** What SIMULATE draws instead of the radio: 4 direct and 4 two-hop Pro users, all of them bridged. */
+const SIM_PEERS: RelayPeer[] = ([
+  ['Kauri:1a2f', 1, -47], ['Tui:7c03', 1, -52], ['Weka:b911', 1, -44], ['Rimu:04de', 1, -49],
+  ['Pukeko:5e6a', 2, -84], ['Matai:c27b', 2, -81], ['Kea:93f0', 2, -86], ['Totara:2d58', 2, -83],
+] as const).map(([name, hops, rssi]) => ({ id: `sim-${name}`, name, role: 'peer', channel: 'Site/Main', hops, rssi }));
+const SIM_BRIDGED = SIM_PEERS.map((p) => callsignOf(p.name));
 
 interface Point { x: number; y: number }
 
@@ -166,10 +175,26 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
   label, deviceTag, peers: meshPeers, meshOn, online, carrying, onExit,
 }) => {
   const stats = useRelayStats(meshPeers);
-  const peers = meshOn ? [...stats.peers].sort((a, b) => (a.id < b.id ? -1 : 1)) : [];
+  /** Display only: the radio and the bridge carry on underneath. */
+  const [simulate, setSimulate] = useState(false);
+  const [sim, setSim] = useState<{ tick: number; seen: Record<string, number> }>({ tick: 0, seen: {} });
+  const active = simulate || meshOn;
+  const real = meshOn ? [...stats.peers].sort((a, b) => (a.id < b.id ? -1 : 1)) : [];
+  const peers = simulate ? SIM_PEERS.map((p) => ({ ...p, seenAt: sim.seen[p.id] })) : real;
   const shown = peers.slice(0, MAX_NODES);
-  const gatewayOnline = online && meshOn;
-  const beat = useHeartbeat(meshOn);
+  const bridged = simulate ? SIM_BRIDGED : carrying;
+  const gatewayOnline = simulate || (online && meshOn);
+  const relayed = simulate ? sim.tick : stats.relayed;
+  const beat = useHeartbeat(active);
+
+  useEffect(() => {
+    if (!simulate) return;
+    const timer = setInterval(() => setSim((s) => {
+      const from = SIM_PEERS[s.tick % SIM_PEERS.length];
+      return { tick: s.tick + 1, seen: { ...s.seen, [from.id]: Date.now() } };
+    }), SIM_PACKET_MS);
+    return () => clearInterval(timer);
+  }, [simulate]);
 
   const [canvas, setCanvas] = useState({ width: 0, height: 0 });
   const onLayout = (e: LayoutChangeEvent) => {
@@ -190,12 +215,21 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
   const gateway: Point = { x: center.x, y: 26 };
   const positions = layout(shown, center, inner, outer);
 
+  /** The direct neighbour a simulated two-hop peer is drawn behind. Real peers report no route. */
+  const parentOf = (p: RelayPeer): Point | undefined => {
+    if (!simulate || p.hops <= 1) return undefined;
+    const at = positions.get(p.id) as Point;
+    const distance = (q: Point) => Math.hypot(q.x - at.x, q.y - at.y);
+    return shown.filter((n) => n.hops <= 1).map((n) => positions.get(n.id) as Point).sort((a, b) => distance(a) - distance(b))[0];
+  };
+
   const [pulses, setPulses] = useState<{ key: string; path: Point[]; color: string }[]>([]);
   const eventRef = useRef<RelayEvent | null>(null);
   useEffect(() => {
     const event = stats.event;
     if (!event || event === eventRef.current || !canvas.width) return;
     eventRef.current = event;
+    if (simulate) return;
     const source = shown.find((p) => sameNode(bare(p.name), bare(event.sender)));
     const from = event.via === 'wan' ? gateway : source && positions.get(source.id);
     const targets = event.via === 'up'
@@ -207,22 +241,40 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
     setPulses((prev) => [...prev.slice(-8), ...next]);
   }, [stats.event]);
 
+  // Simulated packets take turns going up to the gateway and coming down from it.
+  useEffect(() => {
+    if (!simulate || sim.tick === 0 || !canvas.width) return;
+    const peer = SIM_PEERS[(sim.tick - 1) % SIM_PEERS.length];
+    const parent = parentOf(peer);
+    const up = [positions.get(peer.id) as Point, ...(parent ? [parent] : []), center, gateway];
+    const path = sim.tick % 2 ? up : up.reverse();
+    setPulses((prev) => [...prev.slice(-8), { key: `sim-${sim.tick}`, color: sim.tick % 2 ? CYAN : GREEN, path }]);
+  }, [sim.tick]);
+
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const toggleSimulate = () => {
+    setSimulate((on) => !on);
+    setSim({ tick: 0, seen: {} });
+    setPulses([]);
+    setSelectedId(null);
+  };
   const selected = peers.find((p) => p.id === selectedId);
   const seen = selected?.seenAt === undefined ? '—' : `${Math.max(0, Math.round((now - selected.seenAt) / 1000))}s ago`;
-  const isCarried = (p: RelayPeer) => carrying.some((name) => sameNode(bare(p.name), name));
+  const isCarried = (p: RelayPeer) => bridged.some((name) => sameNode(bare(p.name), name));
 
   return (
     <SafeAreaView style={styles.screen}>
       <View style={styles.header}>
         <Text style={styles.title}>RELAY NODE</Text>
-        <Text numberOfLines={1} style={styles.subtitle}>Live mesh topology • no mic, no playback</Text>
+        <Text numberOfLines={1} style={[styles.subtitle, simulate && { color: GOLD }]}>
+          {simulate ? 'SIMULATED DATA • not live' : 'Live mesh topology • no mic, no playback'}
+        </Text>
       </View>
 
       <View style={styles.stats}>
         {([
           ['PEERS IN MESH', String(peers.length), CYAN],
-          ['PACKETS RELAYED', stats.relayed === null ? '—' : String(stats.relayed), GOLD],
+          ['PACKETS RELAYED', relayed === null ? '—' : String(relayed), GOLD],
           ['GATEWAY LINK', gatewayOnline ? 'ONLINE' : 'OFFLINE', gatewayOnline ? GREEN : colors.warn],
           ['RELAY UPTIME', duration(Math.floor((now - startedRef.current) / 1000)), colors.text],
         ] as const).map(([name, value, color]) => (
@@ -233,6 +285,19 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
         ))}
       </View>
 
+      <View style={styles.toolbar}>
+        <Text style={styles.capacity}>{bridged.length} / {MAX_RELAY_PROXIES} BRIDGED</Text>
+        <TouchableOpacity
+          onPress={toggleSimulate}
+          hitSlop={8}
+          accessibilityRole="switch"
+          accessibilityState={{ checked: simulate }}
+          style={[styles.simulate, simulate && styles.simulateOn]}
+        >
+          <Text style={[styles.simulateText, simulate && { color: GOLD }]}>SIMULATE: {simulate ? 'ON' : 'OFF'}</Text>
+        </TouchableOpacity>
+      </View>
+
       <View style={styles.canvas} onLayout={onLayout}>
         {canvas.width > 0 && (
           <>
@@ -240,11 +305,11 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
             <Ring center={center} r={outer} label="2-HOP MESH" />
             <Text style={[styles.ringLabel, styles.uplinkLabel]}>WAN UPLINK</Text>
 
-            {meshOn && peers.length === 0 && <Sweep center={center} r={outer} />}
+            {active && peers.length === 0 && <Sweep center={center} r={outer} />}
 
-            {gatewayOnline && <Link from={center} to={gateway} color={GREEN} opacity={carrying.length > 0 ? 0.9 : 0.5} />}
+            {gatewayOnline && <Link from={center} to={gateway} color={GREEN} opacity={bridged.length > 0 ? 0.9 : 0.5} />}
             {shown.map((p) => (
-              <Link key={p.id} from={center} to={positions.get(p.id) as Point} color={isCarried(p) ? GREEN : CYAN} />
+              <Link key={p.id} from={parentOf(p) ?? center} to={positions.get(p.id) as Point} color={isCarried(p) ? GREEN : CYAN} />
             ))}
 
             {pulses.map((p) => (
@@ -255,7 +320,7 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
               <View style={[styles.gateway, { left: gateway.x - 80, top: gateway.y - 22 }]}>
                 <Text style={styles.gatewayText}>PROXNODE GW</Text>
                 <Text numberOfLines={1} style={styles.nodeMeta}>
-                  {carrying.length > 0 ? `carrying ${carrying.join(', ')}` : PROXNODE_HOST}
+                  {bridged.length > 0 ? `carrying ${bridged.join(', ')}` : PROXNODE_HOST}
                 </Text>
               </View>
             )}
@@ -264,8 +329,8 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
               <Text style={styles.centerTitle}>THIS RELAY</Text>
               <Text numberOfLines={1} style={styles.centerLabel}>{label}</Text>
               {Boolean(deviceTag) && <Text style={styles.nodeMeta}>#{deviceTag}</Text>}
-              <Text style={[styles.centerStatus, { color: meshOn ? GREEN : colors.warn }]}>
-                {meshOn ? 'RELAY ACTIVE' : 'MESH OFF'}
+              <Text style={[styles.centerStatus, { color: active ? GREEN : colors.warn }]}>
+                {simulate ? 'SIMULATION' : meshOn ? 'RELAY ACTIVE' : 'MESH OFF'}
               </Text>
             </Animated.View>
 
@@ -328,6 +393,11 @@ const styles = StyleSheet.create({
   stat: { flex: 1, alignItems: 'center', paddingVertical: space.sm, paddingHorizontal: space.xs, borderRadius: radius.sm, borderWidth: hairline, borderColor: colors.borderStrong, backgroundColor: colors.bg },
   statValue: { fontSize: 15, fontWeight: '800', ...tabular },
   statLabel: { color: colors.textMuted, fontSize: 9, fontWeight: '700', textAlign: 'center' },
+  toolbar: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: space.sm, paddingHorizontal: space.md, paddingBottom: space.sm },
+  capacity: { color: GOLD, fontSize: 12, fontWeight: '800', letterSpacing: 1, ...tabular },
+  simulate: { paddingHorizontal: space.md, paddingVertical: space.xs, borderRadius: radius.pill, borderWidth: 1, borderColor: colors.borderStrong },
+  simulateOn: { borderColor: GOLD, backgroundColor: colors.warnSoft },
+  simulateText: { color: colors.textMuted, fontSize: 11, fontWeight: '800', letterSpacing: 0.5 },
   canvas: { flex: 1, overflow: 'hidden' },
   ring: { position: 'absolute', borderWidth: 1, borderColor: RING, alignItems: 'center', justifyContent: 'flex-end' },
   ringLabel: { color: colors.textDim, fontSize: 9, fontWeight: '700', letterSpacing: 1, paddingBottom: 2 },

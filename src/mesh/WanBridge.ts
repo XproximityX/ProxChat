@@ -12,7 +12,7 @@ import { pinEntries, pinTag } from './pinTag';
  * their original packet id, so the native duplicate cache drops a frame that arrives over both transports.
  *
  *  - A pro gateway bridges each of its own LiveKit channels that has BLE-only neighbours.
- *  - A device with WAN can also carry ONE pro user's channel it is not in itself (Option A): a separate LiveKit
+ *  - A device with WAN can also carry channels of pro users it is not in itself (Option A): a separate LiveKit
  *    connection that subscribes to no audio and publishes none, so nothing can reach this phone's speaker or mic.
  */
 const TOPIC_WANT = 'mesh-want'; // "send me your voice as packets"
@@ -31,7 +31,9 @@ const AVOID_MS = 60000;
 /** A carrier that did not answer may only have missed our packets, and is often the only one in range. */
 const AVOID_SILENT_MS = 15000;
 const AUTH_RETRY_MS = 5000;
+/** Pro users carried at once: a dedicated relay takes many, a phone in someone's pocket only a few. */
 const MAX_PROXIES = 3;
+export const MAX_RELAY_PROXIES = 12;
 const MAX_VOICE_PAYLOAD = 1200;
 const PROXY_PREFIX = 'proxy-';
 const CARRIER_RANK: Record<Tier, number> = { relay: 0, free: 1, pro: 2 };
@@ -658,7 +660,7 @@ export class WanBridge {
       return;
     }
     if (cur) this.closeProxy(key, false);
-    if (this.proxies.size >= MAX_PROXIES) {
+    if (this.proxies.size >= (c.tier === 'relay' ? MAX_RELAY_PROXIES : MAX_PROXIES)) {
       this.reply(msg.reqId, new ProxyError(503, 'Busy'));
       return;
     }

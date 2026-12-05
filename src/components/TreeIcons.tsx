@@ -44,7 +44,7 @@ const styles = StyleSheet.create({
   wave: { position: 'absolute', left: -5, width: 10, height: 10, borderRadius: 5, borderWidth: 1.5, borderColor: 'transparent' },
   waveFar: { left: -6, width: 16, height: 16, borderRadius: 8 },
   badge: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  chevron: { color: colors.folderText, fontSize: 13, width: 11 },
+  chevron: { color: colors.folder, fontSize: 13, width: 11 },
   folder: { width: 17, height: 14 },
   folderTab: { width: 8, height: 3, backgroundColor: colors.folder, borderTopLeftRadius: 2, borderTopRightRadius: 2 },
   folderBody: { width: 17, height: 11, borderRadius: 2, borderTopLeftRadius: 0, borderWidth: 1.5, borderColor: colors.folder, backgroundColor: colors.folder },
