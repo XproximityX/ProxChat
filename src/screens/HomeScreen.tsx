@@ -9,7 +9,11 @@ import { LoginScreen } from './LoginScreen';
 import { VoiceLogo } from '../components/VoiceLogo';
 import { useMeshRelay } from '../mesh/useMeshRelay';
 import { meshTarget } from '../audio/meshTarget';
-import { WifiGatewayIcon, OfflineP2pIcon } from '../components/MeshIcons';
+import { WifiGatewayIcon, OfflineP2pIcon, MicIcon, PeopleIcon } from '../components/MeshIcons';
+import { InviteSheet } from '../components/InviteSheet';
+import { SocialModal } from './SocialModal';
+import { useSocial } from '../hooks/useSocial';
+import { ChannelInvite } from '../services/social';
 import { MiniHudView } from '../components/MiniHudView';
 import { initLockScreenComms, syncLockScreenNotification, LockActionId } from '../services/lockScreenNotification';
 import { API_BASE_URL } from '../config/serverEndpoints';
@@ -155,6 +159,18 @@ export const HomeScreen: React.FC = () => {
   // fetchServerRooms logs back in with the saved credentials for this marker token.
   const handleAuthExpired = () => setSession((s) => (s && s.tier !== 'relay' ? { ...s, authToken: 'offline-authenticated' } : s));
   const [showAccount, setShowAccount] = useState(false);
+  const [showSocial, setShowSocial] = useState(false);
+  /** Joined channel whose invite sheet is open. */
+  const [inviteChannel, setInviteChannel] = useState<string | null>(null);
+  /** Server-listed channels removed with Clear (lower-cased), until Refresh. */
+  const [clearedRooms, setClearedRooms] = useState<string[]>([]);
+  const social = useSocial(session?.accountId ?? '', session?.authToken ?? '', handleAuthExpired);
+  useEffect(() => {
+    if (session) return;
+    setShowSocial(false);
+    setInviteChannel(null);
+    setClearedRooms([]);
+  }, [session]);
   const {
     channels,
     joinChannel,
@@ -548,7 +564,9 @@ export const HomeScreen: React.FC = () => {
   }
   // Alpha and Bravo are always offered, also offline. Pro channels heard over BLE are offered to free accounts
   // too; pro accounts also see the whole server list. A relay only gets Alpha and Bravo.
-  const listedRooms = isPro ? serverRooms.filter((r) => !isLocalChannel(r.name)) : [];
+  const listedRooms = isPro
+    ? serverRooms.filter((r) => !isLocalChannel(r.name) && !clearedRooms.includes(r.name.toLowerCase()))
+    : [];
   const nearbyRooms: ServerRoom[] = (tier === 'relay' ? [] : nearby)
     .filter((n) => !listedRooms.some((r) => r.name.toLowerCase() === n.name.toLowerCase()))
     .map((n) => ({ name: n.name, numParticipants: 0, participants: [], hasPin: n.tags.some((t) => t !== 0) }));
@@ -568,6 +586,10 @@ export const HomeScreen: React.FC = () => {
   const isAllAudioMuted = channels.length > 0 && channels.every((c) => !c.isListening);
   const isAllMicsMuted = channels.length > 0 && channels.every((c) => c.isMuted);
 
+  /** A failed dismissal leaves the banner up, to be tapped again. */
+  const dismissInvite = (invite: ChannelInvite) =>
+    social.write('channel-invite/dismiss', { inviteId: invite.id }).catch((err: Error) => console.warn(`Invite: ${err.message}`));
+
   /** Joins only: servers and sub-channels are created in the server browser. */
   const enterChannel = async (target: string, targetPin: string): Promise<JoinResult> => {
     const name = target.trim();
@@ -577,6 +599,9 @@ export const HomeScreen: React.FC = () => {
       setFocusedName(name);
       setPinPrompt(null);
       setPromptPin('');
+      for (const invite of social.channelInvites) {
+        if (invite.channelName.toLowerCase() === name.toLowerCase()) dismissInvite(invite);
+      }
       await refreshNow();
     } else if (result === 'missing') {
       Alert.alert('Channel not found', `"${name}" does not exist.`);
@@ -586,8 +611,47 @@ export const HomeScreen: React.FC = () => {
     return result;
   };
 
+  /** A WAN channel we are connected to right now: the server only lets those send invites. */
+  const canInviteTo = (name: string) =>
+    social.online && !isLocalChannel(name) && getRoom(name)?.state === 'connected';
+
+  /** Goes straight to the channel: an invite may name one that no list here shows. */
+  const joinInvite = async (invite: ChannelInvite) => {
+    const name = invite.channelName;
+    const joined = channels.find((c) => c.name.toLowerCase() === name.toLowerCase());
+    if (joined) {
+      setFocusedName(joined.name);
+      return dismissInvite(invite);
+    }
+    // A PIN channel not unlocked before asks for its PIN in the card below the channel list.
+    if ((await enterChannel(name, memory.pinOf(name))) === 'badpin') {
+      setPinPrompt(name);
+      setPromptPin('');
+      setPinFocusRequest((n) => n + 1);
+    }
+  };
+
+  /** Drops listed channels that are not joined and not heard over BLE. Alpha and Bravo always stay. */
+  const clearRooms = () => {
+    const keep = new Set([...joinedNames, ...nearby.map((n) => n.name.toLowerCase())]);
+    const gone = serverRooms.map((r) => r.name.toLowerCase()).filter((key) => !isLocalChannel(key) && !keep.has(key));
+    setClearedRooms(gone);
+    AsyncStorage.removeItem('voice_cached_rooms_v1').catch(() => {});
+    if (pinPrompt !== null && gone.includes(pinPrompt.toLowerCase())) setPinPrompt(null);
+    if (!joinedNames.has(focusedName.toLowerCase())) setFocusedName(channels[0]?.name ?? '');
+  };
+
+  const refreshRooms = () => {
+    setClearedRooms([]);
+    fetchServerRooms();
+  };
+
   const handleSelectServerRoom = async (room: ServerRoom) => {
-    if (joinedNames.has(room.name.toLowerCase())) return setFocusedName(room.name);
+    if (joinedNames.has(room.name.toLowerCase())) {
+      setFocusedName(room.name);
+      if (canInviteTo(room.name)) setInviteChannel(room.name);
+      return;
+    }
     if (tier === 'free' && freeCountOn(room) >= MAX_FREE_PER_CHANNEL) {
       Alert.alert('Channel Notice', `${room.name} already has ${MAX_FREE_PER_CHANNEL} Free devices.`);
       return;
@@ -664,6 +728,11 @@ export const HomeScreen: React.FC = () => {
     return roomLabel(room);
   };
 
+  const invitable = [focused?.name, ...channels.map((c) => c.name)]
+    .find((name): name is string => name !== undefined && canInviteTo(name));
+  const channelInvite = social.channelInvites[0];
+  const hasPendingInvites = social.channelInvites.length > 0 || social.partyInvites.length > 0;
+
   return (
     <AnimatedWorkBandBg>
     <SafeAreaView style={styles.screen}>
@@ -735,23 +804,55 @@ export const HomeScreen: React.FC = () => {
           </View>
         )}
 
-        <View style={styles.deckRow}>
-          <TouchableOpacity onPress={() => setShowBrowser(true)} accessibilityLabel="Open Server Browser" style={[styles.control, styles.controlGrow, styles.controlPrimary]}>
-            <Text numberOfLines={1} style={styles.controlText}>Servers</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            onPress={() => setIsVadExpanded((prev) => !prev)}
-            accessibilityLabel="Toggle Audio and Microphone Settings"
-            style={[styles.control, (isVadExpanded || isSpeaking) && { borderColor: colors.success }, isVadExpanded && { backgroundColor: colors.successSoft }]}
-          >
-            <Text style={styles.controlText}>⚙ VOD</Text>
-            <View style={[styles.vadDot, isSpeaking && { backgroundColor: colors.success }]} />
-          </TouchableOpacity>
-          {channels.length > 0 && (
-            <TouchableOpacity onPress={() => setIsMiniMode(true)} style={styles.control}>
-              <Text numberOfLines={1} style={[styles.controlText, { color: colors.accentText }]}>Mini HUD</Text>
+        {channelInvite && (
+          <View style={styles.inviteBanner} accessibilityLiveRegion="polite">
+            <Text numberOfLines={2} style={styles.inviteText}>
+              {channelInvite.fromCallsign} invited you to {channelTitle(channelInvite.channelName)}
+              {social.channelInvites.length > 1 ? ` (+${social.channelInvites.length - 1} more)` : ''}
+            </Text>
+            <TouchableOpacity onPress={() => joinInvite(channelInvite)} style={[styles.control, styles.controlPrimary]}>
+              <Text style={styles.controlText}>Join</Text>
             </TouchableOpacity>
-          )}
+            <TouchableOpacity onPress={() => dismissInvite(channelInvite)} style={styles.cancel}>
+              <Text style={styles.handle}>Dismiss</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {/* Equal side slots keep Servers in the middle. */}
+        <View style={styles.deckRow}>
+          <View style={styles.deckSide}>
+            <TouchableOpacity
+              onPress={() => setIsVadExpanded((prev) => !prev)}
+              accessibilityRole="button"
+              accessibilityLabel="Toggle Audio and Microphone Settings"
+              accessibilityState={{ expanded: isVadExpanded }}
+              style={[styles.control, styles.iconControl, isVadExpanded && styles.controlLive, isSpeaking && styles.voxActive]}
+            >
+              <MicIcon color={isSpeaking ? colors.bg : isVadExpanded ? colors.successText : colors.text} />
+            </TouchableOpacity>
+            {channels.length > 0 && (
+              <TouchableOpacity onPress={() => setIsMiniMode(true)} accessibilityLabel="Open Mini HUD" style={[styles.control, styles.iconControl]}>
+                <Text style={[styles.controlText, { color: colors.accentText }]}>HUD</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+          <TouchableOpacity onPress={() => setShowBrowser(true)} accessibilityLabel="Open Server Browser" style={[styles.control, styles.controlPrimary, styles.serversControl]}>
+            <Text numberOfLines={1} style={styles.serversText}>Servers</Text>
+          </TouchableOpacity>
+          <View style={[styles.deckSide, styles.deckSideEnd]}>
+            {!isRelayOnly && (
+              <TouchableOpacity
+                onPress={() => setShowSocial(true)}
+                accessibilityRole="button"
+                accessibilityLabel={hasPendingInvites ? 'Open Friends and Party, invites pending' : 'Open Friends and Party'}
+                style={[styles.control, styles.iconControl]}
+              >
+                <PeopleIcon color={colors.text} />
+                {hasPendingInvites && <View style={styles.badgeDot} />}
+              </TouchableOpacity>
+            )}
+          </View>
         </View>
 
         {meshState.statusVisible && Boolean(meshState.statusText) && (
@@ -781,9 +882,14 @@ export const HomeScreen: React.FC = () => {
             <Text style={styles.sectionTitle}>
               {isPro ? `Channels Nearby / Joined (${visibleRooms.length})` : 'Channels Nearby / Joined'}
             </Text>
-            <TouchableOpacity onPress={fetchServerRooms} hitSlop={8}>
-              <Text style={styles.link}>Refresh</Text>
-            </TouchableOpacity>
+            <View style={styles.panelActions}>
+              <TouchableOpacity onPress={refreshRooms} hitSlop={6}>
+                <Text style={styles.link}>Refresh</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={clearRooms} hitSlop={6} accessibilityLabel="Clear unused channels">
+                <Text style={styles.link}>Clear</Text>
+              </TouchableOpacity>
+            </View>
           </View>
 
           <View style={styles.rooms}>
@@ -917,6 +1023,20 @@ export const HomeScreen: React.FC = () => {
       onRefresh={refreshNow}
     />
 
+    <SocialModal
+      visible={showSocial && !isRelayOnly}
+      social={social}
+      activeChannel={invitable ? { name: invitable, title: channelTitle(invitable) } : null}
+      onClose={() => setShowSocial(false)}
+    />
+
+    <InviteSheet
+      channel={inviteChannel !== null && joinedNames.has(inviteChannel.toLowerCase()) ? inviteChannel : null}
+      title={channelTitle(inviteChannel ?? '')}
+      social={social}
+      onClose={() => setInviteChannel(null)}
+    />
+
     <AccountModal
       visible={showAccount && !isRelayOnly}
       tier={isPro ? 'pro' : 'free'}
@@ -948,9 +1068,18 @@ const styles = StyleSheet.create({
   controlDanger: { backgroundColor: colors.dangerSoft, borderColor: colors.danger },
   controlLive: { backgroundColor: colors.successSoft, borderColor: colors.success },
   controlText: { color: colors.text, fontSize: 13, fontWeight: '700' },
-  vadDot: { width: 7, height: 7, borderRadius: radius.pill, backgroundColor: colors.textDim },
+  deckSide: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: space.sm },
+  deckSideEnd: { justifyContent: 'flex-end' },
+  iconControl: { width: size.control, paddingHorizontal: 0 },
+  voxActive: { backgroundColor: colors.success, borderColor: colors.successText },
+  serversControl: { height: size.input, minWidth: 128, paddingHorizontal: space.xl },
+  serversText: { color: colors.text, fontSize: 15, fontWeight: '800' },
+  badgeDot: { position: 'absolute', top: 6, right: 6, width: 9, height: 9, borderRadius: radius.pill, backgroundColor: colors.warn },
+  inviteBanner: { flexDirection: 'row', alignItems: 'center', gap: space.sm, padding: space.sm, borderRadius: radius.md, borderWidth: 1, borderColor: colors.accent, backgroundColor: colors.accentSoft },
+  inviteText: { flex: 1, color: colors.text, fontSize: 13, fontWeight: '700', paddingLeft: space.xs },
+  panelActions: { alignItems: 'flex-end', gap: space.md },
   panel: { backgroundColor: colors.surface1, borderRadius: radius.lg, padding: space.md, borderWidth: hairline, borderColor: colors.borderStrong, gap: space.md },
-  panelHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  panelHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' },
   sectionTitle: { color: colors.textMuted, fontSize: 12, fontWeight: '700', letterSpacing: 0.5, ...tabular },
   link: { color: colors.accentText, fontSize: 12, fontWeight: '600' },
   rooms: { flexDirection: 'row', flexWrap: 'wrap', gap: space.sm },
