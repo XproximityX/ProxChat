@@ -278,6 +278,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var cancelledIds = Set<UUID>()
   private var isGateway = false
   private var channelActive = false
+  private var channelLocal = false
   private var hasLinks = false
 
   private var resampler: MeshResampler?
@@ -629,14 +630,16 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     audioLock.unlock()
 
     // A gateway with no mesh neighbours has nobody to send to: leave the mic to LiveKit.
-    let demand = loopbackActive || (micLive && channelActive && (!isGateway || hasLinks || tapLocal))
+    // Alpha and Bravo have no LiveKit track: the mesh is their only mic owner, gateway or not.
+    let leavesMicToLiveKit = isGateway && !channelLocal
+    let demand = loopbackActive || (micLive && channelActive && (!leavesMicToLiveKit || hasLinks || tapLocal))
     captureEnabled = demand
     if demand {
       if micWantedSince == 0 { micWantedSince = now }
       lastMicWantedAt = now
     } else { micWantedSince = 0 }
     // Gateway: give LiveKit 1.5 s to publish first. After mute, stay warm 10 s so push-to-talk is instant.
-    let graceOver = loopbackActive || !isGateway || now - micWantedSince > 1.5
+    let graceOver = loopbackActive || !leavesMicToLiveKit || now - micWantedSince > 1.5
     let keepWarm = engineHasInput && now - lastMicWantedAt < 10
     let permitted = AVAudioSession.sharedInstance().recordPermission == .granted
     if permitted && !wasPermitted {
@@ -1580,6 +1583,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       if !tx { self.inFlightUntil.removeAll() }   // queued speech still drains so the last syllable is kept
     }
     channelActive = !ch.isEmpty; micLive = tx
+    channelLocal = ["alpha", "bravo"].contains(ch.lowercased())
     if !ch.isEmpty { requestMicPermission() }
     audioQueue.async { [weak self] in self?.reconcileAudio() }
     resolver(true)

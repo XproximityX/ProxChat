@@ -6,14 +6,18 @@ import {
   HistoryEntry,
   MAIN,
   MAX_SERVERS_PER_USER,
+  MAX_SUBCATEGORY_DEPTH,
+  MAX_SUBCATEGORY_NAME,
   MAX_SERVER_NAME,
   MAX_SUBCHANNELS_PER_HUB,
   MAX_SUBCHANNELS_PER_SERVER,
   REGIONS,
   Region,
+  SubCategory,
   Visibility,
   VoiceServer,
   createServer,
+  createSubCategory,
   createSubChannel,
   lookupServer,
   roomLabel,
@@ -40,6 +44,8 @@ interface Props {
   tier: Tier;
   authToken: string;
   servers: VoiceServer[];
+  /** Folders, also empty ones. */
+  subCategories: SubCategory[];
   /** Names of this account's own servers, listed or not; empty until the server has said. */
   ownedServers: string[];
   /** Those servers with all their sub-channels; empty if the server does not send them. */
@@ -58,12 +64,18 @@ interface Props {
   onJoin: (room: string, pin: string, hasPin: boolean) => Promise<BrowserJoinResult>;
   onTogglePin: (room: string, hasPin: boolean) => void;
   onPinUnlocked: (room: string, pin: string) => void;
-  onRefresh: () => void;
+  /** Resolves once the tree has been fetched again. */
+  onRefresh: () => Promise<void>;
 }
 
 const lower = (s: string) => s.toLowerCase();
 const RESERVED = 'Alpha and Bravo are local Bluetooth channels: choose another name.';
 const isReserved = (name: string) => isLocalChannel(name.replace(/ {2,}/g, ' '));
+/** True if `path` is `prefix` or lies below it. */
+const startsWith = (path: string[], prefix: string[]) =>
+  path.length >= prefix.length && prefix.every((p, i) => p.toLowerCase() === path[i].toLowerCase());
+const validFolderName = (name: string) => name.trim().length >= 2 && !isReserved(name) && !/^#|[/:|·]/.test(name.trim());
+const FOLDER_RULE = 'Sub-category names need 2-24 characters without / : | ·, and cannot be Alpha or Bravo.';
 
 function ago(at: number) {
   if (!at) return 'not joined yet';
@@ -106,7 +118,13 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   const [newName, setNewName] = useState('');
   const [newRegion, setNewRegion] = useState<Region>(homeRegion);
   const [newCategory, setNewCategory] = useState<Category>('Public');
-  const [newVisibility, setNewVisibility] = useState<Visibility>('public');
+  const [newVisibility, setNewVisibility] = useState<Visibility>('listed');
+  /** Where the new server goes: existing or typed folders under the category. */
+  const [newPath, setNewPath] = useState<string[]>([]);
+  const [newFolder, setNewFolder] = useState('');
+  /** Folder (or category, with an empty path) that is getting a sub-category. */
+  const [folderFor, setFolderFor] = useState<SubCategory | null>(null);
+  const [folderName, setFolderName] = useState('');
   /** Recent servers are open unless closed here. */
   const [closedRecent, setClosedRecent] = useState<Record<string, boolean>>({});
   const [newPin, setNewPin] = useState('');
@@ -123,6 +141,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     setPinFor(null);
     setCreating(false);
     setSubFor(null);
+    setFolderFor(null);
     setMessage('');
   }, [visible]);
 
@@ -161,13 +180,16 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     }
   };
 
-  const openCreate = () => {
+  const openCreate = (at?: SubCategory) => {
     setNewName('');
-    setNewRegion(homeRegion);
-    setNewCategory('Public');
-    setNewVisibility('public');
+    setNewRegion(at?.region ?? homeRegion);
+    setNewCategory(at?.category ?? 'Public');
+    setNewPath(at?.path ?? []);
+    setNewFolder('');
+    setNewVisibility('listed');
     setNewPin('');
     setSubFor(null);
+    setFolderFor(null);
     setMessage('');
     setCreating(true);
   };
@@ -177,14 +199,36 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     setMessage('');
   };
 
+  const nodeKey = (region: Region, category?: Category, path: string[] = []) =>
+    [region, category ?? '', ...path].join('/').toLowerCase();
+
+  /** Opens the region, category and every folder down to `path`. */
+  const reveal = (region: Region, category: Category, path: string[]) =>
+    setOpenRegions((o) => {
+      const next = { ...o, [nodeKey(region)]: true, [nodeKey(region, category)]: true };
+      path.forEach((_, i) => { next[nodeKey(region, category, path.slice(0, i + 1))] = true; });
+      return next;
+    });
+
   const submitServer = () => request(async () => {
-    const server = await createServer(authToken, { name: newName, region: newRegion, category: newCategory, visibility: newVisibility, pin: newPin });
+    const path = newFolder.trim() ? [...newPath, newFolder.trim()] : newPath;
+    const server = await createServer(authToken, { name: newName, region: newRegion, category: newCategory, subCategories: path, visibility: newVisibility, pin: newPin });
     const room = server.name;
     if (newPin) props.onPinUnlocked(room, newPin);
     setCreating(false);
     setOpenServers((o) => ({ ...o, [server.id]: true }));
+    reveal(server.region, server.category, server.subCategories);
+    await props.onRefresh();
     await props.onJoin(room, newPin, server.hasPin);
-    props.onRefresh();
+  });
+
+  const submitFolder = (parent: SubCategory) => request(async () => {
+    const path = [...parent.path, folderName.trim()];
+    await createSubCategory(authToken, { ...parent, path });
+    setFolderFor(null);
+    setFolderName('');
+    reveal(parent.region, parent.category, path);
+    await props.onRefresh();
   });
 
   const submitSubChannel = (server: VoiceServer) => request(async () => {
@@ -195,9 +239,9 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     setSubName('');
     setSubPin('');
     setFound((f) => (f?.id === updated.id ? updated : f));
+    await props.onRefresh();
     const added = updated.subChannels[updated.subChannels.length - 1];
     await props.onJoin(added.roomKey, serverPin, updated.hasPin);
-    props.onRefresh();
   });
 
   const search = () => request(async () => {
@@ -292,7 +336,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   };
 
   /** A server with its channels. Unless opened or closed by hand, open while someone (or we) are on it. */
-  const serverNode = (s: VoiceServer, scope: string, depth = 0, openByDefault = false) => {
+  const serverNode = (s: VoiceServer, scope: string, depth = 0, openByDefault = false, title = s.name) => {
     const key = `${scope}:${s.id}`;
     const users = serverUsers(s);
     const active = users > 0 || s.subChannels.some((c) => joined.has(lower(c.roomKey)));
@@ -301,6 +345,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     const addChannel = () => {
       setOpenServers((o) => ({ ...o, [s.id]: true }));
       setSubFor(key);
+      setFolderFor(null);
       setSubName('');
       setSubPin('');
       setMessage('');
@@ -308,11 +353,11 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     return (
       <View key={key}>
         {serverLine(
-          s.name,
+          title,
           open,
           () => setOpenServers((o) => ({ ...o, [s.id]: !open })),
           depth,
-          `${users > 0 ? `${users} online` : ''}${s.visibility === 'unlisted' ? ' · unlisted' : ''}`,
+          [s.isLandingHub ? '' : s.visibility === 'unlisted' ? 'Unlisted' : 'Listed', users > 0 ? `${users} online` : ''].filter(Boolean).join(' · '),
           s.hasPin,
           <>
             <TouchableOpacity disabled={full} onPress={addChannel} style={[styles.addButton, full && { opacity: 0.4 }]} accessibilityLabel={`Add a sub-channel to ${s.name}`}>
@@ -338,7 +383,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   const q = lower(query.trim());
   /** A server whose name matches shows all its channels, otherwise only the matching ones. */
   const matching = (s: VoiceServer): VoiceServer | null => {
-    if (!q || lower(serverKeyOf(s)).includes(q) || lower(s.category).includes(q)) return s;
+    if (!q || [serverKeyOf(s), s.category, ...s.subCategories].some((v) => lower(v).includes(q))) return s;
     const subs = s.subChannels.filter((c) => lower(c.name).includes(q) || lower(c.roomKey).includes(q));
     return subs.length > 0 ? { ...s, subChannels: subs } : null;
   };
@@ -401,25 +446,96 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     </View>
   );
 
+  const folderForm = (at: SubCategory, depth: number) => {
+    if (folderFor === null || nodeKey(folderFor.region, folderFor.category, folderFor.path) !== nodeKey(at.region, at.category, at.path)) return null;
+    const invalid = folderName.trim().length >= 2 && !validFolderName(folderName);
+    return (
+      <View style={[styles.formCard, { marginLeft: depth * INDENT }]}>
+        <Field placeholder={`Sub-category (level ${at.path.length + 1} of ${MAX_SUBCATEGORY_DEPTH})`} maxLength={MAX_SUBCATEGORY_NAME} value={folderName} onChangeText={setFolderName} />
+        {(invalid || message !== '') && <Text style={styles.error}>{invalid ? FOLDER_RULE : message}</Text>}
+        <View style={styles.formRow}>
+          <Button label="Add" color="#047857" disabled={busy || !validFolderName(folderName)} onPress={() => submitFolder(at)} />
+          <Button label="Cancel" color="#1F2430" onPress={() => { setFolderFor(null); setMessage(''); }} />
+        </View>
+      </View>
+    );
+  };
+
+  /** A category (empty path) or sub-category with its folders, then its own servers. */
+  const folderNode = (at: SubCategory, inCategory: VoiceServer[], depth: number): React.ReactNode => {
+    const { region, category, path } = at;
+    const key = nodeKey(region, category, path);
+    const below = inCategory.filter((s) => startsWith(s.subCategories, path));
+    const folders = props.subCategories.filter((f) => f.region === region && f.category === category && startsWith(f.path, path));
+    // An unlisted server's folders are not in the folder list: take them from the server too.
+    const names = new Map<string, string>();
+    for (const p of [...folders.map((f) => f.path), ...below.map((s) => s.subCategories)]) {
+      if (p.length > path.length) names.set(lower(p[path.length]), names.get(lower(p[path.length])) ?? p[path.length]);
+    }
+    const children = Array.from(names.values())
+      .sort((a, b) => a.localeCompare(b))
+      .map((name) => folderNode({ region, category, path: [...path, name] }, inCategory, depth + 1))
+      .filter(Boolean);
+    const here = below.filter((s) => s.subCategories.length === path.length);
+    // Landing servers first.
+    const listed = [...here.filter((s) => s.isLandingHub), ...here.filter((s) => !s.isLandingHub)]
+      .map(matching)
+      .filter((s): s is VoiceServer => s !== null);
+    const label = path.length > 0 ? path[path.length - 1] : category;
+    if (q && children.length === 0 && listed.length === 0 && !(path.length > 0 && lower(label).includes(q))) return null;
+    const users = below.reduce((sum, s) => sum + serverUsers(s), 0);
+    const active = users > 0 || below.some((s) => s.subChannels.some((c) => joined.has(lower(c.roomKey))));
+    const open = q.length > 0 || (openRegions[key] ?? (path.length === 0 || active));
+    const addFolder = () => {
+      reveal(region, category, path);
+      setFolderFor(at);
+      setFolderName('');
+      setSubFor(null);
+      setMessage('');
+    };
+    return (
+      <View key={key}>
+        <View style={[styles.node, { paddingLeft: depth * INDENT }]}>
+          <TouchableOpacity onPress={() => setOpenRegions((o) => ({ ...o, [key]: !open }))} style={styles.nodeMain} accessibilityState={{ expanded: open }}>
+            <View style={styles.nodeLine}>
+              <Text style={styles.caret}>{open ? '▾' : '▸'}</Text>
+              <Text numberOfLines={1} style={path.length > 0 ? styles.folderName : styles.categoryName}>{label}</Text>
+              {users > 0 && <Text style={styles.detail}>{users} online</Text>}
+            </View>
+          </TouchableOpacity>
+          {path.length < MAX_SUBCATEGORY_DEPTH && (
+            <TouchableOpacity onPress={addFolder} style={styles.addButton} accessibilityLabel={`Add a sub-category to ${label}`}>
+              <Text style={styles.addText}>+ Sub-Category</Text>
+            </TouchableOpacity>
+          )}
+          <TouchableOpacity disabled={atServerLimit} onPress={() => openCreate(at)} style={[styles.addButton, atServerLimit && { opacity: 0.4 }]} accessibilityLabel={`New server in ${label}`}>
+            <Text style={styles.addText}>+ Srv</Text>
+          </TouchableOpacity>
+        </View>
+        {folderForm(at, depth + 1)}
+        {open && children}
+        {open && listed.map((s) => serverNode(s, 'tree', depth + 1, false, s.isLandingHub ? 'Landing Hub' : s.name))}
+      </View>
+    );
+  };
+
   const regionNode = (region: Region) => {
     const inRegion = servers.filter((s) => s.region === region);
-    // Landing servers first, in their fixed order; then user servers not already shown above.
-    const hubs = CATEGORIES.flatMap((c) => inRegion.filter((s) => s.isLandingHub && s.name === c));
-    const custom = inRegion.filter(
-      (s) => !s.isLandingHub && !mineNames.has(lower(s.name)) && !recent.has(lower(s.name)),
-    );
-    const listed = [...hubs, ...custom].map(matching).filter((s): s is VoiceServer => s !== null);
-    if (q && listed.length === 0) return null;
+    const categories = inRegion.length === 0 ? [] : CATEGORIES
+      .map((category) => folderNode({ region, category, path: [] }, inRegion.filter((s) => s.category === category), 1))
+      .filter(Boolean);
+    if (q && categories.length === 0) return null;
     const online = inRegion.reduce((sum, s) => sum + serverUsers(s), 0);
     const here = inRegion.some((s) => s.subChannels.some((c) => joined.has(lower(c.roomKey))));
-    const open = q.length > 0 || (openRegions[region] ?? (region === homeRegion || online > 0 || here));
+    const key = nodeKey(region);
+    const open = q.length > 0 || (openRegions[key] ?? (region === homeRegion || online > 0 || here));
     return (
       <View key={region}>
-        <TouchableOpacity onPress={() => setOpenRegions((o) => ({ ...o, [region]: !open }))} style={styles.region} accessibilityState={{ expanded: open }}>
+        <TouchableOpacity onPress={() => setOpenRegions((o) => ({ ...o, [key]: !open }))} style={styles.region} accessibilityState={{ expanded: open }}>
           <Text style={styles.regionText}>{open ? '▾' : '▸'} {region}</Text>
           {online > 0 && <Text style={styles.detail}>{online} online</Text>}
         </TouchableOpacity>
-        {open && listed.map((s) => serverNode(s, 'tree', 1))}
+        {open && categories}
         {open && inRegion.length === 0 && <Text style={styles.empty}>Connect to the server to load this region.</Text>}
       </View>
     );
@@ -441,6 +557,18 @@ export const ServerBrowser: React.FC<Props> = (props) => {
       <Text style={styles.chipText}>{label}</Text>
     </TouchableOpacity>
   );
+  const childFolders = Array.from(new Set(
+    props.subCategories
+      .filter((f) => f.region === newRegion && f.category === newCategory && f.path.length > newPath.length && startsWith(f.path, newPath))
+      .map((f) => f.path[newPath.length]),
+  ));
+  const badFolder = newFolder.trim().length > 0 && !validFolderName(newFolder);
+  const pickPlace = (region: Region, category: Category) => {
+    setNewRegion(region);
+    setNewCategory(category);
+    setNewPath([]);
+    setNewFolder('');
+  };
   const createModal = (
     <Modal visible={creating} transparent animationType="fade" onRequestClose={closeCreate}>
       {/* Top-anchored and never resized for the keyboard: KeyboardAvoidingView here made Android open and close it in a loop. */}
@@ -449,20 +577,30 @@ export const ServerBrowser: React.FC<Props> = (props) => {
           <View style={styles.card}>
             <Text style={styles.heading}>New Server</Text>
             <Text style={styles.label}>Region</Text>
-            <View style={styles.chips}>{REGIONS.map((r) => chip(r, newRegion === r, () => setNewRegion(r)))}</View>
+            <View style={styles.chips}>{REGIONS.map((r) => chip(r, newRegion === r, () => pickPlace(r, newCategory)))}</View>
             <Text style={styles.label}>Category</Text>
-            <View style={styles.chips}>{CATEGORIES.map((c) => chip(c, newCategory === c, () => setNewCategory(c)))}</View>
+            <View style={styles.chips}>{CATEGORIES.map((c) => chip(c, newCategory === c, () => pickPlace(newRegion, c)))}</View>
+            <Text style={styles.label}>Sub-Category (Optional — up to {MAX_SUBCATEGORY_DEPTH} levels)</Text>
+            <Text style={styles.empty}>{[newCategory, ...newPath].join(' › ')}</Text>
+            <View style={styles.chips}>
+              {newPath.length > 0 && chip('‹ Up', false, () => { setNewPath(newPath.slice(0, -1)); setNewFolder(''); })}
+              {childFolders.map((name) => chip(name, false, () => { setNewPath([...newPath, name]); setNewFolder(''); }))}
+            </View>
+            {newPath.length < MAX_SUBCATEGORY_DEPTH && (
+              <Field placeholder="Or type a new one" maxLength={MAX_SUBCATEGORY_NAME} value={newFolder} onChangeText={setNewFolder} />
+            )}
+            {badFolder && <Text style={styles.error}>{FOLDER_RULE}</Text>}
             <Text style={styles.label}>Server name</Text>
             <Field placeholder="e.g. Dig Crew" maxLength={MAX_SERVER_NAME} value={newName} onChangeText={setNewName} />
             {reservedName && <Text style={styles.error}>{RESERVED}</Text>}
             {longName && <Text style={styles.error}>Too long for the mesh: {MAX_SERVER_NAME} bytes at most.</Text>}
             <Text style={styles.label}>Visibility</Text>
             <View style={styles.chips}>
-              {chip('Public', newVisibility === 'public', () => setNewVisibility('public'))}
+              {chip('Listed', newVisibility === 'listed', () => setNewVisibility('listed'))}
               {chip('Unlisted', newVisibility === 'unlisted', () => setNewVisibility('unlisted'))}
             </View>
             <Text style={styles.empty}>
-              {newVisibility === 'public' ? 'Everyone can browse to it.' : 'Found only by its exact name.'}
+              {newVisibility === 'listed' ? 'Everyone can browse to it.' : 'Found only by its exact name.'}
             </Text>
             <Text style={styles.label}>4-Digit PIN (Optional — leave blank for open)</Text>
             <Field placeholder="Blank = open" keyboardType="number-pad" maxLength={4} secureTextEntry value={newPin} onChangeText={setNewPin} />
@@ -470,7 +608,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
             {message !== '' && <Text style={styles.error}>{message}</Text>}
             <View style={[styles.formRow, { justifyContent: 'flex-end' }]}>
               <Button label="Cancel" color="#1F2430" onPress={closeCreate} />
-              <Button label="Create Server" color="#047857" disabled={busy || newName.trim().length < 2 || reservedName || longName || badPin} onPress={submitServer} />
+              <Button label="Create Server" color="#047857" disabled={busy || newName.trim().length < 2 || reservedName || longName || badPin || badFolder} onPress={submitServer} />
             </View>
           </View>
         </ScrollView>
@@ -484,7 +622,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
         <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <View style={styles.header}>
             <Text style={[styles.heading, { flex: 1 }]}>Servers</Text>
-            {isPro && <Button label="+ New Server" color="#047857" disabled={atServerLimit} onPress={openCreate} />}
+            {isPro && <Button label="+ New Server" color="#047857" disabled={atServerLimit} onPress={() => openCreate()} />}
             <Button label="Close" color="#1F2430" onPress={props.onClose} />
           </View>
           {localSection}
@@ -502,7 +640,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
               </>
             ) : (
               <>
-                {!creating && subFor === null && message !== '' && <Text style={styles.error}>{message}</Text>}
+                {!creating && subFor === null && folderFor === null && message !== '' && <Text style={styles.error}>{message}</Text>}
                 {mine.length > 0 && (
                   <Section title={`MY SERVER (${Math.max(owned, mine.length)}/${MAX_SERVERS_PER_USER})`}>{mine.map((s) => serverNode(s, 'mine', 0, true))}</Section>
                 )}
@@ -537,7 +675,7 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   );
 };
 
-const INDENT = 18;
+const INDENT = 12;
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: '#000000', paddingTop: Platform.OS === 'android' ? StatusBar.currentHeight ?? 24 : 0 },
@@ -554,6 +692,8 @@ const styles = StyleSheet.create({
   nodeLine: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   caret: { color: '#9CA3AF', fontSize: 13, width: 12 },
   serverName: { color: '#FFFFFF', fontSize: 15, fontWeight: '700', flexShrink: 1 },
+  categoryName: { color: '#E5E7EB', fontSize: 14, fontWeight: '700', flexShrink: 1 },
+  folderName: { color: '#FCD34D', fontSize: 14, fontWeight: '600', flexShrink: 1 },
   hash: { color: '#6B7280', fontSize: 15, fontWeight: '700', width: 12 },
   channelName: { color: '#E5E7EB', fontSize: 14, fontWeight: '600', flexShrink: 1 },
   lock: { fontSize: 11 },

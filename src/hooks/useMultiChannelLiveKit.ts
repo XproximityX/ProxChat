@@ -8,6 +8,7 @@ import { LOCAL_TOKENS, MAX_CUSTOM_CHANNELS, Tier, isLocalChannel } from '../type
 import { displayIdentity, matchesWire } from '../utils/participants';
 import { callsignOf, sameNode, wireIdentity } from '../utils/identity';
 import { pinTag } from '../mesh/pinTag';
+import { meshLogger } from '../mesh/meshDebugLogger';
 
 export type { AudioRoute };
 
@@ -111,6 +112,8 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   const micDirty = useRef<Set<Room>>(new Set());
   const micToggledAt = useRef<WeakMap<Room, number>>(new WeakMap());
   const holdUntil = useRef<number>(0);
+  /** Channels whose mic is open only while its button is held. */
+  const talking = useRef<Set<string>>(new Set());
   const configRef = useRef(config);
   configRef.current = config;
 
@@ -221,8 +224,9 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
           autoGainControl: ns,
         });
       }
-    } catch {
+    } catch (err) {
       // Retried by the recovery timer and on reconnect.
+      meshLogger.err('Mic', `${name}: ${(err as Error).message}`);
     } finally {
       micSyncing.current.delete(room);
       micDirty.current.delete(room);
@@ -328,6 +332,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   const leaveChannel = useCallback(
     async (name: string) => {
       if (!memberships.current.delete(name)) return;
+      talking.current.delete(name);
       const room = rooms.current.get(name);
       rooms.current.delete(name);
       remoteSpeakers.current.delete(name);
@@ -507,25 +512,59 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     );
   }, [updateChannels]);
 
+  /** False when the mic may not be used: showing it as live would transmit nothing. */
   const prepareMic = useCallback(async () => {
     if (Platform.OS === 'android') {
-      await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO).catch(() => {});
+      const mic = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO).catch(() => null);
+      if (mic !== null && mic !== PermissionsAndroid.RESULTS.GRANTED) {
+        if (AppState.currentState === 'active') Alert.alert('Microphone', 'Allow microphone access for ProxChat in Settings.');
+        return false;
+      }
       await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT).catch(() => {});
     }
     await ensureAudioSession();
+    return true;
   }, [ensureAudioSession]);
+
+  const setMuted = useCallback(
+    async (name: string, isMuted: boolean) => {
+      // State drives both transports: syncMic for LiveKit, useMeshRelay for the native mesh.
+      updateChannels(prev => prev.map(c => (c.name === name ? { ...c, isMuted } : c)));
+      await syncMic(name);
+    },
+    [syncMic, updateChannels]
+  );
 
   const toggleBroadcast = useCallback(
     async (name: string) => {
       const current = channelsRef.current.find(c => c.name === name);
       if (!current) return;
       const nextMuted = !current.isMuted;
-      if (!nextMuted) await prepareMic();
-      // State drives both transports: syncMic for LiveKit, useMeshRelay for the native mesh.
-      updateChannels(prev => prev.map(c => (c.name === name ? { ...c, isMuted: nextMuted } : c)));
-      await syncMic(name);
+      if (!nextMuted && !(await prepareMic())) return;
+      await setMuted(name, nextMuted);
     },
-    [prepareMic, syncMic, updateChannels]
+    [prepareMic, setMuted]
+  );
+
+  /** Push to talk on a muted channel. Holding a live mic mutes it, like a tap: a slow tap must not be ignored. */
+  const startTalk = useCallback(
+    async (name: string) => {
+      const current = channelsRef.current.find(c => c.name === name);
+      if (!current) return;
+      if (!current.isMuted) return setMuted(name, true);
+      talking.current.add(name);
+      // Released while the permission or audio session was still coming up: the mic must not open afterwards.
+      if (!(await prepareMic()) || !talking.current.has(name)) return;
+      await setMuted(name, false);
+    },
+    [prepareMic, setMuted]
+  );
+
+  const stopTalk = useCallback(
+    async (name: string) => {
+      if (talking.current.delete(name)) await setMuted(name, true);
+    },
+    [setMuted]
   );
 
   const toggleAllListening = useCallback(() => {
@@ -535,10 +574,12 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
 
   const toggleAllBroadcasting = useCallback(async () => {
     const targetMuted = channelsRef.current.some(c => !c.isMuted);
-    if (!targetMuted) await prepareMic();
+    if (!targetMuted && !(await prepareMic())) return;
     updateChannels(prev => prev.map(c => ({ ...c, isMuted: targetMuted })));
     await Promise.all(channelsRef.current.map(c => syncMic(c.name)));
   }, [prepareMic, syncMic, updateChannels]);
+
+  const publishSpeakingRef = useRef(() => {});
 
   // Mesh speaking indicator: native RMS events while a channel has no LiveKit stats to read.
   useEffect(() => {
@@ -548,7 +589,9 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       const rms = typeof evt.rms === 'number' ? evt.rms : 0;
       if (rms < Math.max(0.012, configRef.current.vadThreshold * 0.015)) return;
       if (channelsRef.current.some(c => !c.isMuted && !isRoomLive(c.name))) {
+        const rising = holdUntil.current <= Date.now();
         holdUntil.current = Date.now() + 550;
+        if (rising) publishSpeakingRef.current();
       }
     });
     return () => sub.remove();
@@ -588,6 +631,8 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     setSpeakingUsers(prev => (sameSpeaking(prev, nextSpeaking) ? prev : nextSpeaking));
   }, []);
 
+  publishSpeakingRef.current = publishSpeaking;
+
   // BLE playback indicator: native reports every voice frame it accepted for playback (both platforms, throttled to
   // one event per talker per 100 ms). Shown like a LiveKit talker and cleared ~300 ms after the last frame.
   useEffect(() => {
@@ -620,7 +665,8 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       if (busy) return;
       busy = true;
       try {
-        const minLevel = Math.max(0.01, config.vadThreshold * 0.2);
+        // Linear amplitude: 0.025 (-32 dBFS) at the Balanced preset. The former 0.1 (-20 dBFS) missed normal speech.
+        const minLevel = 0.005 + config.vadThreshold * 0.04;
         for (const [name, room] of Array.from(rooms.current.entries())) {
           const ch = channelsRef.current.find(c => c.name === name);
           if (!ch || ch.isMuted) continue;
@@ -671,6 +717,8 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
     leaveChannel,
     toggleListen,
     toggleBroadcast,
+    startTalk,
+    stopTalk,
     toggleAllListening,
     toggleAllBroadcasting,
     toggleParticipants,

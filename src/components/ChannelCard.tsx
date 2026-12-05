@@ -8,6 +8,9 @@ interface ChannelCardProps {
   isBroadcasting: boolean;
   onToggleListen: () => void;
   onToggleBroadcast: () => void;
+  /** Push to talk: the mic button is being held / was let go. */
+  onTalkStart: () => void;
+  onTalkEnd: () => void;
   onLeave: () => void;
   participants: string[];
   speakingParticipants: string[];
@@ -23,6 +26,8 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
   isBroadcasting,
   onToggleListen,
   onToggleBroadcast,
+  onTalkStart,
+  onTalkEnd,
   onLeave,
   participants,
   speakingParticipants,
@@ -76,10 +81,14 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
 
         <TouchableOpacity
           onPress={onToggleBroadcast}
+          onLongPress={onTalkStart}
+          delayLongPress={250}
+          onPressOut={onTalkEnd}
+          accessibilityHint="Tap to toggle the mic, or hold to talk"
           style={[styles.controlBtn, isBroadcasting ? styles.micActive : styles.controlMuted]}
         >
           <Text style={[styles.controlLabel, isBroadcasting ? styles.micText : styles.mutedText]}>
-            {isBroadcasting ? 'Mic Live' : 'Mic Muted'}
+            {isBroadcasting ? 'Mic Live' : 'Mic Muted · Hold to Talk'}
           </Text>
         </TouchableOpacity>
       </View>

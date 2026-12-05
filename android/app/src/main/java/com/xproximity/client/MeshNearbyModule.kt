@@ -1282,7 +1282,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             while (alive(gen)) {
                 val tick = SystemClock.uptimeMillis()
                 if (tick - lastDiag >= 1000) emitDiag(tick)
-                val isGw = endpointName.startsWith("GW:")
+                // Alpha and Bravo have no LiveKit track: the mesh is their only mic owner, gateway or not.
+                val local = activeChannel.equals("Alpha", true) || activeChannel.equals("Bravo", true)
+                val isGw = endpointName.startsWith("GW:") && !local
                 // A gateway with no mesh neighbours has nobody to send to: leave the mic to LiveKit.
                 val shouldCapture = loopbackActive || (micLive && activeChannel.isNotEmpty() && (!isGw || readyLinks > 0 || tapLocal))
                 wantMic = shouldCapture
