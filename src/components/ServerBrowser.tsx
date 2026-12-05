@@ -27,6 +27,9 @@ import {
 } from '../services/servers';
 import { LOCAL_TOKENS, Tier, isLocalChannel } from '../types/session';
 import { utf8Length } from '../utils/identity';
+import { matchesWire } from '../utils/participants';
+import type { MeshPeer } from '../mesh/MeshRelayManager';
+import { RadarRoom, RelayNodeScreen } from '../screens/RelayNodeScreen';
 import { localRegion } from '../utils/region';
 import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
 import { AccountModal } from '../screens/AccountModal';
@@ -75,6 +78,15 @@ interface Props {
   onPinUnlocked: (room: string, pin: string) => void;
   /** Resolves once the tree has been fetched again. */
   onRefresh: () => Promise<void>;
+  /** For the Mesh Radar. */
+  callsign: string;
+  deviceTag?: string;
+  meshPeers: readonly MeshPeer[];
+  meshOn: boolean;
+  serverReachable: boolean;
+  carrying: string[];
+  /** Every channel the server last listed. */
+  listedRooms: readonly { name: string; hasPin: boolean }[];
 }
 
 const lower = (s: string) => s.toLowerCase();
@@ -161,10 +173,14 @@ export const ServerBrowser: React.FC<Props> = (props) => {
   const [busy, setBusy] = useState(false);
   /** Shown from inside this modal: iOS cannot present a second sibling modal over it. */
   const [showAccount, setShowAccount] = useState(false);
+  const [showRadar, setShowRadar] = useState(false);
+  /** The account sheet was opened by a Pro feature. */
+  const [wantsUpgrade, setWantsUpgrade] = useState(false);
 
   useEffect(() => {
     if (visible) return;
     setShowAccount(false);
+    setShowRadar(false);
     setQuery('');
     setFound(null);
     setPinFor(null);
@@ -541,6 +557,60 @@ export const ServerBrowser: React.FC<Props> = (props) => {
     );
   };
 
+  /** The full name behind a 24-byte mesh channel field, with whether it needs a PIN. */
+  const resolveRoom = (wire: string): RadarRoom | null => {
+    const known = [
+      ...props.localRooms,
+      ...props.nearby,
+      ...treeServers.flatMap((s) => s.subChannels.map((c) => ({ name: c.roomKey, hasPin: s.hasPin }))),
+      ...props.listedRooms,
+      ...props.history.map((e) => ({ name: e.room, hasPin: e.hasPin })),
+      ...joinedRooms.map((name) => ({ name, hasPin: false })),
+    ];
+    const hit = known.find((r) => lower(r.name) === lower(wire.trim())) ?? known.find((r) => matchesWire(wire, wire, r.name));
+    if (hit) return { name: hit.name, hasPin: hit.hasPin };
+    // A cut-off name that nothing explains cannot be joined.
+    return utf8Length(wire) >= 24 ? null : { name: wire.trim(), hasPin: false };
+  };
+
+  const joinFromRadar = async (room: RadarRoom, typed: string): Promise<BrowserJoinResult> => {
+    let result: BrowserJoinResult = 'joined';
+    if (joined.has(lower(room.name))) props.onFocus(room.name);
+    else {
+      const usePin = typed || cachedPin(room.name);
+      if (room.hasPin && !usePin) return 'locked';
+      result = await props.onJoin(room.name, usePin, room.hasPin || Boolean(typed));
+    }
+    if (result === 'joined') {
+      setShowRadar(false);
+      // iOS cannot dismiss both modals in one step.
+      setTimeout(props.onClose, Platform.OS === 'ios' ? 450 : 0);
+    }
+    return result;
+  };
+
+  const openUpgrade = () => {
+    setWantsUpgrade(true);
+    setShowAccount(true);
+  };
+
+  const radarTrigger = isPro ? (
+    <TouchableOpacity onPress={() => setShowRadar(true)} accessibilityRole="button" style={styles.radar}>
+      <Text style={styles.radarIcon}>◎</Text>
+      <View style={{ flex: 1 }}>
+        <Text style={styles.radarTitle}>Mesh Radar</Text>
+        <Text style={styles.detail}>
+          {props.meshOn ? `${props.meshPeers.length} peer${props.meshPeers.length === 1 ? '' : 's'} in range` : 'BLE mesh is off'}
+        </Text>
+      </View>
+      <Text style={styles.radarIcon}>›</Text>
+    </TouchableOpacity>
+  ) : (
+    <TouchableOpacity onPress={openUpgrade} accessibilityRole="button" accessibilityLabel="Mesh Radar, a Pro feature" style={styles.radarPreview}>
+      <Text style={styles.radarPreviewText}>◎ Mesh Radar · PRO</Text>
+    </TouchableOpacity>
+  );
+
   /** Alpha and Bravo stay above the scrolling tree, one tap away. */
   const localSection = (
     <View style={styles.quick}>
@@ -678,12 +748,13 @@ export const ServerBrowser: React.FC<Props> = (props) => {
           <View style={styles.header}>
             <Text style={[styles.heading, { flex: 1 }]}>Servers</Text>
             {isPro && <Button label="+ New Server" disabled={atServerLimit} onPress={() => openCreate()} />}
-            {tier === 'free' && <UpgradeBanner onPress={() => setShowAccount(true)} />}
+            {tier === 'free' && <UpgradeBanner onPress={openUpgrade} />}
             <Button label="Close" onPress={props.onClose} />
           </View>
           {localSection}
           <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.tree}>
             {nearbySection}
+            {radarTrigger}
             {!isPro ? (
               <>
                 {tier === 'free' && (
@@ -727,11 +798,29 @@ export const ServerBrowser: React.FC<Props> = (props) => {
           </ScrollView>
         </KeyboardAvoidingView>
         {createModal}
+        <Modal visible={showRadar && isPro} animationType="slide" onRequestClose={() => setShowRadar(false)}>
+          <RelayNodeScreen
+            label={props.callsign}
+            deviceTag={props.deviceTag}
+            peers={props.meshPeers}
+            meshOn={props.meshOn}
+            online={props.serverReachable}
+            carrying={props.carrying}
+            onExit={() => setShowRadar(false)}
+            interactive={{
+              rooms: [...props.localRooms, ...props.nearby],
+              joinedRooms,
+              resolve: resolveRoom,
+              onJoin: joinFromRadar,
+            }}
+          />
+        </Modal>
         <AccountModal
           visible={showAccount}
           tier={isPro ? 'pro' : 'free'}
-          onClose={() => setShowAccount(false)}
+          onClose={() => { setShowAccount(false); setWantsUpgrade(false); }}
           onDeleteAccount={props.onDeleteAccount}
+          startUpgrade={wantsUpgrade}
         />
       </SafeAreaView>
     </Modal>
@@ -778,6 +867,11 @@ const styles = StyleSheet.create({
   leavePill: { borderColor: colors.dangerBorder, backgroundColor: colors.dangerSoft },
   leaveText: { color: colors.dangerText, fontSize: 11, fontWeight: '700' },
   actions: { flexDirection: 'row', flexWrap: 'wrap', gap: space.sm, paddingVertical: space.xs },
+  radar: { flexDirection: 'row', alignItems: 'center', gap: space.md, minHeight: size.input, paddingHorizontal: space.md, paddingVertical: space.sm, borderRadius: radius.md, borderWidth: 1, borderColor: colors.gold, backgroundColor: colors.bg },
+  radarIcon: { color: colors.gold, fontSize: 20 },
+  radarTitle: { color: colors.gold, fontSize: 14, fontWeight: '800' },
+  radarPreview: { alignSelf: 'flex-start', height: size.compact, justifyContent: 'center', paddingHorizontal: space.md, borderRadius: radius.pill, borderWidth: hairline, borderColor: colors.borderStrong },
+  radarPreviewText: { color: colors.textMuted, fontSize: 12, fontWeight: '700' },
   bleBadge: { color: colors.accentText, fontSize: 10, fontWeight: '800', paddingRight: space.sm },
   formCard: { backgroundColor: colors.surface1, borderWidth: hairline, borderColor: colors.warn, borderRadius: radius.md, padding: space.md, gap: space.sm, marginVertical: space.xs },
   formTitle: { color: colors.warnText, fontSize: 13, fontWeight: '700' },

@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, Alert, Modal, Platform, SafeAreaView, ScrollView, StatusBar, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { StoredAccount, getDevice, readAccount } from '../services/account';
 import { isLifetime, leaseMaxDevices, leaseTier, perpetualOf, verifyLease } from '../services/lease';
-import { purchaseMonthly } from '../services/storePurchase';
+import { UpgradePanel } from '../components/UpgradePanel';
 import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
 
 interface Props {
@@ -11,8 +11,11 @@ interface Props {
   onClose: () => void;
   /** Resolves with what went wrong, or '' once the account is gone. */
   onDeleteAccount: () => Promise<string>;
+  /** Opened from a Pro feature: show the Upgrade screen at once. */
+  startUpgrade?: boolean;
 }
 
+/** The App Store and Play Console names of this platform. */
 const STORE_NAME = Platform.OS === 'ios' ? 'App Store' : 'Google Play';
 
 const Row: React.FC<{ label: string; value: string; first?: boolean }> = ({ label, value, first }) => (
@@ -22,13 +25,12 @@ const Row: React.FC<{ label: string; value: string; first?: boolean }> = ({ labe
   </View>
 );
 
-export const AccountModal: React.FC<Props> = ({ visible, tier, onClose, onDeleteAccount }) => {
+export const AccountModal: React.FC<Props> = ({ visible, tier, onClose, onDeleteAccount, startUpgrade = false }) => {
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState('');
   const [account, setAccount] = useState<StoredAccount | null>(null);
   const [deviceId, setDeviceId] = useState('');
   const [showUpgrade, setShowUpgrade] = useState(false);
-  const [message, setMessage] = useState('');
 
   const load = async () => {
     setDeviceId((await getDevice()).deviceId);
@@ -37,12 +39,11 @@ export const AccountModal: React.FC<Props> = ({ visible, tier, onClose, onDelete
 
   useEffect(() => {
     if (!visible) return;
-    setMessage('');
-    setShowUpgrade(false);
+    setShowUpgrade(startUpgrade);
     setDeleteError('');
   }, [visible]);
 
-  // Separate, so that a tier change does not wipe the message that announces it.
+  // Separate, so that a tier change does not close the Upgrade screen.
   useEffect(() => {
     if (visible) load();
   }, [visible, tier]);
@@ -54,7 +55,7 @@ export const AccountModal: React.FC<Props> = ({ visible, tier, onClose, onDelete
   const plan = !pro ? 'T1 FREE' : account && isLifetime(account) ? 'T3 LIFETIME' : 'T2 PRO';
   const slot = trusted ? trusted.allowedDeviceIds.indexOf(deviceId) + 1 : 0;
   const maxDevices = account ? leaseMaxDevices(account) : 1;
-  const subscribe = async () => setMessage((await purchaseMonthly()).message);
+  const lifetime = Boolean(account && pro && isLifetime(account));
 
   const runDelete = async () => {
     setDeleting(true);
@@ -119,22 +120,13 @@ export const AccountModal: React.FC<Props> = ({ visible, tier, onClose, onDelete
             )}
           </View>
 
-          {!pro && !showUpgrade && (
+          {!showUpgrade && (
             <TouchableOpacity onPress={() => setShowUpgrade(true)} style={styles.primary}>
-              <Text style={styles.primaryText}>Upgrade to T2 PRO</Text>
+              <Text style={styles.primaryText}>{lifetime ? 'Restore Purchases' : pro ? 'Upgrade / Restore Purchases' : 'Upgrade to Pro'}</Text>
             </TouchableOpacity>
           )}
-
-          {!pro && showUpgrade && (
-            <View style={[styles.box, styles.upgrade]}>
-              <Text style={styles.upgradeTitle}>T2 PRO • 1 device</Text>
-              <TouchableOpacity onPress={subscribe} style={styles.primary}>
-                <Text style={styles.primaryText}>Subscribe with {STORE_NAME}</Text>
-              </TouchableOpacity>
-            </View>
-          )}
-
-          {message !== '' && <Text style={styles.notice}>{message}</Text>}
+          {/* Only while visible: it connects to the store. */}
+          {visible && showUpgrade && <UpgradePanel lifetime={lifetime} onChanged={load} />}
 
           <View style={styles.security}>
             <Text style={styles.sectionTitle}>SECURITY</Text>
@@ -162,8 +154,6 @@ const styles = StyleSheet.create({
   rowLabel: { color: colors.textMuted, fontSize: 13 },
   rowValue: { color: colors.text, fontSize: 13, fontWeight: '700', flexShrink: 1, textAlign: 'right', ...tabular },
   notice: { color: colors.warnText, fontSize: 13 },
-  upgrade: { paddingVertical: space.lg, gap: space.md },
-  upgradeTitle: { color: colors.text, fontSize: 15, fontWeight: '700' },
   security: { gap: space.sm, marginTop: space.lg },
   sectionTitle: { color: colors.textMuted, fontSize: 12, fontWeight: '700', letterSpacing: 0.5 },
   danger: { height: size.input, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: colors.danger, backgroundColor: colors.dangerSoft },

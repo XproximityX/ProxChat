@@ -30,8 +30,9 @@ export const FolderBadge: React.FC<{ open: boolean }> = ({ open }) => (
   <View style={styles.badge}>
     <Text style={styles.chevron}>{open ? '▾' : '▸'}</Text>
     <View style={styles.folder}>
-      <View style={styles.folderTab} />
-      <View style={[styles.folderBody, open && styles.folderOpen]} />
+      <View style={[styles.folderTab, { borderColor: open ? colors.gold : colors.folderOutline }]} />
+      <View style={[styles.folderBody, { borderColor: open ? colors.gold : colors.folderOutline }]} />
+      {open && <View style={styles.folderFlap} />}
     </View>
   </View>
 );
@@ -44,9 +45,10 @@ const styles = StyleSheet.create({
   wave: { position: 'absolute', left: -5, width: 10, height: 10, borderRadius: 5, borderWidth: 1.5, borderColor: 'transparent' },
   waveFar: { left: -6, width: 16, height: 16, borderRadius: 8 },
   badge: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  chevron: { color: colors.folder, fontSize: 13, width: 11 },
+  chevron: { color: colors.folderOutline, fontSize: 13, width: 11 },
   folder: { width: 17, height: 14 },
-  folderTab: { width: 8, height: 3, backgroundColor: colors.folder, borderTopLeftRadius: 2, borderTopRightRadius: 2 },
-  folderBody: { width: 17, height: 11, borderRadius: 2, borderTopLeftRadius: 0, borderWidth: 1.5, borderColor: colors.folder, backgroundColor: colors.folder },
-  folderOpen: { backgroundColor: 'transparent' },
+  folderTab: { width: 8, height: 4, marginBottom: -1.5, borderWidth: 1.5, borderBottomWidth: 0, borderTopLeftRadius: 2, borderTopRightRadius: 2 },
+  folderBody: { width: 17, height: 11, borderWidth: 1.5, borderRadius: 2, borderTopLeftRadius: 0 },
+  // The front of an open folder, leaning out over its back.
+  folderFlap: { position: 'absolute', left: 2, bottom: 0, width: 16, height: 7, borderWidth: 1.5, borderRadius: 1.5, borderColor: colors.gold, backgroundColor: colors.bg, transform: [{ skewX: '-20deg' }] },
 });

@@ -6,16 +6,21 @@ import {
   Platform,
   SafeAreaView,
   StatusBar,
+  KeyboardAvoidingView,
+  ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import type { BrowserJoinResult } from '../components/ServerBrowser';
 import { useHeartbeat } from '../hooks/useHeartbeat';
 import type { MeshPeer } from '../mesh/MeshRelayManager';
 import { MAX_RELAY_PROXIES } from '../mesh/WanBridge';
 import { RelayEvent, RelayPeer, useRelayStats } from '../mesh/useRelayStats';
 import { PROXNODE_HOST } from '../config/serverEndpoints';
+import { roomLabel } from '../services/servers';
 import { callsignOf, sameNode, splitNode } from '../utils/identity';
 import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
 
@@ -41,6 +46,27 @@ const SIM_PEERS: RelayPeer[] = ([
 ] as const).map(([name, hops, rssi]) => ({ id: `sim-${name}`, name, role: 'peer', channel: 'Site/Main', hops, rssi }));
 const SIM_BRIDGED = SIM_PEERS.map((p) => callsignOf(p.name));
 
+/** The Mesh Radar's preview: peers spread over local and server channels, and two idle relays. */
+const SIM_CHANNELS = ['Alpha', 'Alpha', 'Bravo', '', 'Bravo', 'ProxNode/Demo', 'ProxNode/Demo', ''];
+const SIM_RADAR_PEERS: RelayPeer[] = SIM_PEERS.map((p, i) => ({ ...p, channel: SIM_CHANNELS[i] }));
+const isSimulatedRoom = (name: string) => name.startsWith('ProxNode/');
+
+export interface RadarRoom {
+  name: string;
+  hasPin: boolean;
+}
+
+/** Turns the relay's own display into the Mesh Radar, from which channels are joined. */
+export interface RadarControls {
+  /** Channels known to be nearby, offered even when no peer on the map is on them. */
+  rooms: readonly RadarRoom[];
+  joinedRooms: readonly string[];
+  /** The channel a peer's mesh channel field stands for; null if it cannot be told. */
+  resolve: (wire: string) => RadarRoom | null;
+  /** `pin` is what was typed here, '' if nothing. */
+  onJoin: (room: RadarRoom, pin: string) => Promise<BrowserJoinResult>;
+}
+
 interface Point { x: number; y: number }
 
 interface RelayNodeScreenProps {
@@ -54,6 +80,7 @@ interface RelayNodeScreenProps {
   /** Pro users whose channel this phone is carrying to WAN. */
   carrying: string[];
   onExit: () => void;
+  interactive?: RadarControls;
 }
 
 const bare = (name: string) => name.replace(/^(GW|P2P):/, '');
@@ -172,15 +199,16 @@ function layout(peers: RelayPeer[], center: Point, inner: number, outer: number)
 }
 
 export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
-  label, deviceTag, peers: meshPeers, meshOn, online, carrying, onExit,
+  label, deviceTag, peers: meshPeers, meshOn, online, carrying, onExit, interactive,
 }) => {
+  const simPeers = interactive ? SIM_RADAR_PEERS : SIM_PEERS;
   const stats = useRelayStats(meshPeers);
   /** Display only: the radio and the bridge carry on underneath. */
   const [simulate, setSimulate] = useState(false);
   const [sim, setSim] = useState<{ tick: number; seen: Record<string, number> }>({ tick: 0, seen: {} });
   const active = simulate || meshOn;
   const real = meshOn ? [...stats.peers].sort((a, b) => (a.id < b.id ? -1 : 1)) : [];
-  const peers = simulate ? SIM_PEERS.map((p) => ({ ...p, seenAt: sim.seen[p.id] })) : real;
+  const peers = simulate ? simPeers.map((p) => ({ ...p, seenAt: sim.seen[p.id] })) : real;
   const shown = peers.slice(0, MAX_NODES);
   const bridged = simulate ? SIM_BRIDGED : carrying;
   const gatewayOnline = simulate || (online && meshOn);
@@ -244,7 +272,7 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
   // Simulated packets take turns going up to the gateway and coming down from it.
   useEffect(() => {
     if (!simulate || sim.tick === 0 || !canvas.width) return;
-    const peer = SIM_PEERS[(sim.tick - 1) % SIM_PEERS.length];
+    const peer = simPeers[(sim.tick - 1) % simPeers.length];
     const parent = parentOf(peer);
     const up = [positions.get(peer.id) as Point, ...(parent ? [parent] : []), center, gateway];
     const path = sim.tick % 2 ? up : up.reverse();
@@ -257,17 +285,58 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
     setSim({ tick: 0, seen: {} });
     setPulses([]);
     setSelectedId(null);
+    setPinRoom(null);
+    setNotice('');
   };
   const selected = peers.find((p) => p.id === selectedId);
   const seen = selected?.seenAt === undefined ? '—' : `${Math.max(0, Math.round((now - selected.seenAt) / 1000))}s ago`;
   const isCarried = (p: RelayPeer) => bridged.some((name) => sameNode(bare(p.name), name));
+  /** Gold on the radar: gateways, and relays that sit on no channel. */
+  const isRelay = (p: RelayPeer) => p.role === 'gateway' || !p.channel;
+
+  const roomOf = (wire: string): RadarRoom | null =>
+    !wire ? null : simulate && isSimulatedRoom(wire) ? { name: wire, hasPin: false } : interactive?.resolve(wire) ?? null;
+  /** Channels in reach, with how many peers on the map are on each. */
+  const channels = new Map<string, RadarRoom & { peers: number }>();
+  if (interactive) {
+    for (const room of simulate ? [] : interactive.rooms) channels.set(room.name.toLowerCase(), { ...room, peers: 0 });
+    for (const p of peers) {
+      const room = roomOf(p.channel);
+      if (!room) continue;
+      const key = room.name.toLowerCase();
+      channels.set(key, { ...room, peers: (channels.get(key)?.peers ?? 0) + 1 });
+    }
+  }
+  const isJoined = (name: string) => Boolean(interactive?.joinedRooms.some((r) => r.toLowerCase() === name.toLowerCase()));
+
+  const [pinRoom, setPinRoom] = useState<RadarRoom | null>(null);
+  const [pin, setPin] = useState('');
+  const [notice, setNotice] = useState('');
+  const [joining, setJoining] = useState(false);
+  const join = async (room: RadarRoom, typed = '') => {
+    if (!interactive || joining) return;
+    if (isSimulatedRoom(room.name)) return setNotice(`${room.name} is simulated: there is nothing to join.`);
+    setNotice('');
+    setJoining(true);
+    try {
+      // 'joined' closes the radar from outside.
+      if ((await interactive.onJoin(room, typed)) === 'locked') {
+        setPinRoom(room);
+        setPin('');
+        if (typed) setNotice('Wrong PIN.');
+      }
+    } finally {
+      setJoining(false);
+    }
+  };
+  const selectedRoom = selected ? roomOf(selected.channel) : null;
 
   return (
     <SafeAreaView style={styles.screen}>
       <View style={styles.header}>
-        <Text style={styles.title}>RELAY NODE</Text>
+        <Text style={styles.title}>{interactive ? 'MESH RADAR' : 'RELAY NODE'}</Text>
         <Text numberOfLines={1} style={[styles.subtitle, simulate && { color: GOLD }]}>
-          {simulate ? 'SIMULATED DATA • not live' : 'Live mesh topology • no mic, no playback'}
+          {simulate ? 'SIMULATED DATA • not live' : interactive ? 'Tap a peer or channel to join it' : 'Live mesh topology • no mic, no playback'}
         </Text>
       </View>
 
@@ -276,7 +345,7 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
           ['PEERS IN MESH', String(peers.length), CYAN],
           ['PACKETS RELAYED', relayed === null ? '—' : String(relayed), GOLD],
           ['GATEWAY LINK', gatewayOnline ? 'ONLINE' : 'OFFLINE', gatewayOnline ? GREEN : colors.warn],
-          ['RELAY UPTIME', duration(Math.floor((now - startedRef.current) / 1000)), colors.text],
+          [interactive ? 'RADAR OPEN' : 'RELAY UPTIME', duration(Math.floor((now - startedRef.current) / 1000)), colors.text],
         ] as const).map(([name, value, color]) => (
           <View key={name} style={styles.stat}>
             <Text numberOfLines={1} adjustsFontSizeToFit style={[styles.statValue, { color }]}>{value}</Text>
@@ -286,7 +355,7 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
       </View>
 
       <View style={styles.toolbar}>
-        <Text style={styles.capacity}>{bridged.length} / {MAX_RELAY_PROXIES} BRIDGED</Text>
+        <Text style={styles.capacity}>{interactive ? `${channels.size} CHANNELS` : `${bridged.length} / ${MAX_RELAY_PROXIES} BRIDGED`}</Text>
         <TouchableOpacity
           onPress={toggleSimulate}
           hitSlop={8}
@@ -326,11 +395,11 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
             )}
 
             <Animated.View style={[styles.center, { left: center.x - CENTER_SIZE / 2, top: center.y - CENTER_SIZE / 2, transform: [{ scale: beat }] }]}>
-              <Text style={styles.centerTitle}>THIS RELAY</Text>
+              <Text style={styles.centerTitle}>{interactive ? 'YOU' : 'THIS RELAY'}</Text>
               <Text numberOfLines={1} style={styles.centerLabel}>{label}</Text>
               {Boolean(deviceTag) && <Text style={styles.nodeMeta}>#{deviceTag}</Text>}
               <Text style={[styles.centerStatus, { color: active ? GREEN : colors.warn }]}>
-                {simulate ? 'SIMULATION' : meshOn ? 'RELAY ACTIVE' : 'MESH OFF'}
+                {simulate ? 'SIMULATION' : meshOn ? (interactive ? 'MESH ON' : 'RELAY ACTIVE') : 'MESH OFF'}
               </Text>
             </Animated.View>
 
@@ -340,11 +409,11 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
               return (
                 <TouchableOpacity
                   key={p.id}
-                  onPress={() => setSelectedId(on ? null : p.id)}
+                  onPress={() => { setSelectedId(on ? null : p.id); setPinRoom(null); setNotice(''); }}
                   accessibilityRole="button"
                   accessibilityLabel={`Peer ${callsignOf(bare(p.name))}, ${p.hops} hop`}
                   accessibilityState={{ selected: on }}
-                  style={[styles.node, { left: at.x - NODE_W / 2, top: at.y - NODE_H / 2, borderColor: p.role === 'gateway' ? GREEN : CYAN }, on && styles.nodeOn]}
+                  style={[styles.node, { left: at.x - NODE_W / 2, top: at.y - NODE_H / 2, borderColor: interactive ? (isRelay(p) ? GOLD : CYAN) : p.role === 'gateway' ? GREEN : CYAN }, on && styles.nodeOn]}
                 >
                   <Text numberOfLines={1} style={styles.nodeName}>{callsignOf(bare(p.name))}</Text>
                   <Text numberOfLines={1} style={styles.nodeMeta}>{p.hops}H • {channelTag(p)}</Text>
@@ -361,6 +430,7 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
         </Text>
       )}
 
+      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       {selected && (
         <TouchableOpacity onPress={() => setSelectedId(null)} accessibilityLabel="Close peer details" style={styles.detail}>
           {([
@@ -377,9 +447,60 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
         </TouchableOpacity>
       )}
 
+      {interactive && selected && (
+        <View style={styles.joinRow}>
+          <Text numberOfLines={1} style={styles.joinName}>
+            {selectedRoom ? roomLabel(selectedRoom.name) : selected.channel ? 'Channel name not known yet' : 'Relay · on no channel'}
+          </Text>
+          {selectedRoom && (
+            <TouchableOpacity disabled={joining} onPress={() => join(selectedRoom)} accessibilityRole="button" style={styles.joinButton}>
+              <Text style={styles.joinText}>{isJoined(selectedRoom.name) ? 'Go to Channel' : 'Join Channel'}</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      )}
+
+      {interactive && (
+        <ScrollView horizontal keyboardShouldPersistTaps="handled" showsHorizontalScrollIndicator={false} style={styles.channelBar} contentContainerStyle={styles.channels}>
+          {Array.from(channels.values()).sort((a, b) => b.peers - a.peers).map((room) => (
+            <TouchableOpacity
+              key={room.name}
+              disabled={joining}
+              onPress={() => join(room)}
+              accessibilityRole="button"
+              accessibilityLabel={`Join ${roomLabel(room.name)}`}
+              style={[styles.channel, isJoined(room.name) && { borderColor: GREEN }]}
+            >
+              <Text style={styles.nodeName}>{roomLabel(room.name)}{room.hasPin ? ' 🔒' : ''}</Text>
+              <Text style={styles.nodeMeta}>{isJoined(room.name) ? 'JOINED' : room.peers > 0 ? `${room.peers} on map` : 'nearby'}</Text>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
+      )}
+
+      {pinRoom && (
+        <View style={styles.joinRow}>
+          <TextInput
+            style={styles.pinInput}
+            placeholder={`PIN for ${roomLabel(pinRoom.name)}`}
+            placeholderTextColor={colors.textDim}
+            keyboardType="number-pad"
+            secureTextEntry
+            autoFocus
+            value={pin}
+            onChangeText={setPin}
+          />
+          <TouchableOpacity disabled={joining || !pin.trim()} onPress={() => join(pinRoom, pin.trim())} style={styles.joinButton}>
+            <Text style={styles.joinText}>Join</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+      {notice !== '' && <Text style={styles.scanning}>{notice}</Text>}
+
       <TouchableOpacity onPress={onExit} accessibilityRole="button" style={styles.exit}>
-        <Text style={styles.exitText}>Exit Relay Mode</Text>
+        <Text style={styles.exitText}>{interactive ? 'Close Radar' : 'Exit Relay Mode'}</Text>
       </TouchableOpacity>
+      </KeyboardAvoidingView>
     </SafeAreaView>
   );
 };
@@ -417,6 +538,14 @@ const styles = StyleSheet.create({
   detail: { flexDirection: 'row', gap: space.sm, marginHorizontal: space.md, padding: space.md, borderRadius: radius.pill, borderWidth: 1, borderColor: GOLD, backgroundColor: colors.bg },
   detailItem: { flex: 1, alignItems: 'center' },
   detailValue: { color: colors.text, fontSize: 12, fontWeight: '700', ...tabular },
+  joinRow: { flexDirection: 'row', alignItems: 'center', gap: space.sm, paddingHorizontal: space.md, paddingTop: space.sm },
+  joinName: { flex: 1, color: colors.text, fontSize: 13, fontWeight: '700' },
+  joinButton: { height: size.control, justifyContent: 'center', paddingHorizontal: space.lg, borderRadius: radius.md, borderWidth: 1, borderColor: GOLD, backgroundColor: colors.warnSoft },
+  joinText: { color: GOLD, fontSize: 13, fontWeight: '800' },
+  channelBar: { flexGrow: 0 },
+  channels: { gap: space.sm, paddingHorizontal: space.md, paddingTop: space.sm },
+  channel: { minHeight: size.control, justifyContent: 'center', alignItems: 'center', paddingHorizontal: space.md, borderRadius: radius.pill, borderWidth: 1, borderColor: colors.borderStrong, backgroundColor: colors.surface1 },
+  pinInput: { flex: 1, height: size.control, paddingHorizontal: space.md, borderRadius: radius.sm, borderWidth: 1, borderColor: colors.borderSubtle, color: colors.text },
   exit: { height: size.input, margin: space.md, marginBottom: space.xl, alignItems: 'center', justifyContent: 'center', borderRadius: radius.md, borderWidth: 1, borderColor: GOLD, backgroundColor: colors.warnSoft },
   exitText: { color: GOLD, fontSize: 15, fontWeight: '800' },
 });

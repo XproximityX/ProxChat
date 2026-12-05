@@ -39,7 +39,8 @@
                                                      "android.permission.ACCESS_FINE_LOCATION",
                                                      "android.permission.ACCESS_COARSE_LOCATION",
                                                      "android.permission.BLUETOOTH_SCAN",
-                                                     "android.permission.BLUETOOTH_ADVERTISE"
+                                                     "android.permission.BLUETOOTH_ADVERTISE",
+                                                     "com.android.vending.BILLING"
                                                  ],
                                  "blockedPermissions":  [
                                                      "android.permission.NEARBY_WIFI_DEVICES"
@@ -61,7 +62,8 @@
                                                          "enableMinifyInReleaseBuilds":  false
                                                      }
                                      }
-                                 ]
+                                 ],
+                                "expo-iap"
                              ],
                  "extra":  {
                                "eas":  {

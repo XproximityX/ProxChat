@@ -34,6 +34,7 @@ import { MAIN, VoiceServer, parseServers, roomLabel, serverNameOf, subNameOf } f
 import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
 import { useHeartbeat } from '../hooks/useHeartbeat';
 import { UpgradeBanner } from '../components/UpgradeBanner';
+import { configureStore } from '../services/storePurchase';
 import { eraseLocalData, forgetQuota, requestAccountDeletion } from '../services/accountDeletion';
 import { LOCAL_TOKENS, LOCAL_CHANNELS, MAX_FREE_PER_CHANNEL, Session, isLocalChannel, utcDay } from '../types/session';
 
@@ -140,6 +141,16 @@ export const HomeScreen: React.FC = () => {
       forceLogoutRef.current(r.code);
     }
   }, [syncPlan]);
+  // Store purchases: renewals and unfinished purchases are verified while signed in, and applied without a new sign-in.
+  const storeToken = session && session.tier !== 'relay' ? session.authToken : '';
+  useEffect(() => configureStore({
+    authToken: storeToken,
+    onGranted: async () => {
+      const account = await readAccount();
+      if (account) applyTier(leaseTier(account), null);
+      await syncPlan();
+    },
+  }), [storeToken, applyTier, syncPlan]);
   // A signed revocation list named our account, from the server or from a BLE neighbour.
   useEffect(() => onSteppedDown(async () => {
     const account = await readAccount();
@@ -1091,6 +1102,13 @@ export const HomeScreen: React.FC = () => {
       onTogglePin={memory.togglePin}
       onPinUnlocked={memory.setPin}
       onRefresh={refreshNow}
+      callsign={session.username}
+      deviceTag={session.deviceTag}
+      meshPeers={meshState.peers}
+      meshOn={meshState.manualOverride !== 'off'}
+      serverReachable={meshState.isServerReachable}
+      carrying={carrying}
+      listedRooms={serverRooms}
     />
 
     <SocialModal

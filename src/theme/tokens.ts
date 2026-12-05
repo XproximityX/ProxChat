@@ -34,6 +34,8 @@ export const colors = {
   /** Category and sub-category rows: cyan, so they never read as a gold (silent) voice channel. */
   folder: '#06B6D4',
   folderText: '#C5E4EA',
+  /** Thin outline of a closed folder; an open one is gold. */
+  folderOutline: '#94A3B8',
   /** Tree guide lines. */
   rail: '#22262E',
   /** Voice channel pills in the tree. */
