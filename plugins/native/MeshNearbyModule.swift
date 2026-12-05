@@ -96,7 +96,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var mcConnected = Set<String>()
   private var mcFound: [String: (MCPeerID, UInt32)] = [:]   // browsed peers (id, discovery nonce)
   private var mcNonce: UInt32 = 0
-  private var mcTx = 0; private var mcRx = 0; private var mcSendErrLogged = false
+  private var mcSendErrLogged = false
 
   private let serviceUUID = CBUUID(string: "7B4A0001-574F-524B-4241-4E4400000001")
   private let charUUID    = CBUUID(string: "7B4A0002-574F-524B-4241-4E4400000002")
@@ -248,14 +248,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var webRtcSince: TimeInterval = 0
   private var webRtcLiveAt: TimeInterval = 0
 
-  // Diagnostics, sent to JS once a second as MeshAudioDiag and shown in the Mesh Diagnostics header. Counters are
-  // under audioLock; dRebuilds, dLastErr and diagTick belong to audioQueue.
-  private var dTapBufs = 0, dTapLive = 0, dRtcBufs = 0, dRtcLive = 0, dTxFrames = 0, dRxVoiced = 0, dRxSilent = 0
-  private var dMicTotal = 0
-  private var dPeakRms: Double = 0
-  private var dRebuilds = 0
-  private var dLastErr = ""
-  private var diagTick = 0                  // audioQueue
   // bleQueue: per-talker noise floor for the RX speaking gate.
   private var rxFloor: [String: Double] = [:]
   private let rxVoiceRms = 0.010            // -40 dBFS: an open mic in a quiet room stays below this
@@ -318,24 +310,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private var sampleAccum: [Int16] = []; private var helloTimer: DispatchSourceTimer?
   private var hasListeners = false
   override static func requiresMainQueueSetup() -> Bool { return false }
-  override func supportedEvents() -> [String]! { return ["MeshPeersChanged", "MeshDebugLog", "MeshPacketStat", "MeshAudioLevel", "MeshControlMessage", "MeshVoiceTap", "MeshRxVoice", "MeshAudioDiag"] }
-  // Main thread only: at most 20 log lines per second reach JS, the rest are counted.
-  private var logWindowAt: TimeInterval = 0; private var logsInWindow = 0; private var logsDropped = 0
-  private func emitLog(_ level: String, _ tag: String, _ msg: String) {
-    guard hasListeners else { return }
-    DispatchQueue.main.async {
-      let now = Date().timeIntervalSince1970
-      if now - self.logWindowAt >= 1 {
-        if self.logsDropped > 0 {
-          self.sendEvent(withName: "MeshDebugLog", body: ["level": "WARN", "tag": "Native", "msg": "\(self.logsDropped) log lines dropped"])
-        }
-        self.logWindowAt = now; self.logsInWindow = 0; self.logsDropped = 0
-      }
-      guard self.logsInWindow < 20 else { self.logsDropped += 1; return }
-      self.logsInWindow += 1
-      self.sendEvent(withName: "MeshDebugLog", body: ["level": level, "tag": tag, "msg": msg])
-    }
-  }
+  override func supportedEvents() -> [String]! { return ["MeshPeersChanged", "MeshAudioLevel", "MeshControlMessage", "MeshVoiceTap", "MeshRxVoice"] }
   /// UI playback indicator for a talker whose voice was accepted for playback: at most one event per talker every
   /// 100 ms (JS holds the indicator ~300 ms after the last one). Only frames with sound in them count: an open mic in
   /// silence still sends 50 frames a second, which used to light the talker up as soon as it unmuted. bleQueue only.
@@ -351,25 +326,12 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let floor = rms < floor0 ? rms : floor0 + (rms - floor0) * 0.005
     rxFloor[key] = floor
     let voiced = rms >= max(rxVoiceRms, floor * rxFloorRatio)
-    audioLock.lock(); if voiced { dRxVoiced += 1 } else { dRxSilent += 1 }; audioLock.unlock()
     guard voiced, hasListeners else { return }
     let now = Date().timeIntervalSince1970
     if now - (rxSpeakerAt[key] ?? 0) < 0.1 { return }
     if rxSpeakerAt.count >= 64 { rxSpeakerAt = rxSpeakerAt.filter { now - $0.value < 1 } }
     rxSpeakerAt[key] = now
     DispatchQueue.main.async { self.sendEvent(withName: "MeshRxVoice", body: ["sender": sender, "channel": ch]) }
-  }
-  // Coalesced to ~1 event/s per direction: one event per voice packet floods the JS thread. bleQueue only.
-  private var statCount: [String: Int] = [:]
-  private var statAt: [String: TimeInterval] = [:]
-  private func emitStat(_ dir: String) {
-    let now = Date().timeIntervalSince1970
-    let n = (statCount[dir] ?? 0) + 1
-    statCount[dir] = n
-    if now - (statAt[dir] ?? 0) < 1.0 { return }
-    statCount[dir] = 0; statAt[dir] = now
-    guard hasListeners else { return }
-    DispatchQueue.main.async { self.sendEvent(withName: "MeshPacketStat", body: ["dir": dir, "count": n]) }
   }
   override func startObserving() { hasListeners = true }
   override func stopObserving() { hasListeners = false }
@@ -396,7 +358,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   }
   private func webRtcAudioManager() -> NSObject? {
     guard let cls = NSClassFromString("LKAudioProcessingManager") as? NSObject.Type else {
-      emitLog("WARN", "Audio", "WebRTC mic share unavailable"); return nil
+      NSLog("%@", "MeshNearby WARN Audio: WebRTC mic share unavailable"); return nil
     }
     let sel = NSSelectorFromString("sharedInstance")
     guard cls.responds(to: sel) else { return nil }
@@ -422,7 +384,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     webRtcMicAt = now
     if live { webRtcLiveAt = now }
     let owns = webRtcOwnsMicLocked(now)
-    dRtcBufs += 1; if live { dRtcLive += 1 }
     // Every 10 ms buffer used to queue its own reconcile while our input was up: 100 rebuild checks per second.
     let kick = engineHasInput && owns && !reconcileKickPending
     if kick { reconcileKickPending = true }
@@ -462,7 +423,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     audioLock.lock()
     lastTapAt = now
     if live { lastLiveTapAt = now }
-    dTapBufs += 1; if live { dTapLive += 1 }
     let webRtcOwnsMic = webRtcOwnsMicLocked(now)
     audioLock.unlock()
     guard captureEnabled, !webRtcOwnsMic, readable else { return }
@@ -471,10 +431,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
 
   private func ingestMic(_ samples: [Float], rate: Double) {   // bleQueue
     guard running, captureEnabled, rate > 0, !samples.isEmpty else { return }
-    var sum: Double = 0
-    for v in samples { let f = Double(v) / 32768.0; sum += f * f }
-    let level = (sum / Double(samples.count)).squareRoot()
-    audioLock.lock(); dMicTotal += 1; if level > dPeakRms { dPeakRms = level }; audioLock.unlock()
     let rs: MeshResampler
     if let cur = resampler, cur.inRate == rate { rs = cur } else { rs = MeshResampler(inRate: rate); resampler = rs }
     let pcm = rs.process(samples)
@@ -530,8 +486,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     sampleAccum.removeFirst(frameSamples)
     guard !activeChannel.isEmpty, txGateOpen(chunk) else { return }
     let pid = UInt32.random(in: 1...UInt32.max); _ = markSeen(pid)
-    emitStat("tx")
-    audioLock.lock(); dTxFrames += 1; audioLock.unlock()
     let body = encodeFramedAdpcm(chunk)
     let pkt = buildPacket(type: typeVoice, ttl: maxTTL, pid: pid, isGw: isGateway, sender: endpointName, ch: activeChannel,
                           body: body, extraFlags: txFlags, pinTag: pinTagOf(activeChannel))
@@ -602,7 +556,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let tag = pinTagOf(channel)
     if play && !wanMuted {
       if shouldPlay(sender, wire(channel), tag) {
-        emitStat("rx")
         let pcm = decodeFramedAdpcm(body)
         if enqueuePlaybackSamples(sender, pcm) { emitRxSpeaker(sender, channel, pcm) }
       } else if canIndicate(sender, wire(channel), tag) {
@@ -676,15 +629,13 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
           deafRebuilds += 1
           if deafRebuilds >= 2 {
             skipAec = engineAec
-            emitLog("WARN", "Audio", "input silent with aec=\(engineAec) (\(deafRebuilds)x): retrying aec=\(!skipAec && !voiceProcessingFailed)")
+            NSLog("%@", "MeshNearby WARN Audio: input silent with aec=\(engineAec) (\(deafRebuilds)x): retrying aec=\(!skipAec && !voiceProcessingFailed)")
           }
         }
       }
       // Back-to-back rebuilds (flapping mic owner, an engine that keeps stopping) slow down to one per 4 s.
       rebuildGap = now - lastRebuildAt < 5 ? min(4, rebuildGap * 2) : 0.5
       lastRebuildAt = now
-      dRebuilds += 1
-      emitLog("BLE", "Audio", "engine rebuild running=\(eng.isRunning) input=\(engineHasInput)->\(wantInput) stalled=\(stalled) deaf=\(deaf) n=\(inputStalls)")
       stopEngine()
     }
     // Nothing to hear or send (a phone call may own the hardware): retry at leisure.
@@ -694,9 +645,8 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   }
 
   /// Interruption ended, media services reset, mic permission granted, app back in front: start over now.
-  private func forceAudioRebuild(_ why: String) {   // audioQueue
+  private func forceAudioRebuild() {   // audioQueue
     guard running else { return }
-    emitLog("BLE", "Audio", "rebuild: \(why)")
     stopEngine()
     lastEngineFailAt = 0; inputStalls = 0; nextInputRebuildAt = 0
     rebuildGap = 0.5; lastRebuildAt = Date().timeIntervalSince1970
@@ -730,8 +680,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   }
 
   private func noteAudioError(_ msg: String) {   // audioQueue
-    dLastErr = msg
-    emitLog("WARN", "Audio", msg)
+    NSLog("%@", "MeshNearby WARN Audio: " + msg)
   }
 
   private func startEngine(withInput: Bool) {
@@ -748,12 +697,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   private func install(_ built: (AVAudioEngine, AVAudioPlayerNode, Bool), input: Bool) {
     engine = built.0; playerNode = built.1; engineHasInput = input; engineAec = built.2
     engineStartedAt = Date().timeIntervalSince1970
-    var fmt = ""
-    if input {
-      let f = built.0.inputNode.outputFormat(forBus: 0)
-      fmt = " \(Int(f.sampleRate)) Hz \(f.channelCount) ch"
-    }
-    emitLog("BLE", "Audio", "engine started input=\(input) aec=\(built.2)\(fmt)")
   }
 
   private func buildEngine(withInput: Bool) -> (AVAudioEngine, AVAudioPlayerNode, Bool)? {
@@ -818,46 +761,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     guard eng.isRunning else { return false }
     playerNode?.play()
     engineStartedAt = Date().timeIntervalSince1970
-    emitLog("BLE", "Audio", "engine restarted in place input=\(engineHasInput) aec=\(engineAec)")
     return true
-  }
-
-  /// Once a second: what the mic path is doing right now, for the Mesh Diagnostics header. Counts are per second
-  /// except micFramesTotal. A tap that fires with only zeros shows as micFramesCaptured > 0 with micLiveFrames 0.
-  private func emitAudioDiag() {   // audioQueue
-    guard hasListeners else { return }
-    let now = Date().timeIntervalSince1970
-    audioLock.lock()
-    let owns = webRtcOwnsMicLocked(now)
-    let rtcSeen = now - webRtcMicAt < 0.3
-    var b: [String: Any] = [
-      "platform": "ios",
-      "micFramesCaptured": dTapBufs, "micLiveFrames": dTapLive,
-      "webRtcFrames": dRtcBufs, "webRtcLiveFrames": dRtcLive,
-      "micFramesTotal": dMicTotal, "micRms": dPeakRms,
-      "txFrames": dTxFrames, "rxVoiced": dRxVoiced, "rxSilent": dRxSilent,
-    ]
-    dTapBufs = 0; dTapLive = 0; dRtcBufs = 0; dRtcLive = 0; dTxFrames = 0; dRxVoiced = 0; dRxSilent = 0; dPeakRms = 0
-    audioLock.unlock()
-    let state: String
-    if let eng = engine {
-      state = (engineHasInput ? (engineAec ? "input+aec" : "input") : "output") + (eng.isRunning ? "" : " (stopped)")
-    } else { state = "off" }
-    b["engineState"] = state
-    b["source"] = !captureEnabled ? "idle" : owns ? "webrtc" : engineHasInput ? "tap" : (rtcSeen ? "webrtc-muted" : "none")
-    let s = AVAudioSession.sharedInstance()
-    let perm: String
-    switch s.recordPermission {
-    case .granted: perm = "granted"
-    case .denied: perm = "denied"
-    default: perm = "undetermined"
-    }
-    b["permission"] = perm
-    b["session"] = "\(s.category.rawValue.replacingOccurrences(of: "AVAudioSessionCategory", with: ""))/" +
-      "\(s.mode.rawValue.replacingOccurrences(of: "AVAudioSessionMode", with: "")) \(Int(s.sampleRate)) Hz in=\(s.isInputAvailable)"
-    b["rebuilds"] = dRebuilds
-    b["error"] = dLastErr
-    DispatchQueue.main.async { self.sendEvent(withName: "MeshAudioDiag", body: b) }
   }
 
   private func stopEngine() {
@@ -876,10 +780,10 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     observers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] n in
       guard let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
             AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
-      self?.audioQueue.async { self?.forceAudioRebuild("interruption ended") }
+      self?.audioQueue.async { self?.forceAudioRebuild() }
     })
     observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
-      self?.audioQueue.async { self?.resetAecChoice(); self?.forceAudioRebuild("media services reset") }
+      self?.audioQueue.async { self?.resetAecChoice(); self?.forceAudioRebuild() }
     })
     observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
       self?.audioQueue.async { self?.onForeground() }
@@ -893,7 +797,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     voiceProcessingFailed = false; inputStalls = 0; nextInputRebuildAt = 0
     let now = Date().timeIntervalSince1970
     audioLock.lock(); let live = lastLiveTapAt; audioLock.unlock()
-    if engineHasInput && captureEnabled && now - max(live, engineStartedAt) > 1.0 { forceAudioRebuild("foreground, input silent") }
+    if engineHasInput && captureEnabled && now - max(live, engineStartedAt) > 1.0 { forceAudioRebuild() }
     else { reconcileAudio() }
   }
 
@@ -909,8 +813,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     permissionAsked = true
     session.requestRecordPermission { [weak self] granted in
       guard let self = self else { return }
-      self.emitLog("BLE", "Audio", "mic permission \(granted ? "granted" : "denied")")
-      if granted { self.audioQueue.async { self.resetAecChoice(); self.forceAudioRebuild("mic permission granted") } }
+      if granted { self.audioQueue.async { self.resetAecChoice(); self.forceAudioRebuild() } }
     }
   }
 
@@ -1096,9 +999,9 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
 
   private func sendMc(_ name: String, packet: Data, reliable: Bool) {
     guard let s = mcSessions[name], let pid = mcPeers[name] else { return }
-    do { try s.send(packet, toPeers: [pid], with: reliable ? .reliable : .unreliable); mcTx += 1 }
+    do { try s.send(packet, toPeers: [pid], with: reliable ? .reliable : .unreliable) }
     catch {
-      if !mcSendErrLogged { mcSendErrLogged = true; emitLog("WARN", "MC", "send err \(name): \(error.localizedDescription)") }
+      if !mcSendErrLogged { mcSendErrLogged = true; NSLog("%@", "MeshNearby WARN MC: send err \(name): \(error.localizedDescription)") }
     }
   }
 
@@ -1230,7 +1133,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       // Never per voice frame (50/s per talker): only when the UI-visible state changed.
       if existing == nil || replaced || existing?.channel != ch || existing?.role != role { emitPeers() }
     }
-    if case .mc = source { mcRx += 1 }
     // Uplink to WAN only BLE voice that is not already there, and only with our PIN tag for that channel, so nobody
     // without the PIN can talk into a PIN room through us. A GW: talker riding a proxy (flagFlood) while its own room
     // connects is still carried (make-before-break).
@@ -1240,7 +1142,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     }
     if isVoiceType(type) && !fromSelf && bytes.count > hdr && !(fromWan && wanMuted) {
       if shouldPlay(sender, ch, tag) {
-        emitStat("rx")
         let pcm = decodeFramedAdpcm(Data(bytes[hdr..<bytes.count]))
         if enqueuePlaybackSamples(sender, pcm) { emitRxSpeaker(sender, ch, pcm) }
       } else if canIndicate(sender, ch, tag) {
@@ -1264,7 +1165,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   }
 
   func centralManagerDidUpdateState(_ central: CBCentralManager) {
-    emitLog("BLE", "Central", "state=\(central.state.rawValue)")
     if central.state == .poweredOn && running && shouldDiscover {
       central.scanForPeripherals(withServices: [serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
     }
@@ -1284,14 +1184,12 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
         if tagPeripheral.count > 64 { tagPeripheral.removeAll() }
         tagPeripheral[tag] = peripheral.identifier
       }
-      emitLog("BLE", "Central", "discovered \(peripheral.identifier.uuidString.prefix(8)) rssi=\(RSSI)")
       discoveredPeripherals[peripheral.identifier] = peripheral; peripheral.delegate = self
       discoveredAt[peripheral.identifier] = Date().timeIntervalSince1970; cancelledIds.remove(peripheral.identifier)
       central.connect(peripheral, options: nil)
     }
   }
   func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-    emitLog("BLE", "Central", "connected \(peripheral.identifier.uuidString.prefix(8))")
     peripheral.discoverServices([serviceUUID])
   }
   func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
@@ -1333,7 +1231,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     }
   }
   func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-    emitLog("BLE", "Central", "notify=\(characteristic.isNotifying) err=\(error?.localizedDescription ?? "none")")
     refreshLinks()
     if characteristic.isNotifying { sendHelloNow() }
   }
@@ -1343,7 +1240,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
 
 
   func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
-    emitLog("BLE", "Periph", "state=\(peripheral.state.rawValue)")
     if peripheral.state == .poweredOn && running {
       let ch = CBMutableCharacteristic(type: charUUID, properties: [.read, .writeWithoutResponse, .notify], value: nil, permissions: [.readable, .writeable])
       let svc = CBMutableService(type: serviceUUID, primary: true); svc.characteristics = [ch]
@@ -1354,7 +1250,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
   func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
     if !subscribedCentrals.contains(where: { $0.identifier == central.identifier }) { subscribedCentrals.append(central) }
     refreshLinks()
-    emitLog("BLE", "Periph", "subscribed \(central.identifier.uuidString.prefix(8))")
     sendHelloNow()
   }
   func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
@@ -1385,16 +1280,14 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       let br = MCNearbyServiceBrowser(peer: me, serviceType: mcServiceType)
       br.delegate = self; br.startBrowsingForPeers(); mcBrowser = br
     }
-    emitLog("BLE", "MC", "started as \(name) adv=\(shouldAdvertise) browse=\(shouldDiscover)")
   }
 
   private func stopMultipeer() {   // bleQueue
     mcAdvertiser?.stopAdvertisingPeer(); mcAdvertiser?.delegate = nil; mcAdvertiser = nil
     mcBrowser?.stopBrowsingForPeers(); mcBrowser?.delegate = nil; mcBrowser = nil
     for (_, s) in mcSessions { s.delegate = nil; s.disconnect() }
-    if !mcSessions.isEmpty { emitLog("BLE", "MC", "disconnected \(mcSessions.count) sessions (teardown)") }
     mcSessions.removeAll(); mcPeers.removeAll(); mcConnected.removeAll(); mcFound.removeAll()
-    mcPeerID = nil; mcTx = 0; mcRx = 0; mcSendErrLogged = false
+    mcPeerID = nil; mcSendErrLogged = false
   }
 
   private func newMcSession() -> MCSession? {
@@ -1403,26 +1296,18 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     s.delegate = self; return s
   }
 
-  private func logMcStats() {   // bleQueue, once per hello tick
-    guard mcTx > 0 || mcRx > 0 else { return }
-    emitLog("BLE", "MC", "tx=\(mcTx) rx=\(mcRx) peers=\(mcConnected.count)")
-    mcTx = 0; mcRx = 0
-  }
-
   // MCNearbyServiceBrowserDelegate
   func browser(_ browser: MCNearbyServiceBrowser, foundPeer peerID: MCPeerID, withDiscoveryInfo info: [String: String]?) {
     bleQueue.async {
       guard self.running, browser === self.mcBrowser, let me = self.mcPeerID, peerID != me else { return }
       let name = peerID.displayName
       self.mcFound[name] = (peerID, UInt32(info?["n"] ?? "") ?? 0)
-      self.emitLog("BLE", "MC", "found \(name)")
       self.maybeInvite(name)
     }
   }
   func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {
     bleQueue.async {
       if self.mcFound[peerID.displayName]?.0 == peerID { self.mcFound.removeValue(forKey: peerID.displayName) }
-      self.emitLog("BLE", "MC", "lost \(peerID.displayName)")
     }
   }
 
@@ -1435,11 +1320,10 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
     let iInvite = me.displayName < name || (me.displayName == name && mcNonce < theirNonce)
     guard iInvite, let s = newMcSession() else { return }
     mcSessions[name] = s; mcPeers[name] = peerID
-    emitLog("BLE", "MC", "invite -> \(name)")
     br.invitePeer(peerID, to: s, withContext: nil, timeout: 10)
   }
   func browser(_ browser: MCNearbyServiceBrowser, didNotStartBrowsingForPeers error: Error) {
-    emitLog("ERR", "MC", "browse failed: \(error.localizedDescription) (Local Network permission / NSBonjourServices?)")
+    NSLog("%@", "MeshNearby ERR MC: browse failed: \(error.localizedDescription) (Local Network permission / NSBonjourServices?)")
   }
 
   // MCNearbyServiceAdvertiserDelegate
@@ -1451,12 +1335,11 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
             let s = self.newMcSession() else { invitationHandler(false, nil); return }
       if let old = self.mcSessions[name] { old.delegate = nil; old.disconnect() }
       self.mcSessions[name] = s; self.mcPeers[name] = peerID
-      self.emitLog("BLE", "MC", "invite from \(name) -> accept")
       invitationHandler(true, s)
     }
   }
   func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didNotStartAdvertisingPeer error: Error) {
-    emitLog("ERR", "MC", "advertise failed: \(error.localizedDescription) (Local Network permission / NSBonjourServices?)")
+    NSLog("%@", "MeshNearby ERR MC: advertise failed: \(error.localizedDescription) (Local Network permission / NSBonjourServices?)")
   }
 
   // MCSessionDelegate
@@ -1467,16 +1350,13 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       switch state {
       case .connected:
         self.mcConnected.insert(name); self.mcPeers[name] = peerID
-        self.emitLog("BLE", "MC", "connected \(name) (\(self.mcConnected.count) MC peers)")
         self.refreshLinks(); self.sendHelloNow(); self.emitPeers()
       case .notConnected:
-        let was = self.mcConnected.remove(name) != nil
+        self.mcConnected.remove(name)
         self.mcSessions.removeValue(forKey: name); self.mcPeers.removeValue(forKey: name)
         session.delegate = nil; self.refreshLinks()
-        self.emitLog("BLE", "MC", "\(was ? "disconnected" : "invite failed") \(name) (BLE fallback)")
         self.emitPeers()
-      case .connecting:
-        self.emitLog("BLE", "MC", "connecting \(name)")
+      case .connecting: break
       @unknown default: break
       }
     }
@@ -1522,7 +1402,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
         // GW <-> P2P is only a role change: keep BLE links and the audio engine alive. MultipeerConnectivity
         // identifies peers by name, so only that transport restarts (BLE carries voice meanwhile).
         bleQueue.sync {
-          self.emitLog("BLE", "Node", "role switch \(self.endpointName) -> \(name) (links kept)")
           self.stopMultipeer()
           self.previousName = self.endpointName; self.endpointName = name
           self.isGateway = name.hasPrefix("GW:")
@@ -1554,7 +1433,7 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       t.setEventHandler { [weak self] in
         guard let self = self, self.running else { return }
         self.refreshLinks(); self.pruneTables()
-        self.sendHelloNow(); self.emitPeers(); self.logMcStats()
+        self.sendHelloNow(); self.emitPeers()
         for name in Array(self.mcFound.keys) { self.maybeInvite(name) }
       }
       self.helloTimer = t
@@ -1567,8 +1446,6 @@ class MeshNearbyModule: RCTEventEmitter, CBCentralManagerDelegate,
       t.setEventHandler { [weak self] in
         guard let self = self else { return }
         self.reconcileAudio()
-        self.diagTick += 1
-        if self.diagTick % 4 == 0 { self.emitAudioDiag() }
       }
       self.resetAecChoice()
       self.audioTimer = t

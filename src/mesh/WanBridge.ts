@@ -59,8 +59,8 @@ export interface BridgeConfig {
   wanLeft: boolean;
   /** PIN typed for each channel we are in ('' = none); its tag gates BLE voice of that channel. */
   pins: Record<string, string>;
-  /** Channels we are in whose PIN is verified: a pro advertises the custom ones to nearby devices. */
-  advertise: string[];
+  /** Channels we are in whose PIN is verified, with their user count: a pro advertises the custom ones nearby. */
+  advertise: { name: string; count: number }[];
   /** Our account in presence announcements: 4-byte hash of its ID, when this phone signed in and the device limit. */
   account?: { tag: string; issuedAt: number; maxDevices: number } | null;
 }
@@ -69,6 +69,8 @@ export interface BridgeConfig {
 export interface NearbyChannel {
   name: string;
   tags: number[];
+  /** Users in the channel, as advertised by the pro devices in it. */
+  count: number;
 }
 
 export interface BridgeState {
@@ -119,7 +121,6 @@ export interface BridgeDeps {
     pendingAcks(): RevocationAck[];
     relayAck(ack: RevocationAck): void;
   };
-  log(msg: string): void;
 }
 
 interface PeerStatus {
@@ -184,13 +185,13 @@ export class WanBridge {
     reachable: false, meshOn: false, isGateway: false, peers: [], wanLeft: true, pins: {}, advertise: [],
   };
   /** Set while WAN is back and we wait for our own room before letting the proxy go. */
-  private handoff: { since: number; askedAt: number } | null = null;
+  private handoff: { askedAt: number } | null = null;
   private pinsSig = '';
   private statuses = new Map<string, PeerStatus>();
   /** Other Pro devices of our own account heard over BLE. */
   private siblings = new Map<string, { issuedAt: number; maxDevices: number; at: number }>();
-  /** CHAN beacons heard, one per channel and tag. */
-  private beacons = new Map<string, { name: string; tag: number; at: number }>();
+  /** CHAN beacons heard, one per channel, tag and sender. */
+  private beacons = new Map<string, { name: string; tag: number; count: number; at: number }>();
   private beaconSent = new Map<string, number>();
   private wanters = new Map<string, Map<string, number>>();
   private wantSent = new Map<string, number>();
@@ -241,7 +242,7 @@ export class WanBridge {
       this.beaconSent.clear();
       this.request = null;
       this.handoff = null;
-      for (const key of Array.from(this.proxies.keys())) this.closeProxy(key, 'mesh off', false);
+      for (const key of Array.from(this.proxies.keys())) this.closeProxy(key, false);
       this.pushPins();
       this.pushNative(false, [], false, false, false);
       this.pushState({ carrier: null, carrying: [], nearby: [] });
@@ -279,8 +280,10 @@ export class WanBridge {
   private nearbyChannels(): NearbyChannel[] {
     const out = new Map<string, NearbyChannel>();
     for (const b of this.beacons.values()) {
-      const entry = out.get(norm(b.name)) ?? { name: b.name, tags: [] };
-      entry.tags.push(b.tag);
+      const entry = out.get(norm(b.name)) ?? { name: b.name, tags: [], count: 0 };
+      if (!entry.tags.includes(b.tag)) entry.tags.push(b.tag);
+      // Senders count the same channel, so the largest view wins; adding them up would count users twice.
+      entry.count = Math.max(entry.count, b.count);
       out.set(norm(b.name), entry);
     }
     // Stable order, so an unchanged neighbourhood does not re-render the screen.
@@ -291,13 +294,13 @@ export class WanBridge {
   private sendBeacons(now: number) {
     const c = this.cfg;
     if (c.tier !== 'pro') return;
-    for (const name of c.advertise) {
+    for (const { name, count } of c.advertise) {
       if (isLocalChannel(name)) continue;
       const tag = pinTag(name, this.deps.getPin(name));
       const key = `${norm(name)}|${tag}`;
       if (now - (this.beaconSent.get(key) ?? 0) < STATUS_MS) continue;
       this.beaconSent.set(key, now);
-      this.deps.send({ type: 'CHAN', n: name, t: tag });
+      this.deps.send({ type: 'CHAN', n: name, t: tag, c: count });
     }
   }
 
@@ -344,8 +347,10 @@ export class WanBridge {
       case 'CHAN': {
         const name = String(msg.n ?? '').trim();
         const tag = Number(msg.t);
+        const count = Number(msg.c);
         if (!name || isLocalChannel(name) || !Number.isInteger(tag) || tag < 0 || tag > 0xffffffff) break;
-        this.beacons.set(`${norm(name)}|${tag}`, { name, tag, at: this.now() });
+        if (!Number.isInteger(count) || count < 1) break;
+        this.beacons.set(`${norm(name)}|${tag}|${norm(bare(sender))}`, { name, tag, count, at: this.now() });
         break;
       }
       case 'CRL':
@@ -379,7 +384,7 @@ export class WanBridge {
       case 'PROXY_WAN_END': {
         if (this.request?.id === msg.reqId) this.request = null;
         const key = norm(bare(sender));
-        if (this.proxies.get(key)?.reqId === msg.reqId) this.closeProxy(key, 'released', false);
+        if (this.proxies.get(key)?.reqId === msg.reqId) this.closeProxy(key, false);
         break;
       }
     }
@@ -537,13 +542,10 @@ export class WanBridge {
   private superviseHandoff(now: number, cur: ProxyRequest) {
     const channel = this.cfg.activeChannel;
     if (!this.handoff) {
-      this.handoff = { since: now, askedAt: now };
-      this.deps.log(`WAN back: connecting ${channel} directly, staying on ${cur.carrier} until it is up`);
+      this.handoff = { askedAt: now };
       this.deps.connectDirect?.(channel);
     } else if (now - this.handoff.askedAt >= HANDOFF_RETRY_MS) {
       this.handoff.askedAt = now;
-      const s = Math.round((now - this.handoff.since) / 1000);
-      this.deps.log(`${channel} not connected after ${s}s: staying on ${cur.carrier}, trying again`);
       this.deps.connectDirect?.(channel);
     }
   }
@@ -552,7 +554,6 @@ export class WanBridge {
     const c = this.cfg;
     const r = this.request;
     if (r && (need === 'none' || r.channel !== c.activeChannel)) {
-      if (this.handoff && need === 'none') this.deps.log(`${c.activeChannel} connected directly: releasing ${r.carrier}`);
       this.deps.send({ type: 'PROXY_WAN_END', reqId: r.id, to: r.carrier });
       this.request = null;
     }
@@ -597,7 +598,6 @@ export class WanBridge {
   private ask(r: ProxyRequest, now: number) {
     r.sentAt = now;
     r.tries++;
-    this.deps.log(`Asking ${r.carrier} to carry ${r.channel} (try ${r.tries})`);
     this.deps.send({
       type: 'PROXY_WAN_REQ',
       reqId: r.id,
@@ -618,12 +618,10 @@ export class WanBridge {
     if (!r || r.id !== msg.reqId) return;
     const now = this.now();
     if (msg.ok === true) {
-      if (!r.on) this.deps.log(`${r.carrier} carries ${r.channel}`);
       r.on = true;
       r.heardAt = now;
       return;
     }
-    this.deps.log(`Proxy refused: ${String(msg.error ?? '')}`);
     this.request = null;
     if (msg.status === 401) {
       this.askBlockedUntil = now + 15000;
@@ -657,7 +655,7 @@ export class WanBridge {
       if (cur.room) this.reply(msg.reqId, null);
       return;
     }
-    if (cur) this.closeProxy(key, 'channel changed', false);
+    if (cur) this.closeProxy(key, false);
     if (this.proxies.size >= MAX_PROXIES) {
       this.reply(msg.reqId, new ProxyError(503, 'Busy'));
       return;
@@ -685,7 +683,7 @@ export class WanBridge {
           this.deps.native.injectWanVoice(toText(payload), p.channel, member, true);
         },
         onClosed: () => {
-          if (this.proxies.get(key) === p && p.room) this.closeProxy(key, 'LiveKit closed', true);
+          if (this.proxies.get(key) === p && p.room) this.closeProxy(key, true);
         },
       });
       opened = room;
@@ -698,7 +696,6 @@ export class WanBridge {
       p.room = room;
       p.t2 = username;
       p.since = this.now();
-      this.deps.log(`Carrying ${channel} for ${username}`);
       this.reply(p.reqId, null);
       this.tick();
     } catch (err) {
@@ -712,28 +709,27 @@ export class WanBridge {
   private checkProxies(now: number) {
     for (const [key, p] of Array.from(this.proxies.entries())) {
       const s = this.statuses.get(key);
-      if (!this.cfg.reachable) this.closeProxy(key, 'our WAN is gone', true);
+      if (!this.cfg.reachable) this.closeProxy(key, true);
       else if (!s) {
         // Native hellos continue while the other phone's screen is off and its STATUS timer sleeps.
         const near = this.cfg.peers.some(
           (n) => n.role !== 'gateway' && sameNode(bare(n.name), p.t2) && sameName(n.channel ?? '', p.channel),
         );
-        if (!near && now - p.since > PEER_TTL_MS) this.closeProxy(key, 'out of BLE range', true);
+        if (!near && now - p.since > PEER_TTL_MS) this.closeProxy(key, true);
       }
       // Ignore a status that predates the request, and never judge by the GW: name: a phone that just lost WAN
       // keeps it until its native role switch lands, which closed and reopened the proxy every second.
       else if (s.at <= p.since) continue;
-      else if (s.wan) this.closeProxy(key, 'has its own WAN', true);
-      else if (!s.needsWanProxy || !sameName(s.activeChannel, p.channel)) this.closeProxy(key, 'no longer needed', true);
+      else if (s.wan) this.closeProxy(key, true);
+      else if (!s.needsWanProxy || !sameName(s.activeChannel, p.channel)) this.closeProxy(key, true);
     }
   }
 
-  private closeProxy(key: string, why: string, notify: boolean) {
+  private closeProxy(key: string, notify: boolean) {
     const p = this.proxies.get(key);
     if (!p) return;
     this.proxies.delete(key);
     this.wantSent.delete(`${PROXY_PREFIX}${p.t2}`);
-    this.deps.log(`Stopped carrying ${p.channel} for ${p.t2}: ${why}`);
     p.room?.disconnect().catch(() => {});
     if (notify) this.deps.send({ type: 'PROXY_WAN_END', reqId: p.reqId });
   }

@@ -1,6 +1,6 @@
 /**
- * The server-signed revocation list (cached, and gossiped over BLE), the receipts a revoked phone sends back, and
- * redeeming a Perpetual Escrow Key, which that list can take away again.
+ * The server-signed revocation list (cached, and gossiped over BLE) and the receipts a revoked phone sends back.
+ * The list also takes away a stored Perpetual Escrow Key.
  */
 import * as SecureStore from 'expo-secure-store';
 import nacl from 'tweetnacl';
@@ -8,7 +8,7 @@ import { API_BASE_URL } from '../config/serverEndpoints';
 import { LEASE_PUBLIC_KEY } from '../config/leaseKey';
 import { accountTag } from '../mesh/pinTag';
 import { getDevice, readAccount, updateAccount } from './account';
-import { fromBase64, leaseTier, parsePerpetualKey, toBytes, verifyLease } from './lease';
+import { fromBase64, toBytes } from './lease';
 
 export interface RevocationList {
   /** Server time of the list's last change; 0 = nothing was ever revoked. */
@@ -100,7 +100,7 @@ async function enforce() {
   const lost = Boolean(account.perpetualKey) || (account.lease.tier === 'PRO' && account.lease.renewedAt <= version &&
     (account.voidBefore ?? 0) < account.lease.renewedAt);
 
-  // Burn first: a crash in between must not leave the key redeemable.
+  // Record the hash first: a crash in between must not lose that this account was revoked here.
   if (isNew) await save({ ...s, burnedAccountHashes: [...s.burnedAccountHashes, hash] });
   await updateAccount((a) =>
     a.perpetualKey || (a.voidBefore ?? 0) < version
@@ -178,28 +178,3 @@ export async function relayAck(ack: RevocationAck) {
   relayed.set(key, Date.now());
   if (!(await postAck(ack))) relayed.delete(key);
 }
-
-/** Checked entirely on the phone, against the public key built into the app. */
-export const redeemEscrowKey = (text: string): Promise<{ ok: true } | { ok: false; error: string }> =>
-  serial(async () => {
-    const key = text.replace(/\s+/g, '');
-    const parsed = parsePerpetualKey(key);
-    if (!parsed) return { ok: false as const, error: 'This escrow key is not valid' };
-    const account = await readAccount();
-    if (!account || !verifyLease(account.lease)) {
-      return { ok: false as const, error: 'Connect to the internet once to verify this account.' };
-    }
-    if (parsed.accountId !== account.lease.accountId) {
-      return { ok: false as const, error: `This key belongs to ${parsed.accountId}` };
-    }
-    const s = await load();
-    const hash = accountTag(parsed.accountId);
-    if (s.burnedAccountHashes.includes(hash) || s.list?.revokedHashes.includes(hash)) {
-      return { ok: false as const, error: 'This escrow key has been revoked' };
-    }
-    const next = await updateAccount((a) => ({ ...a, perpetual: true, perpetualKey: key }));
-    if (!next || leaseTier(next) !== 'pro') {
-      return { ok: false as const, error: 'Key saved, but this device is over the account’s device limit.' };
-    }
-    return { ok: true as const };
-  });

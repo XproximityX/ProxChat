@@ -8,8 +8,6 @@ import {
   requestMeshPermissions,
   startAuthGatewayProxy,
 } from './MeshRelayManager';
-import { meshLogger } from './meshDebugLogger';
-import { meshAudioDiag, MeshAudioDiag } from './meshAudioDiag';
 import { holdAudioSession, releaseAudioSession } from '../services/audioSession';
 import { callsignOf } from '../utils/identity';
 
@@ -41,8 +39,6 @@ export function useMeshRelay(
   const meshTxRef = useRef({ activeChannel, isMicLive });
   meshTxRef.current = { activeChannel, isMicLive };
   const peersSigRef = useRef('');
-  const [txCount, setTxCount] = useState(0);
-  const [rxCount, setRxCount] = useState(0);
 
   const showStatusFor = useCallback((ms: number) => {
     setStatusVisible(true);
@@ -56,11 +52,11 @@ export function useMeshRelay(
   }, []);
 
   useEffect(() => {
-    requestMeshPermissions().then((g) => meshLogger.info('Perms', `Granted=${g}`));
+    requestMeshPermissions();
   }, []);
 
   useEffect(() => {
-    if (!MeshNearbyModule) { meshLogger.warn('Native', 'MeshNearbyModule is NULL'); return; }
+    if (!MeshNearbyModule) { console.warn('MeshNearbyModule is NULL'); return; }
     const emitter = new NativeEventEmitter(MeshNearbyModule);
     const subPeers = emitter.addListener('MeshPeersChanged', (evt: { peers?: MeshPeer[] }) => {
       const p = Array.isArray(evt?.peers) ? evt.peers : [];
@@ -68,21 +64,8 @@ export function useMeshRelay(
       if (sig === peersSigRef.current) return;
       peersSigRef.current = sig;
       setPeers(p);
-      meshLogger.info('Peers', `Count=${p.length} [${p.map((x) => x.name).join(', ')}]`);
     });
-    const subLog = emitter.addListener('MeshDebugLog', (evt: { level?: string; tag?: string; msg?: string }) => {
-      meshLogger.log((evt?.level || 'BLE') as any, evt?.tag || 'Native', evt?.msg || '');
-    });
-    const subStat = emitter.addListener('MeshPacketStat', (evt: { dir?: string; count?: number }) => {
-      const n = evt?.count ?? 1;
-      if (evt?.dir === 'tx') setTxCount((c) => c + n);
-      else if (evt?.dir === 'rx') setRxCount((c) => c + n);
-    });
-    // Kept outside React state: only the diagnostics sheet subscribes, so the home screen does not re-render 1x/s.
-    const subDiag = emitter.addListener('MeshAudioDiag', (evt?: Partial<MeshAudioDiag>) => {
-      if (evt?.platform) meshAudioDiag.set(evt as MeshAudioDiag);
-    });
-    return () => { subPeers.remove(); subLog.remove(); subStat.remove(); subDiag.remove(); };
+    return () => { subPeers.remove(); };
   }, []);
 
   const forceReachabilityCheck = useCallback(async () => {
@@ -115,7 +98,6 @@ export function useMeshRelay(
             const ok = evt?.online === true && (await checkServerReachability(serverIp));
             // A new network may need a moment: let the regular probes judge a failure.
             if (cancelled || (evt?.online === true && !ok)) return;
-            meshLogger.info('Network', ok ? 'Back online' : 'No network left');
             failures = ok ? 0 : 2;
             setIsServerReachable(ok);
             setStableReachable(ok);
@@ -155,8 +137,7 @@ export function useMeshRelay(
       setPeers([]);
       peersSigRef.current = '';
       activeNodeNameRef.current = '';
-      meshLogger.warn('MeshRelay', 'Stopping node — Off');
-      MeshNearbyModule.stopMeshNode?.().catch((e: Error) => meshLogger.err('MeshRelay', `stop err: ${e.message}`));
+      MeshNearbyModule.stopMeshNode?.().catch((e: Error) => console.error(`MeshRelay stop err: ${e.message}`));
       return;
     }
     const endpointName = gatewayEnabled ? `GW:${username || 'Host'}` : `P2P:${username || 'Node'}`;
@@ -166,16 +147,14 @@ export function useMeshRelay(
     const start = async () => {
       if (endpointName === activeNodeNameRef.current) return;
       activeNodeNameRef.current = endpointName;
-      meshLogger.info('MeshRelay', `Starting node ${endpointName}`);
       try {
         // No stopMeshNode here: the native side switches GW <-> P2P in place and keeps BLE links and audio up.
         await MeshNearbyModule.startMeshNode?.(endpointName, true, true);
         const { activeChannel: ch, isMicLive: tx } = meshTxRef.current;
         await MeshNearbyModule.setActiveMeshChannel?.(ch, tx);
-        meshLogger.info('MeshRelay', `Node ${endpointName} started`);
       } catch (e: any) {
         activeNodeNameRef.current = '';
-        meshLogger.err('MeshRelay', `start err: ${e?.message || String(e)}`);
+        console.error(`MeshRelay start err: ${e?.message || String(e)}`);
       }
     };
     // GW -> P2P on Android must not depend on a timer (see MeshNetworkChanged).
@@ -186,9 +165,8 @@ export function useMeshRelay(
   useEffect(() => {
     if (!MeshNearbyModule) return;
     // Mic and speaker are independent: muting playback must not stop transmission.
-    meshLogger.info('MeshRelay', `setActiveChannel ch=${activeChannel} tx=${isMicLive}`);
     MeshNearbyModule.setActiveMeshChannel?.(activeChannel, isMicLive).catch(
-      (e: Error) => meshLogger.err('MeshRelay', `setCh err: ${e.message}`),
+      (e: Error) => console.error(`MeshRelay setCh err: ${e.message}`),
     );
   }, [activeChannel, isMicLive]);
 
@@ -199,7 +177,7 @@ export function useMeshRelay(
     MeshNearbyModule?.setMeshRxFilter?.(
       listenKey ? listenKey.split('\n') : [],
       wanKey ? wanKey.split('\n') : [],
-    ).catch((e: Error) => meshLogger.err('MeshRelay', `rxFilter err: ${e.message}`));
+    ).catch((e: Error) => console.error(`MeshRelay rxFilter err: ${e.message}`));
   }, [listenKey, wanKey]);
 
   // Any device that reaches the server, whatever its tier, lets nearby offline phones sign in or sign up.
@@ -283,7 +261,5 @@ export function useMeshRelay(
     toggleLoopback,
     forceReachabilityCheck,
     loopback,
-    txCount,
-    rxCount,
   };
 }

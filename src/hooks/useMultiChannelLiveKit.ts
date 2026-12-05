@@ -8,7 +8,6 @@ import { LOCAL_TOKENS, MAX_CUSTOM_CHANNELS, Tier, isLocalChannel } from '../type
 import { displayIdentity, matchesWire } from '../utils/participants';
 import { callsignOf, sameNode, wireIdentity } from '../utils/identity';
 import { pinTag } from '../mesh/pinTag';
-import { meshLogger } from '../mesh/meshDebugLogger';
 
 export type { AudioRoute };
 
@@ -226,7 +225,7 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
       }
     } catch (err) {
       // Retried by the recovery timer and on reconnect.
-      meshLogger.err('Mic', `${name}: ${(err as Error).message}`);
+      console.error(`Mic ${name}: ${(err as Error).message}`);
     } finally {
       micSyncing.current.delete(room);
       micDirty.current.delete(room);

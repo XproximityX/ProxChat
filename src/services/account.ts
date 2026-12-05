@@ -89,59 +89,6 @@ export async function authRequest(op: AuthOp, body: object, timeoutMs = 6000): P
   }
 }
 
-export type RedeemResult = { ok: true; lease?: Lease } | { ok: false; error: string };
-
-/** Spends a voucher on this account. The server returns a new lease because we prove this device is signed in. */
-export async function redeemVoucher(account: StoredAccount, code: string): Promise<RedeemResult> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
-  try {
-    const res = await fetch(`${API_BASE_URL}/auth/redeem-voucher`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...(await refreshBody(account)), code }),
-      signal: controller.signal,
-    });
-    const data = await res.json();
-    if (!res.ok) return { ok: false, error: String(data.error ?? 'Rejected by server') };
-    return { ok: true, lease: isLease(data.lease) ? data.lease : undefined };
-  } catch {
-    return { ok: false, error: 'Redeeming a voucher needs an internet connection' };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-export type EscrowResult = { ok: true; key: string } | { ok: false; error: string };
-
-/** The Perpetual Escrow Key of a T3 account, to keep for use without any server. */
-export async function fetchEscrowKey(account: StoredAccount): Promise<EscrowResult> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
-  try {
-    const res = await fetch(`${API_BASE_URL}/auth/escrow-key`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(await refreshBody(account)),
-      signal: controller.signal,
-    });
-    const data = await res.json();
-    if (!res.ok) return { ok: false, error: String(data.error ?? 'Rejected by server') };
-    if (data.released && typeof data.escrowKey === 'string') return { ok: true, key: data.escrowKey };
-    const until = Number(data.holdUntil);
-    return {
-      ok: false,
-      error: until > 0
-        ? `Your escrow key is held until ${new Date(until).toLocaleDateString()} (card payment clearing).`
-        : 'Your escrow key has not been approved yet. Contact support.',
-    };
-  } catch {
-    return { ok: false, error: 'Getting your escrow key needs an internet connection' };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export async function getDevice(): Promise<{ deviceId: string; deviceLabel: string }> {
   let deviceId = await SecureStore.getItemAsync(DEVICE_KEY).catch(() => null);
   if (!deviceId) {
@@ -195,7 +142,7 @@ export const saveSignIn = (result: AuthResult) =>
   serial(async () => {
     const lease = result.lease!;
     const previous = await readAccount();
-    // Signing in again must not lose a redeemed escrow key.
+    // Signing in again must not lose a stored escrow key.
     const kept = previous?.lease.accountId === lease.accountId
       ? { perpetual: previous.perpetual, perpetualKey: previous.perpetualKey, voidBefore: previous.voidBefore }
       : {};

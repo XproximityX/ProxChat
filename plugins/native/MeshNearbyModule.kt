@@ -14,6 +14,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.*
 import android.util.Base64
+import android.util.Log
 import com.facebook.react.bridge.*
 import com.livekit.reactnative.LiveKitReactNative
 import livekit.org.webrtc.AudioTrackSink
@@ -48,6 +49,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     override fun getName(): String = "MeshNearbyModule"
 
     companion object {
+        private const val TAG = "MeshNearby"
         val SERVICE_UUID: UUID = UUID.fromString("7B4A0001-574F-524B-4241-4E4400000001")
         val CHAR_UUID: UUID    = UUID.fromString("7B4A0002-574F-524B-4241-4E4400000002")
         val CCCD_UUID: UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
@@ -292,13 +294,8 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private val webrtcMic = LinkedBlockingDeque<MicChunk>(20)
     @Volatile private var webrtcMicAt = 0L
     @Volatile private var wantMic = false
-    // Diagnostics, sent once a second as MeshAudioDiag from the capture thread (Mesh Diagnostics header).
-    private val dRtcFrames = java.util.concurrent.atomic.AtomicInteger()
-    private val dRxVoiced = java.util.concurrent.atomic.AtomicInteger()
-    private val dRxSilent = java.util.concurrent.atomic.AtomicInteger()
     private val webrtcSink = AudioTrackSink { data, bits, rate, channels, _, _ ->
         webrtcMicAt = SystemClock.uptimeMillis()
-        dRtcFrames.incrementAndGet()
         if (wantMic && bits == 16 && channels > 0) {
             val sb = data.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
             val pcm = ShortArray(sb.remaining() / channels) { sb.get(it * channels) }
@@ -310,7 +307,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private fun attachWebRtcMic() {
         if (sinkRegistered) return
         try { LiveKitReactNative.audioRecordSamplesDispatcher.registerSink(webrtcSink); sinkRegistered = true }
-        catch (e: Throwable) { emitLog("WARN", "Audio", "WebRTC mic share unavailable: ${e.message}") }
+        catch (e: Throwable) { Log.w(TAG, "Audio: WebRTC mic share unavailable: ${e.message}") }
     }
     private fun detachWebRtcMic() {
         if (!sinkRegistered) return
@@ -327,20 +324,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     // ───────────────────────────── JS events ─────────────────────────────
     private fun emit(name: String, payload: WritableMap) {
         try { if (reactCtx.hasActiveReactInstance()) reactCtx.emitDeviceEvent(name, payload) } catch (_: Exception) {}
-    }
-    private fun emitLog(level: String, tag: String, msg: String) {
-        val m = Arguments.createMap(); m.putString("level", level); m.putString("tag", tag); m.putString("msg", msg)
-        emit("MeshDebugLog", m)
-    }
-    // Coalesced to ~1 event/s per direction: one event per voice packet floods the JS thread.
-    private val statCount = IntArray(2); private val statAt = LongArray(2)
-    private fun emitStat(dir: String) {          // bleHandler only
-        val i = if (dir == "tx") 0 else 1; val now = SystemClock.uptimeMillis()
-        statCount[i]++
-        if (now - statAt[i] < 1000) return
-        val m = Arguments.createMap(); m.putString("dir", dir); m.putInt("count", statCount[i])
-        statCount[i] = 0; statAt[i] = now
-        emit("MeshPacketStat", m)
     }
     /** UI playback indicator for a talker whose voice was accepted for playback (JS holds it ~300 ms). Only frames
      *  with sound in them count: an open mic in silence still sends 50 frames a second, which used to light the talker
@@ -359,7 +342,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         val floor = if (rms < floor0) rms else floor0 + (rms - floor0) * 0.005f
         rxFloor[key] = floor
         val voiced = rms >= maxOf(RX_VOICE_RMS, floor * RX_FLOOR_RATIO)
-        if (voiced) dRxVoiced.incrementAndGet() else dRxSilent.incrementAndGet()
         if (!voiced) return
         val now = SystemClock.uptimeMillis()
         if (now - (rxSpeakerAt[key] ?: 0L) < RX_SPEAKER_MS) return
@@ -545,7 +527,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         }
         if (isVoice(type) && !self && data.size > hdr && !(fromWan && wanMuted)) {
             if (shouldPlay(sender, ch, tag)) {
-                emitStat("rx")
                 val pcm = decodeFramedAdpcm(data, hdr, data.size - hdr)
                 if (enqueuePlayback(sender, pcm)) emitRxSpeaker(sender, ch, pcm)
             } else if (canIndicate(sender, ch, tag)) {
@@ -571,7 +552,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private fun sendVoiceFrame(adpcm: ByteArray) {
         if (!running) return
         val pid = newPid(); markSeen(pid)
-        emitStat("tx")
         val pkt = buildPacket(TYPE_VOICE, MAX_TTL, pid, endpointName.startsWith("GW:"), endpointName, activeChannel, adpcm,
                               txFlags, pinTagOf(activeChannel))
         floodPacket(pkt)
@@ -617,7 +597,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         val tag = pinTagOf(channel)
         if (play && !wanMuted) {
             if (shouldPlay(sender, wireName(channel), tag)) {
-                emitStat("rx")
                 val pcm = decodeFramedAdpcm(p, hdr, p.size - hdr)
                 if (enqueuePlayback(sender, pcm)) emitRxSpeaker(sender, channel, pcm)
             } else if (canIndicate(sender, wireName(channel), tag)) {
@@ -638,7 +617,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             ctrlUntil[link.key] = now + CTRL_GAP_MS
         }
         if (pkt.size > link.mtu - 3) {
-            if (!link.mtuLogged) { link.mtuLogged = true; emitLog("WARN", "Link", "${link.key} mtu=${link.mtu} too small for ${pkt.size}B; dropping") }
+            if (!link.mtuLogged) { link.mtuLogged = true; Log.w(TAG, "Link: ${link.key} mtu=${link.mtu} too small for ${pkt.size}B; dropping") }
             return
         }
         while (link.q.size >= LINK_Q_MAX) link.q.removeFirst()   // drop oldest, keep latency bounded
@@ -710,7 +689,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
      */
     private fun desiredCodedOption(): Int =
         if (activeChannel.isEmpty()) BluetoothDevice.PHY_OPTION_S8 else BluetoothDevice.PHY_OPTION_S2
-    private fun optName(o: Int) = when (o) { BluetoothDevice.PHY_OPTION_S8 -> "S8"; BluetoothDevice.PHY_OPTION_S2 -> "S2"; else -> "any" }
 
     private fun requestCodedPhy(g: BluetoothGatt?, d: BluetoothDevice?) {
         if (!codedPhy || Build.VERSION.SDK_INT < 26) return
@@ -719,26 +697,22 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             // request and the link stays on LE 1M.
             if (g != null) g.setPreferredPhy(BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_LE_CODED_MASK, codedOption)
             else if (d != null) gattServer?.setPreferredPhy(d, BluetoothDevice.PHY_LE_CODED_MASK, BluetoothDevice.PHY_LE_CODED_MASK, codedOption)
-        } catch (e: Exception) { emitLog("WARN", "PHY", "setPreferredPhy err: ${e.message}") }
+        } catch (e: Exception) { Log.w(TAG, "PHY: setPreferredPhy err: ${e.message}") }
     }
 
     /** bleHandler: re-evaluate S8/S2 and re-apply to every live link if it changed. */
-    private fun updateCodedOption(reason: String) {
+    private fun updateCodedOption() {
         if (!running || !codedPhy) return
         val want = desiredCodedOption()
         if (want == codedOption) return
         codedOption = want
-        var n = 0
-        for (l in clientLinks.values) l.gatt?.let { requestCodedPhy(it, null); n++ }
-        for (l in serverLinks.values) l.device?.let { requestCodedPhy(null, it); n++ }
-        emitLog("BLE", "PHY", "coded option -> ${optName(want)} ($reason) re-applied to $n links")
+        for (l in clientLinks.values) l.gatt?.let { requestCodedPhy(it, null) }
+        for (l in serverLinks.values) l.device?.let { requestCodedPhy(null, it) }
     }
-    private fun phyName(p: Int) = when (p) { 1 -> "1M"; 2 -> "2M"; 3 -> "Coded"; else -> "?$p" }
 
     // ───────────────────────────── GATT server (peripheral role) ─────────────────────────────
     private val gattServerCb = object : BluetoothGattServerCallback() {
         override fun onServiceAdded(status: Int, service: BluetoothGattService) = onBle {
-            emitLog("BLE", "Periph", "service added status=$status")
             if (running && shouldAdvertise && status == BluetoothGatt.GATT_SUCCESS) startAdvertising()
         }
         override fun onConnectionStateChange(d: BluetoothDevice, status: Int, ns: Int) = onBle {
@@ -746,23 +720,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             if (ns == BluetoothProfile.STATE_CONNECTED) {
                 if (!running) return@onBle
                 val l = Link(addr, false); l.device = d; serverLinks[addr] = l
-                emitLog("BLE", "Periph", "central connected ${addr.takeLast(5)}${if (codedPhy) " req Coded ${optName(codedOption)}" else ""}")
                 requestCodedPhy(null, d)
-                if (Build.VERSION.SDK_INT >= 26) try { gattServer?.readPhy(d) } catch (_: Exception) {}
             } else if (ns == BluetoothProfile.STATE_DISCONNECTED) {
                 serverLinks.remove(addr); subscribedAddrs.remove(addr); ctrlUntil.remove("S:$addr"); refreshLinks()
-                emitLog("BLE", "Periph", "central disconnected ${addr.takeLast(5)} status=$status")
             }
         }
         override fun onMtuChanged(d: BluetoothDevice, mtu: Int) = onBle {
             serverLinks[d.address]?.let { it.mtu = mtu; it.mtuLogged = false }
-            emitLog("BLE", "Periph", "mtu ${d.address.takeLast(5)}=$mtu")
-        }
-        override fun onPhyUpdate(d: BluetoothDevice, txPhy: Int, rxPhy: Int, status: Int) = onBle {
-            emitLog("BLE", "PHY", "srv ${d.address.takeLast(5)} tx=${phyName(txPhy)} rx=${phyName(rxPhy)} st=$status")
-        }
-        override fun onPhyRead(d: BluetoothDevice, txPhy: Int, rxPhy: Int, status: Int) = onBle {
-            emitLog("BLE", "PHY", "srv read ${d.address.takeLast(5)} tx=${phyName(txPhy)} rx=${phyName(rxPhy)} st=$status")
         }
         override fun onNotificationSent(d: BluetoothDevice, status: Int) = onBle { onLinkSent(serverLinks[d.address]) }
         override fun onCharacteristicReadRequest(d: BluetoothDevice, reqId: Int, off: Int, c: BluetoothGattCharacteristic) {
@@ -788,31 +752,26 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             onBle {
                 val l = serverLinks[d.address] ?: Link(d.address, false).also { it.device = d; serverLinks[d.address] = it }
                 l.ready = enable; refreshLinks()
-                emitLog("BLE", "Periph", "${if (enable) "subscribed" else "unsubscribed"} ${d.address.takeLast(5)}")
                 if (enable) sendHelloNow() else { l.q.clear(); ctrlUntil.remove(l.key) }
             }
         }
     }
 
     private val advCb = object : AdvertiseCallback() {
-        override fun onStartSuccess(settingsInEffect: AdvertiseSettings) { emitLog("BLE", "Periph", "advertising (LE 1M legacy) tag=${tagHex(nodeTag)}") }
-        override fun onStartFailure(errorCode: Int) { emitLog("ERR", "Periph", "advertise failed code=$errorCode") }
+        override fun onStartFailure(errorCode: Int) { Log.e(TAG, "Periph: advertise failed code=$errorCode") }
     }
 
     /** Secondary connectable extended advertisement on LE Coded (primary + secondary PHY). API 26+. */
     private val extAdvCb: Any? = if (Build.VERSION.SDK_INT >= 26) object : AdvertisingSetCallback() {
         override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
-            if (status == ADVERTISE_SUCCESS) emitLog("BLE", "Periph", "advertising (LE Coded extended) txPower=${txPower}dBm")
-            else emitLog("WARN", "Periph", "Coded ext adv failed status=$status (1M legacy still active)")
+            if (status != ADVERTISE_SUCCESS) Log.w(TAG, "Periph: Coded ext adv failed status=$status (1M legacy still active)")
         }
-        override fun onAdvertisingSetStopped(set: AdvertisingSet?) { emitLog("BLE", "Periph", "Coded ext adv stopped") }
     } else null
 
-    private fun tagHex(t: Int) = String.format("%08x", t)
     private fun tagBytes(): ByteArray = byteArrayOf((nodeTag ushr 24).toByte(), (nodeTag ushr 16).toByte(), (nodeTag ushr 8).toByte(), nodeTag.toByte())
 
     private fun startAdvertising() {
-        val adv = btAdapter?.bluetoothLeAdvertiser ?: run { emitLog("ERR", "Periph", "no advertiser"); return }
+        val adv = btAdapter?.bluetoothLeAdvertiser ?: run { Log.e(TAG, "Periph: no advertiser"); return }
         advertiser = adv
         // flags(3) + UUID128(18) + mfg(2+2+4) = 29 B <= 31 B legacy limit.
         val data = AdvertiseData.Builder().setIncludeDeviceName(false).setIncludeTxPowerLevel(false)
@@ -823,14 +782,14 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
                     .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH).setConnectable(true).setTimeout(0).build(),
                 data, advCb)
-        } catch (e: Exception) { emitLog("ERR", "Periph", "advertise err: ${e.message}") }
+        } catch (e: Exception) { Log.e(TAG, "Periph: advertise err: ${e.message}") }
         startCodedAdvertising(adv, data)
     }
 
     private fun startCodedAdvertising(adv: BluetoothLeAdvertiser, data: AdvertiseData) {
         if (Build.VERSION.SDK_INT < 26 || !codedPhy) return
         val a = btAdapter ?: return
-        if (!a.isLeExtendedAdvertisingSupported) { emitLog("BLE", "Periph", "Coded ext adv unsupported (1M only)"); return }
+        if (!a.isLeExtendedAdvertisingSupported) return
         try {
             // Extended connectable advertisements cannot also be scannable.
             val params = AdvertisingSetParameters.Builder()
@@ -840,7 +799,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH).build()
             adv.startAdvertisingSet(params, data, null, null, null, extAdvCb as AdvertisingSetCallback)
             extAdvStarted = true
-        } catch (e: Exception) { emitLog("WARN", "Periph", "Coded ext adv err: ${e.message} (1M legacy still active)") }
+        } catch (e: Exception) { Log.w(TAG, "Periph: Coded ext adv err: ${e.message} (1M legacy still active)") }
     }
 
     private fun startScan() {
@@ -858,17 +817,16 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
 
     /** Renews advertising and scanning, which some phones stall when Wi-Fi goes off. GATT links stay up, and the
      *  unchanged node tag keeps peers from linking twice. Calls close together collapse into one restart. */
-    private fun restartRadio(why: String) {
+    private fun restartRadio() {
         if (!running || radioPending) return
         radioPending = true
         postSession(maxOf(300L, radioAt + RADIO_GAP_MS - SystemClock.uptimeMillis())) {
-            emitLog("BLE", "Node", "restart advertising + scan ($why)")
             stopCodedAdvertising()
             try { advertiser?.stopAdvertising(advCb) } catch (_: Exception) {}
             try { scanner?.stopScan(scanCb) } catch (_: Exception) {}
             postSession(250) {
                 radioPending = false; radioAt = SystemClock.uptimeMillis()
-                try { startScan() } catch (e: Exception) { emitLog("ERR", "Central", "scan restart err: ${e.message}") }
+                try { startScan() } catch (e: Exception) { Log.e(TAG, "Central: scan restart err: ${e.message}") }
                 if (shouldAdvertise) startAdvertising()
             }
         }
@@ -882,12 +840,11 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         override fun onReceive(c: Context?, i: Intent?) {
             when (i?.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)) {
                 BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> if (running) {
-                    emitLog("WARN", "Node", "Bluetooth off, node paused")
+                    Log.w(TAG, "Node: Bluetooth off, node paused")
                     resumeNode = NodeConfig(endpointName, shouldAdvertise, scanner != null)
                     stopInternal(); emitPeers()
                 }
                 BluetoothAdapter.STATE_ON -> resumeNode?.let { n ->
-                    emitLog("BLE", "Node", "Bluetooth on, resuming ${n.name}")
                     try { startNode(n) } catch (_: Exception) {}
                 }
             }
@@ -898,14 +855,14 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
     private val netCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = onBle {
             netSerial++
-            if (lastNetwork != null && lastNetwork != network) restartRadio("network changed")
+            if (lastNetwork != null && lastNetwork != network) restartRadio()
             lastNetwork = network
             if (!online) { online = true; emitNetwork() }
         }
         override fun onLost(network: Network) = onBle {
             val serial = ++netSerial
             bleHandler.postDelayed({
-                if (serial == netSerial) { online = false; emitNetwork(); restartRadio("network lost") }
+                if (serial == netSerial) { online = false; emitNetwork(); restartRadio() }
             }, NET_LOST_MS)
             Unit
         }
@@ -919,9 +876,9 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         if (watching) return
         watching = true
         try { reactCtx.registerReceiver(btReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), null, bleHandler) }
-        catch (e: Exception) { emitLog("WARN", "Node", "no Bluetooth state events: ${e.message}") }
+        catch (e: Exception) { Log.w(TAG, "Node: no Bluetooth state events: ${e.message}") }
         try { (reactCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).registerDefaultNetworkCallback(netCallback) }
-        catch (e: Exception) { emitLog("WARN", "Node", "no network events: ${e.message}") }
+        catch (e: Exception) { Log.w(TAG, "Node: no network events: ${e.message}") }
     }
     private fun unwatchSystem() {
         if (!watching) return
@@ -950,7 +907,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         override fun onBatchScanResults(results: MutableList<ScanResult>) {
             for (r in results) onScanResult(ScanSettings.CALLBACK_TYPE_ALL_MATCHES, r)
         }
-        override fun onScanFailed(errorCode: Int) { emitLog("ERR", "Central", "scan failed code=$errorCode") }
+        override fun onScanFailed(errorCode: Int) { Log.e(TAG, "Central: scan failed code=$errorCode") }
     }
 
     private fun onDiscovered(dev: BluetoothDevice, rssi: Int, primaryPhy: Int, tag: Int?) {
@@ -965,7 +922,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             if (other != null && other != addr && clientLinks.containsKey(other)) return  // same node, other adv set
         }
         val viaCoded = primaryPhy == BluetoothDevice.PHY_LE_CODED
-        emitLog("BLE", "Central", "discovered ${addr.takeLast(5)} rssi=$rssi adv=${phyName(primaryPhy)}${tag?.let { " tag=${tagHex(it)}" } ?: ""}")
         val link = Link(addr, true); link.tag = tag; clientLinks[addr] = link
         if (tag != null) tagToAddr[tag] = addr
         val cb = makeGattCallback(link)
@@ -975,11 +931,11 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             if (Build.VERSION.SDK_INT >= 26)
                 dev.connectGatt(reactCtx, false, cb, BluetoothDevice.TRANSPORT_LE, connMask, bleHandler)
             else dev.connectGatt(reactCtx, false, cb, BluetoothDevice.TRANSPORT_LE)
-        } catch (e: Exception) { emitLog("ERR", "Central", "connect err: ${e.message}"); null }
+        } catch (e: Exception) { Log.e(TAG, "Central: connect err: ${e.message}"); null }
         if (link.gatt == null) { clientLinks.remove(addr); if (tag != null && tagToAddr[tag] == addr) tagToAddr.remove(tag); return }
         postSession(CONNECT_TIMEOUT_MS) {
             if (clientLinks[addr] === link && !link.ready) {
-                emitLog("WARN", "Central", "connect timeout ${addr.takeLast(5)}")
+                Log.w(TAG, "Central: connect timeout ${addr.takeLast(5)}")
                 dropClient(link)
             }
         }
@@ -1001,44 +957,33 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, ns: Int) = onBle {
             if (ns == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 if (!live(g)) return@onBle
-                emitLog("BLE", "Central", "connected ${link.addr.takeLast(5)}${if (codedPhy) " req Coded ${optName(codedOption)}" else ""}")
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                 requestCodedPhy(g, null)
-                if (Build.VERSION.SDK_INT >= 26) try { g.readPhy() } catch (_: Exception) {}
                 if (!g.requestMtu(REQ_MTU)) g.discoverServices()
             } else {
-                emitLog("BLE", "Central", "disconnected ${link.addr.takeLast(5)} status=$status")
                 dropClient(link)
             }
         }
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) = onBle {
             if (!live(g)) return@onBle
             if (status == BluetoothGatt.GATT_SUCCESS) link.mtu = mtu
-            emitLog("BLE", "Central", "mtu ${link.addr.takeLast(5)}=$mtu")
             if (link.char == null) g.discoverServices()
-        }
-        override fun onPhyUpdate(g: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) = onBle {
-            emitLog("BLE", "PHY", "cli ${link.addr.takeLast(5)} tx=${phyName(txPhy)} rx=${phyName(rxPhy)} st=$status")
-        }
-        override fun onPhyRead(g: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) = onBle {
-            emitLog("BLE", "PHY", "cli read ${link.addr.takeLast(5)} tx=${phyName(txPhy)} rx=${phyName(rxPhy)} st=$status")
         }
         @Suppress("DEPRECATION")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = onBle {
             if (!live(g)) return@onBle
             val c = g.getService(SERVICE_UUID)?.getCharacteristic(CHAR_UUID)
-            if (c == null) { emitLog("WARN", "Central", "no mesh char on ${link.addr.takeLast(5)}"); dropClient(link); return@onBle }
+            if (c == null) { Log.w(TAG, "Central: no mesh char on ${link.addr.takeLast(5)}"); dropClient(link); return@onBle }
             link.char = c
             g.setCharacteristicNotification(c, true)
             val cccd = c.getDescriptor(CCCD_UUID) ?: run { dropClient(link); return@onBle }
             val ok = if (Build.VERSION.SDK_INT >= 33)
                 g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == STATUS_SUCCESS
             else { cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE; g.writeDescriptor(cccd) }
-            if (!ok) { emitLog("ERR", "Central", "CCCD write failed"); dropClient(link) }
+            if (!ok) { Log.e(TAG, "Central: CCCD write failed"); dropClient(link) }
         }
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) = onBle {
             if (!live(g)) return@onBle
-            emitLog("BLE", "Central", "notify=${status == BluetoothGatt.GATT_SUCCESS} ${link.addr.takeLast(5)}")
             if (status == BluetoothGatt.GATT_SUCCESS) { link.ready = true; refreshLinks(); sendHelloNow() } else dropClient(link)
         }
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) = onBle {
@@ -1122,7 +1067,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(SAMPLE_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
             .setBufferSizeInBytes(maxOf(minBuf * 2, FRAME_SAMPLES * 2 * 4)).setTransferMode(AudioTrack.MODE_STREAM).build()
-        emitLog("BLE", "Audio", "playback ready 8kHz minBuf=$minBuf")
         return t
     }
 
@@ -1162,11 +1106,11 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                         if (kotlin.math.sqrt(sum / out.size) >= RX_VOICE_RMS) lastRxAudioPlayedMs = SystemClock.uptimeMillis()
                     }
                     val n = t.write(out, 0, out.size)
-                    if (n < 0) { emitLog("WARN", "Audio", "AudioTrack write=$n, reopening"); close(); Thread.sleep(50) }
+                    if (n < 0) { Log.w(TAG, "Audio: AudioTrack write=$n, reopening"); close(); Thread.sleep(50) }
                 } catch (e: InterruptedException) {
                     return
                 } catch (e: Exception) {
-                    emitLog("ERR", "Audio", "playback err: ${e.message}, retrying"); close()
+                    Log.e(TAG, "Audio: playback err: ${e.message}, retrying"); close()
                     try { Thread.sleep(300) } catch (_: InterruptedException) { return }
                 }
             }
@@ -1198,10 +1142,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         var rs = Resampler(CAPTURE_RATE)
         val inBuf = ShortArray(320)                         // 20 ms @ 16 kHz
         val frame = ShortArray(FRAME_SAMPLES); var fill = 0
-        var lastFailLog = 0L; var wantSince = 0L; var lastLevel = 0L; var fromWebRtc = false
-        // Diagnostics for the last second (this thread only), see emitDiag.
-        var dRec = 0; var dRecLive = 0; var dShared = 0; var dTx = 0; var dPeak = 0f; var dTotal = 0L
-        var lastDiag = 0L; var micState = "idle"
+        var lastFailLog = 0L; var wantSince = 0L; var lastLevel = 0L
         // TX noise gate (this thread only). Silence is not transmitted, over BLE or WAN.
         var txFloor = TX_VOICE_RMS / RX_FLOOR_RATIO; var txHang = 0; var txGateAt = 0L; var txGateChannel = ""
         /** True while the frame belongs to speech: above -38 dBFS and 2.5x the adaptive noise floor, or within the
@@ -1219,25 +1160,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             if (txHang <= 0) return false
             txHang--
             return true
-        }
-        fun emitDiag(now: Long) {
-            lastDiag = now
-            val m = Arguments.createMap()
-            m.putString("platform", "android")
-            m.putString("engineState", micState)
-            m.putString("source", when {
-                !wantMic -> "idle"
-                fromWebRtc -> "webrtc"
-                rec != null -> "recorder"
-                else -> "none"
-            })
-            m.putInt("micFramesCaptured", dRec); m.putInt("micLiveFrames", dRecLive)
-            m.putInt("webRtcFrames", dRtcFrames.getAndSet(0)); m.putInt("webRtcUsed", dShared)
-            m.putDouble("micFramesTotal", dTotal.toDouble()); m.putDouble("micRms", dPeak.toDouble())
-            m.putInt("txFrames", dTx)
-            m.putInt("rxVoiced", dRxVoiced.getAndSet(0)); m.putInt("rxSilent", dRxSilent.getAndSet(0))
-            emit("MeshAudioDiag", m)
-            dRec = 0; dRecLive = 0; dShared = 0; dTx = 0; dPeak = 0f
         }
         fun closeRec() {
             if (rec == null) return
@@ -1263,8 +1185,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 var sum = 0.0
                 for (k in 0 until FRAME_SAMPLES) { val f = frame[k].toDouble() / 32768.0; sum += f * f }
                 val rms = kotlin.math.sqrt(sum / FRAME_SAMPLES).toFloat()
-                if (rms > dPeak) dPeak = rms
-                dTotal++
                 if (now - lastLevel >= 100) {
                     if (rms > 0.012f) {
                         lastLevel = now
@@ -1273,15 +1193,12 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                     }
                 }
                 if (!txGateOpen(rms, now)) continue
-                dTx++
                 val adpcm = encodeFramedAdpcm(frame, FRAME_SAMPLES)
                 bleHandler.post { sendVoiceFrame(adpcm) }
             }
         }
         try {
             while (alive(gen)) {
-                val tick = SystemClock.uptimeMillis()
-                if (tick - lastDiag >= 1000) emitDiag(tick)
                 // Alpha and Bravo have no LiveKit track: the mesh is their only mic owner, gateway or not.
                 val local = activeChannel.equals("Alpha", true) || activeChannel.equals("Bravo", true)
                 val isGw = endpointName.startsWith("GW:") && !local
@@ -1289,7 +1206,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 val shouldCapture = loopbackActive || (micLive && activeChannel.isNotEmpty() && (!isGw || readyLinks > 0 || tapLocal))
                 wantMic = shouldCapture
                 if (!shouldCapture) {
-                    micState = "idle"
                     closeRec(); fill = 0; wantSince = 0L; webrtcMic.clear()
                     try { Thread.sleep(20) } catch (_: InterruptedException) { break }
                     continue
@@ -1298,32 +1214,26 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 if (wantSince == 0L) wantSince = now
                 if (now - webrtcMicAt < WEBRTC_MIC_FRESH_MS) {
                     if (rec != null) { closeRec(); fill = 0 }
-                    if (!fromWebRtc) { fromWebRtc = true; emitLog("BLE", "Audio", "mic shared from WebRTC") }
-                    micState = "webrtc"
                     val c = try { webrtcMic.pollFirst(40, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { break }
-                    if (c != null) { dShared++; feed(c.pcm, c.pcm.size, c.rate) }
+                    if (c != null) feed(c.pcm, c.pcm.size, c.rate)
                     continue
                 }
                 if (rec == null) {
                     if (isGw && !loopbackActive && now - wantSince < GW_MIC_GRACE_MS) {
-                        micState = "gw-grace"
                         try { Thread.sleep(20) } catch (_: InterruptedException) { break }
                         continue
                     }
                     recRate = CAPTURE_RATE
                     val opened = openRecorder(CAPTURE_RATE) ?: openRecorder(SAMPLE_RATE).also { recRate = SAMPLE_RATE }
                     if (opened == null) {
-                        micState = "unavailable"
-                        if (now - lastFailLog > 5000) { lastFailLog = now; emitLog("ERR", "Audio", "AudioRecord unavailable (RECORD_AUDIO?)") }
+                        if (now - lastFailLog > 5000) { lastFailLog = now; Log.e(TAG, "Audio: AudioRecord unavailable (RECORD_AUDIO?)") }
                         try { Thread.sleep(500) } catch (_: InterruptedException) { break }
                         continue
                     }
                     rec = opened
                     try { if (AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(opened.audioSessionId)?.also { it.enabled = true } } catch (_: Exception) {}
                     try { if (NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(opened.audioSessionId)?.also { it.enabled = true } } catch (_: Exception) {}
-                    rs = Resampler(recRate); fill = 0; fromWebRtc = false
-                    micState = "recorder ${recRate}Hz aec=${aec != null} ns=${ns != null}"
-                    emitLog("BLE", "Audio", "mic open ${recRate}Hz")
+                    rs = Resampler(recRate); fill = 0
                 }
                 val want = if (recRate == CAPTURE_RATE) inBuf.size else FRAME_SAMPLES
                 val read = try { rec?.read(inBuf, 0, want) ?: -1 } catch (_: Exception) { -1 }
@@ -1332,8 +1242,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                     try { Thread.sleep(20) } catch (_: InterruptedException) { break }
                     continue
                 }
-                dRec++
-                for (k in 0 until read) if (inBuf[k].toInt() != 0) { dRecLive++; break }
                 feed(inBuf, read, recRate)
             }
         } finally { wantMic = false; closeRec() }
@@ -1351,8 +1259,6 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         nodeTag = newPid()
         tagToAddr.clear()
         val extAdv = Build.VERSION.SDK_INT >= 26 && adapter.isLeExtendedAdvertisingSupported
-        emitLog("BLE", "Node", "start $name adv=$advertise scan=$discover codedPhy=$codedPhy extAdv=$extAdv" +
-            (if (codedPhy) " coded=${optName(codedOption)}" else ""))
 
         val server = mgr.openGattServer(reactCtx, gattServerCb) ?: throw IllegalStateException("openGattServer failed")
         gattServer = server
@@ -1377,7 +1283,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
                 val now = SystemClock.uptimeMillis()
                 for (l in clientLinks.values.toList() + serverLinks.values.toList())
                     if (l.busy && now - l.busySince > LINK_BUSY_TIMEOUT_MS) { l.busy = false; pump(l) }
-                if (now - radioAt > SCAN_MAX_MS) restartRadio("scan age")
+                if (now - radioAt > SCAN_MAX_MS) restartRadio()
                 bleHandler.postAtTime(this, session, SystemClock.uptimeMillis() + HELLO_MS)
             }
         }
@@ -1424,7 +1330,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             startAudioThreads(gen)
             resumeNode = null
         } catch (e: Exception) {
-            emitLog("ERR", "Node", "start failed: ${e.message}")
+            Log.e(TAG, "Node: start failed: ${e.message}")
             stopInternal()
             throw e
         }
@@ -1439,14 +1345,13 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
             val sameUser = name.substringAfter(':') == endpointName.substringAfter(':')
             if (running && sameUser && advertise == shouldAdvertise && discover == (scanner != null)) {
                 // GW <-> P2P is only a role change: keep GATT links, advertising and audio threads alive.
-                emitLog("BLE", "Node", "role switch $endpointName -> $name (links kept)")
                 previousName = endpointName; endpointName = name
                 peers.remove(wireName(name)); myBestParent = ""; myGwHops = 255
                 // Our name and role travel in hellos, not in the advertisement. Repeat it: a single unacknowledged
                 // hello, or one swallowed by the rate limit, left peers with the stale role for seconds.
                 ctrlUntil.clear(); sendHelloNow(); emitPeers()
                 for (d in longArrayOf(200, 700)) postSession(d) { ctrlUntil.clear(); sendHelloNow() }
-                restartRadio("role switch")
+                restartRadio()
                 promise.resolve(true); return@post
             }
             try {
@@ -1460,7 +1365,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
 
     @ReactMethod
     fun restartMeshRadio(p: Promise) {
-        bleHandler.post { restartRadio("WAN lost"); p.resolve(true) }
+        bleHandler.post { restartRadio(); p.resolve(true) }
     }
 
     @ReactMethod
@@ -1468,7 +1373,7 @@ class MeshNearbyModule(private val reactCtx: ReactApplicationContext) : ReactCon
         activeChannel = ch; micLive = tx
         bleHandler.post {
             if (!tx) ctrlUntil.clear()
-            updateCodedOption(if (ch.isEmpty()) "relay-only" else "channel '$ch'")
+            updateCodedOption()
         }
         p.resolve(true)
     }

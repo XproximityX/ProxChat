@@ -116,6 +116,10 @@ export function leaseTier(state: LeaseState, now = Date.now()): 'free' | 'pro' {
   return leaseGrants(state) && !state.clockBad && now < state.lease.tierExpiresAt ? 'pro' : 'free';
 }
 
+/** T3 LIFETIME, as opposed to a monthly T2 PRO. */
+export const isLifetime = (state: LeaseState) =>
+  leaseTier(state) === 'pro' && (perpetualOf(state) !== null || state.lease.planType !== 'MONTHLY');
+
 /** Concurrent devices the account allows, 1-8. The server's lease knows the current number of seats. */
 export function leaseMaxDevices(state: LeaseState): number {
   const key = perpetualOf(state);

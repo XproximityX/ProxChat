@@ -1,9 +1,7 @@
 import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Alert, Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState, Modal, FlatList, Platform, Share, StatusBar } from 'react-native';
-import { meshLogger, LogEntry } from '../mesh/meshDebugLogger';
-import { meshAudioDiag, MeshAudioDiag, formatAudioDiag } from '../mesh/meshAudioDiag';
+import { Alert, Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState } from 'react-native';
 import { ChannelInfo, JoinResult, useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
 import { VadControls } from '../components/VadControls';
 import { ChannelCard } from '../components/ChannelCard';
@@ -16,7 +14,7 @@ import { initLockScreenComms, syncLockScreenNotification, LockActionId } from '.
 import { API_BASE_URL } from '../config/serverEndpoints';
 import { mergeParticipants } from '../utils/participants';
 import { authRequest, AuthResult, readAccount, refreshBody, renewLease, touchClock, updateAccount } from '../services/account';
-import { isLease, leaseMaxDevices, leaseTier } from '../services/lease';
+import { isLease, isLifetime, leaseMaxDevices, leaseTier } from '../services/lease';
 import { AccountModal } from './AccountModal';
 import { applyRevocationList, enforceRevocations, onSteppedDown } from '../services/revocation';
 import { nodeId } from '../utils/identity';
@@ -94,6 +92,7 @@ export const HomeScreen: React.FC = () => {
   }, [pinFocusRequest]);
   const tier = session?.tier ?? 'relay';
   const isPro = tier === 'pro';
+  const [lifetime, setLifetime] = useState(false);
   const memory = useServerMemory(session?.username ?? '');
   useEffect(() => { if (!session) setShowBrowser(false); }, [session]);
   /** The tier changed: server heartbeat, lease expiry or a duplicate nearby. */
@@ -101,10 +100,11 @@ export const HomeScreen: React.FC = () => {
     setSession((s) => (s && s.tier !== 'relay' && s.tier !== newTier ? { ...s, tier: newTier, wanRemainingSec } : s));
     updateAccount((a) => ({ ...a, wanRemainingSec, wanDay: utcDay() }));
   }, []);
-  /** The plan's device limit, announced over BLE, follows the stored lease. */
-  const syncDeviceLimit = useCallback(async () => {
+  /** The plan badge, and the device limit announced over BLE, follow the stored lease. */
+  const syncPlan = useCallback(async () => {
     const account = await readAccount();
     if (!account) return;
+    setLifetime(isLifetime(account));
     const maxDevices = leaseMaxDevices(account);
     setSession((s) => (s && s.tier !== 'relay' && s.maxDevices !== maxDevices ? { ...s, maxDevices } : s));
   }, []);
@@ -114,22 +114,25 @@ export const HomeScreen: React.FC = () => {
       const tier = await renewLease(r.lease);
       const { authToken, lease, wanRemainingSec = null } = r;
       setSession((s) => (s && s.tier !== 'relay' ? { ...s, authToken, tier, wanRemainingSec, issuedAt: lease.issuedAt } : s));
-      await syncDeviceLimit();
+      await syncPlan();
     } else if (r.status === 401 && r.code) {
       forceLogoutRef.current(r.code);
     }
-  }, [syncDeviceLimit]);
+  }, [syncPlan]);
   // A signed revocation list named our account, from the server or from a BLE neighbour.
   useEffect(() => onSteppedDown(async () => {
     const account = await readAccount();
     if (account && leaseTier(account) === 'free') applyTier('free', null);
-    await syncDeviceLimit();
-  }), [applyTier, syncDeviceLimit]);
+    await syncPlan();
+  }), [applyTier, syncPlan]);
   // The cached list also applies to an account that signs in after it arrived.
   const signedInAs = session?.accountId;
   useEffect(() => {
     if (signedInAs) enforceRevocations();
   }, [signedInAs]);
+  useEffect(() => {
+    if (signedInAs) syncPlan();
+  }, [signedInAs, session?.tier, syncPlan]);
   // Offline the lease still runs out, and a clock set back still counts.
   const proSession = session?.tier === 'pro';
   useEffect(() => {
@@ -142,19 +145,7 @@ export const HomeScreen: React.FC = () => {
   }, [proSession, applyTier]);
   // fetchServerRooms logs back in with the saved credentials for this marker token.
   const handleAuthExpired = () => setSession((s) => (s && s.tier !== 'relay' ? { ...s, authToken: 'offline-authenticated' } : s));
-  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [showAccount, setShowAccount] = useState(false);
-  const [diagLogs, setDiagLogs] = useState<LogEntry[]>([]);
-  const [audioDiag, setAudioDiag] = useState<MeshAudioDiag | null>(null);
-
-  useEffect(() => {
-    // Only while visible: every log line would otherwise re-render the whole screen.
-    if (!showDiagnostics) return;
-    const offLogs = meshLogger.subscribe((logs) => setDiagLogs(logs));
-    const offAudio = meshAudioDiag.subscribe(setAudioDiag);
-    return () => { offLogs(); offAudio(); };
-  }, [showDiagnostics]);
-
   const {
     channels,
     joinChannel,
@@ -209,6 +200,13 @@ export const HomeScreen: React.FC = () => {
   );
   forceReachCheckRef.current = forceReachabilityCheck;
 
+  // Single source for every user count on screen: LiveKit + fresh server roster + mesh peers, case-insensitive.
+  const rosterFor = (name: string) =>
+    rosterFresh ? serverRooms.find((r) => r.name.toLowerCase() === name.toLowerCase())?.participants ?? [] : [];
+  const displayChannels = channels.map((c) => {
+    const members = mergeParticipants(c.name, c.activeSpeakers, rosterFor(c.name), meshState.peers);
+    return { ...c, activeSpeakers: members, memberCount: members.length };
+  });
   const proxyAuthBusyRef = useRef(false);
   const { carrier, carrying, nearby, onRoomData, freeDevicesOn } = useWanBridge(
     {
@@ -224,7 +222,9 @@ export const HomeScreen: React.FC = () => {
       peers: meshState.peers,
       wanLeft,
       pins: Object.fromEntries(channels.map((c) => [c.name, getPin(c.name)])),
-      advertise: channels.map((c) => c.name).filter(isVerified),
+      advertise: displayChannels
+        .filter((c) => isVerified(c.name))
+        .map((c) => ({ name: c.name, count: c.memberCount })),
       account: session?.accountId && session.issuedAt
         ? { tag: accountTag(session.accountId), issuedAt: session.issuedAt, maxDevices: session.maxDevices ?? 1 }
         : null,
@@ -436,7 +436,7 @@ export const HomeScreen: React.FC = () => {
         if (data.revocations) await applyRevocationList(data.revocations);
         if (sentToken && (data.tier === 'free' || data.tier === 'pro')) {
           const granted = isLease(data.lease) ? await renewLease(data.lease) : data.tier;
-          if (isLease(data.lease)) await syncDeviceLimit();
+          if (isLease(data.lease)) await syncPlan();
           if (granted !== session.tier) {
             applyTier(granted, typeof data.wanRemainingSec === 'number' ? data.wanRemainingSec : null);
           }
@@ -454,7 +454,7 @@ export const HomeScreen: React.FC = () => {
       clearTimeout(timeout);
       isFetchingRef.current = false;
     }
-  }, [session?.serverIp, session?.username, session?.authToken, session?.tier, applyTier, adoptRefresh, syncDeviceLimit]);
+  }, [session?.serverIp, session?.username, session?.authToken, session?.tier, applyTier, adoptRefresh, syncPlan]);
 
   useEffect(() => {
     if (!session?.serverIp) return;
@@ -498,18 +498,13 @@ export const HomeScreen: React.FC = () => {
     return () => { active = false; };
   }, [session, fetchServerRooms]);
 
-  // Single source for every user count on screen: LiveKit + fresh server roster + mesh peers, case-insensitive.
-  const rosterFor = (name: string) =>
-    rosterFresh ? serverRooms.find((r) => r.name.toLowerCase() === name.toLowerCase())?.participants ?? [] : [];
-  const displayChannels = channels.map((c) => {
-    const members = mergeParticipants(c.name, c.activeSpeakers, rosterFor(c.name), meshState.peers);
-    return { ...c, activeSpeakers: members, memberCount: members.length };
-  });
   const roomCount = (room: ServerRoom) => {
     const joined = displayChannels.find((c) => c.name.toLowerCase() === room.name.toLowerCase());
-    if (joined) return joined.memberCount;
+    // The advertised count includes users this phone cannot name: those on WAN or out of its BLE range.
+    const advertised = nearby.find((n) => n.name.toLowerCase() === room.name.toLowerCase())?.count ?? 0;
+    if (joined) return Math.max(joined.memberCount, advertised);
     const merged = mergeParticipants(room.name, [], rosterFor(room.name), meshState.peers).length;
-    return Math.max(merged, rosterFresh ? room.numParticipants : 0);
+    return Math.max(merged, advertised, rosterFresh ? room.numParticipants : 0);
   };
 
   if (!session) {
@@ -667,7 +662,7 @@ export const HomeScreen: React.FC = () => {
                   ellipsizeMode="tail"
                   style={{ color: '#9CA3AF', fontSize: 12, marginTop: 1 }}
                 >
-                  @{session.username}{isRelayOnly ? '' : isPro ? ' • PRO ›' : ' • FREE ›'}
+                  @{session.username}{isRelayOnly ? '' : isPro ? (lifetime ? ' • LIFETIME ›' : ' • PRO ›') : ' • FREE ›'}
                 </Text>
               </View>
             </TouchableOpacity>
@@ -735,20 +730,6 @@ export const HomeScreen: React.FC = () => {
       <Text style={{ color: '#FCA5A5', fontSize: 12, fontWeight: '700' }}>Exit</Text>
     </TouchableOpacity>
   )}
-  <TouchableOpacity
-    onPress={() => setShowDiagnostics(true)}
-    accessibilityLabel="Open Mesh Diagnostics"
-    style={{
-      backgroundColor: '#1A1D26',
-      borderWidth: 1,
-      borderColor: '#2A2E3A',
-      paddingHorizontal: 7,
-      paddingVertical: 8,
-      borderRadius: 10,
-    }}
-  >
-    <Text style={{ color: '#3D4455', fontSize: 13, fontWeight: '700' }}>⋮</Text>
-  </TouchableOpacity>
 </View>
 </View>
 {isRelayOnly && (
@@ -905,7 +886,7 @@ export const HomeScreen: React.FC = () => {
         <View style={{ backgroundColor: '#161922', borderRadius: 16, padding: 16, borderWidth: 1, borderColor: '#262C3A', gap: 14 }}>
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
             <Text style={{ color: '#9CA3AF', fontSize: 12, fontWeight: '700', letterSpacing: 0.5 }}>
-              {isPro ? `CHANNELS (${visibleRooms.length})` : 'CHANNELS'}
+              {isPro ? `Channels Nearby / Joined (${visibleRooms.length})` : 'Channels Nearby / Joined'}
             </Text>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
               <TouchableOpacity onPress={fetchServerRooms}>
@@ -1064,75 +1045,7 @@ export const HomeScreen: React.FC = () => {
       visible={showAccount && !isRelayOnly}
       tier={isPro ? 'pro' : 'free'}
       onClose={() => setShowAccount(false)}
-      onUpgraded={(granted) => { applyTier(granted, null); syncDeviceLimit(); }}
     />
-
-    <Modal
-      visible={showDiagnostics}
-      animationType="slide"
-      presentationStyle="pageSheet"
-      onRequestClose={() => setShowDiagnostics(false)}
-    >
-      <SafeAreaView style={{ flex: 1, backgroundColor: '#000000' }}>
-        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 14, paddingTop: (Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) : 0) + 12, paddingBottom: 10, borderBottomWidth: 1, borderBottomColor: '#21262d' }}>
-          <Text style={{ color: '#58a6ff', fontWeight: '700', fontSize: 14 }}>
-            Mesh Diagnostics
-          </Text>
-          <View style={{ flexDirection: 'row', gap: 10 }}>
-            <TouchableOpacity
-              onPress={() => Share.share({ message: meshLogger.exportText() }).catch(() => {})}
-              style={{ backgroundColor: '#21262d', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, borderWidth: 1, borderColor: '#30363d' }}
-            >
-              <Text style={{ color: '#c9d1d9', fontSize: 12 }}>Share</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() => meshLogger.clear()}
-              style={{ backgroundColor: '#21262d', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, borderWidth: 1, borderColor: '#30363d' }}
-            >
-              <Text style={{ color: '#c9d1d9', fontSize: 12 }}>Clear</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() => setShowDiagnostics(false)}
-              style={{ backgroundColor: '#21262d', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, borderWidth: 1, borderColor: '#30363d' }}
-            >
-              <Text style={{ color: '#f85149', fontSize: 12, fontWeight: '700' }}>✕</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-        <View style={{ paddingHorizontal: 14, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: '#21262d' }}>
-          <Text style={{ color: '#8b949e', fontSize: 11 }}>
-            Mode: {meshState.activeMode.toUpperCase()} · Override: {meshState.manualOverride} · Peers: {meshState.peers.length} · {Platform.OS.toUpperCase()}
-          </Text>
-          <Text style={{ color: '#8b949e', fontSize: 10, marginTop: 1 }} numberOfLines={1}>
-            {meshState.statusText}
-          </Text>
-          {formatAudioDiag(audioDiag).map((line, i) => (
-            <Text key={i} style={{ color: i === 0 ? '#56d364' : '#8b949e', fontSize: 10, marginTop: 1, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace' }}>
-              {line}
-            </Text>
-          ))}
-        </View>
-        <FlatList
-          data={diagLogs}
-          keyExtractor={(item) => item.id}
-          style={{ flex: 1, paddingHorizontal: 10, paddingTop: 4 }}
-          renderItem={({ item }) => {
-            let color = '#8b949e';
-            if (item.level === 'ERR') color = '#f85149';
-            else if (item.level === 'BLE') color = '#79c0ff';
-            else if (item.level === 'PKT') color = '#56d364';
-            else if (item.level === 'WARN') color = '#e3b341';
-            return (
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginVertical: 1 }}>
-                <Text style={{ color: '#484f58', fontSize: 10, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', marginRight: 4 }}>{item.timestamp}</Text>
-                <Text style={{ color, fontSize: 10, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', fontWeight: 'bold', marginRight: 4 }}>[{item.level}][{item.tag}]</Text>
-                <Text style={{ color, fontSize: 10, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', flex: 1 }}>{item.message}</Text>
-              </View>
-            );
-          }}
-        />
-      </SafeAreaView>
-    </Modal>
 
     </AnimatedWorkBandBg>
   );

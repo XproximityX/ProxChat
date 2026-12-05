@@ -3,7 +3,6 @@ import { NativeEventEmitter, NativeModules } from 'react-native';
 import { Room, RoomEvent } from 'livekit-client';
 import { API_BASE_URL, LIVEKIT_WS_URL } from '../config/serverEndpoints';
 import { sendControl, subscribeControl } from './MeshRelayManager';
-import { meshLogger } from './meshDebugLogger';
 import {
   applyRevocationList,
   currentList,
@@ -59,13 +58,13 @@ export function useWanBridge(config: BridgeConfig, hookDeps: HookDeps) {
       native: {
         setWanBridge: (local, mesh, muteWan, noWan, flood) => {
           MeshNearbyModule?.setWanBridge?.(local, mesh, muteWan, noWan, flood).catch((e: Error) =>
-            meshLogger.err('WanBridge', `setWanBridge err: ${e.message}`),
+            console.error(`WanBridge setWanBridge err: ${e.message}`),
           );
         },
         injectWanVoice: (data, channel, play, flood) => MeshNearbyModule?.injectWanVoice?.(data, channel, play, flood),
         setMeshPins: (entries) => {
           MeshNearbyModule?.setMeshPins?.(entries).catch((e: Error) =>
-            meshLogger.err('WanBridge', `setMeshPins err: ${e.message}`),
+            console.error(`WanBridge setMeshPins err: ${e.message}`),
           );
         },
       },
@@ -85,7 +84,6 @@ export function useWanBridge(config: BridgeConfig, hookDeps: HookDeps) {
         pendingAcks,
         relayAck: (ack) => { relayAck(ack); },
       },
-      log: (msg) => meshLogger.info('WanBridge', msg),
     });
   }
   const bridge = bridgeRef.current;
