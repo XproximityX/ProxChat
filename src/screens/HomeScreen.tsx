@@ -1,7 +1,7 @@
 import { AnimatedWorkBandBg } from '../components/AnimatedWorkBandBg';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Alert, Animated, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState } from 'react-native';
+import { Alert, Animated, StyleSheet, View, Text, TextInput, TouchableOpacity, ScrollView, SafeAreaView, AppState } from 'react-native';
 import { ChannelInfo, JoinResult, useMultiChannelLiveKit } from '../hooks/useMultiChannelLiveKit';
 import { VadControls } from '../components/VadControls';
 import { ChannelCard } from '../components/ChannelCard';
@@ -24,7 +24,8 @@ import { useWanBridge } from '../mesh/useWanBridge';
 import { useWanQuota } from '../hooks/useWanQuota';
 import { useServerMemory } from '../hooks/useServerMemory';
 import { BrowserJoinResult, ServerBrowser } from '../components/ServerBrowser';
-import { VoiceServer, parseServers, roomLabel, serverNameOf } from '../services/servers';
+import { MAIN, VoiceServer, parseServers, roomLabel, serverNameOf, subNameOf } from '../services/servers';
+import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
 import { LOCAL_TOKENS, LOCAL_CHANNELS, MAX_FREE_PER_CHANNEL, Session, isLocalChannel, utcDay } from '../types/session';
 
 const LOGOUT_NOTICES: Record<string, string> = {
@@ -47,6 +48,13 @@ const SERVER_ROSTER_TTL_MS = 10000;
 const SERVER_TREE_CACHE_KEY = 'voice_cached_server_tree_v1';
 /** Per account: another one signing in on this phone must not see them. */
 const myServersCacheKey = (user: string) => `voice_cached_my_servers_v1:${user.toLowerCase()}`;
+/** Short title of a channel: its own name, or the server's for a server's Main channel. */
+const channelTitle = (room: string) => (subNameOf(room) === MAIN ? serverNameOf(room) : subNameOf(room));
+/** A gateway / P2P header pill: gold when that mode is on, green when standing by, grey when the mesh is off. */
+const meshTone = (off: boolean, active: boolean) =>
+  off ? { bg: colors.surface2, border: colors.borderStrong, fg: colors.textDim }
+    : active ? { bg: colors.warnSoft, border: colors.warn, fg: colors.warnText }
+      : { bg: colors.successSoft, border: colors.success, fg: colors.successText };
 
 export const HomeScreen: React.FC = () => {
   const [session, setSession] = useState<Session | null>(null);
@@ -184,7 +192,11 @@ export const HomeScreen: React.FC = () => {
     },
   });
 
-  const activeMeshChannel = channels.find((c) => !c.isMuted)?.name ?? channels.at(0)?.name ?? '';
+  /** The channel last joined or tapped; the first one if that was left. */
+  const [focusedName, setFocusedName] = useState('');
+  const focused = channels.find((c) => c.name.toLowerCase() === focusedName.toLowerCase()) ?? channels.at(0);
+  // A live mic decides where the mesh transmits; focus only chooses among several, or while all are muted.
+  const activeMeshChannel = (focused && !focused.isMuted ? focused : channels.find((c) => !c.isMuted) ?? focused)?.name ?? '';
   const isMeshMicLive = channels.some((c) => !c.isMuted);
   const meshListenChannels = channels.filter((c) => c.isListening).map((c) => c.name);
   // The on-air name of this device; the callsign alone is what people see.
@@ -538,14 +550,19 @@ export const HomeScreen: React.FC = () => {
   const nearbyRooms: ServerRoom[] = (tier === 'relay' ? [] : nearby)
     .filter((n) => !listedRooms.some((r) => r.name.toLowerCase() === n.name.toLowerCase()))
     .map((n) => ({ name: n.name, numParticipants: 0, participants: [], hasPin: n.tags.some((t) => t !== 0) }));
+  const joinedNames = new Set(channels.map((c) => c.name.toLowerCase()));
+  // Joined WAN channels are always shown, whether or not the server list or a beacon names them.
+  const joinedRoomList: ServerRoom[] = channels
+    .filter((c) => !isLocalChannel(c.name))
+    .map((c) => serverRooms.find((r) => r.name.toLowerCase() === c.name.toLowerCase())
+      ?? { name: c.name, numParticipants: 0, participants: [], hasPin: false });
   const visibleRooms: ServerRoom[] = [
     ...LOCAL_CHANNELS.map((name) => ({ name, numParticipants: 0, participants: [], hasPin: false })),
-    ...listedRooms,
-    ...nearbyRooms,
+    ...joinedRoomList,
+    ...[...listedRooms, ...nearbyRooms].filter((r) => !joinedNames.has(r.name.toLowerCase())),
   ];
   const freeCountOn = (room: ServerRoom) =>
     Math.max(freeDevicesOn(room.name).length, rosterFresh ? room.freeCount ?? 0 : 0);
-  const joinedNames = new Set(channels.map((c) => c.name.toLowerCase()));
   const isAllAudioMuted = channels.length > 0 && channels.every((c) => !c.isListening);
   const isAllMicsMuted = channels.length > 0 && channels.every((c) => c.isMuted);
 
@@ -555,6 +572,7 @@ export const HomeScreen: React.FC = () => {
     if (tier === 'free' && !isLocalChannel(name)) guestRef.current.add(name.toLowerCase());
     const result = await joinChannel(name, targetPin);
     if (result === 'joined') {
+      setFocusedName(name);
       setPinPrompt(null);
       setPromptPin('');
       await refreshNow();
@@ -567,7 +585,7 @@ export const HomeScreen: React.FC = () => {
   };
 
   const handleSelectServerRoom = async (room: ServerRoom) => {
-    if (joinedNames.has(room.name.toLowerCase())) return;
+    if (joinedNames.has(room.name.toLowerCase())) return setFocusedName(room.name);
     if (tier === 'free' && freeCountOn(room) >= MAX_FREE_PER_CHANNEL) {
       Alert.alert('Channel Notice', `${room.name} already has ${MAX_FREE_PER_CHANNEL} Free devices.`);
       return;
@@ -593,14 +611,10 @@ export const HomeScreen: React.FC = () => {
       Alert.alert('Channel Notice', `${room} already has ${MAX_FREE_PER_CHANNEL} Free devices.`);
       return 'failed';
     }
-    // Like TeamSpeak, moving within a server leaves the channel you were in (free accounts hold one anyway).
-    const server = serverNameOf(room).toLowerCase();
-    const siblings = channels.map((c) => c.name).filter((n) => serverNameOf(n).toLowerCase() === server);
+    // Pro accounts stay in their other channels; the hook limits free accounts to one.
     const result = await enterChannel(room, hasPin ? pin : '');
     if (result === 'badpin') return 'locked';
-    if (result !== 'joined') return 'failed';
-    for (const name of siblings) await leaveChannel(name);
-    return 'joined';
+    return result === 'joined' ? 'joined' : 'failed';
   };
 
   /** Who is in a channel: LiveKit, the server roster and mesh peers. */
@@ -632,298 +646,165 @@ export const HomeScreen: React.FC = () => {
   };
 
   const isRelayOnly = session?.authToken === 'relay-only';
+  const meshOff = meshState.manualOverride === 'off';
+  const gwTone = meshTone(meshOff, meshState.manualOverride === 'gateway' || gwAutoActive);
+  const p2pTone = meshTone(meshOff, meshState.manualOverride === 'offline_p2p' || p2pAutoActive);
+  const statusGood = meshState.gatewayEnabled && meshState.isServerReachable;
+
+  /** Where a channel sits: region, category, server and sub-categories. */
+  const channelPath = (room: string) => {
+    if (isLocalChannel(room)) return 'Local · Bluetooth mesh';
+    const key = room.toLowerCase();
+    for (const server of [...myServers, ...serverTree]) {
+      const sub = server.subChannels.find((c) => c.roomKey.toLowerCase() === key);
+      if (sub) return [server.region, server.category, ...(server.isLandingHub ? [] : [server.name]), ...sub.folderPath].join(' › ');
+    }
+    return roomLabel(room);
+  };
 
   return (
     <AnimatedWorkBandBg>
-    <SafeAreaView style={{ flex: 1, backgroundColor: 'transparent' }}>
+    <SafeAreaView style={styles.screen}>
       <ScrollView keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{ paddingTop: 46, paddingHorizontal: 20, paddingBottom: 36, gap: 16 }}
+        contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
       >
-        <View style={{ gap: 12 }}>
-          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-            <TouchableOpacity
-              disabled={isRelayOnly}
-              onPress={() => setShowAccount(true)}
-              accessibilityLabel="Open Account"
-              style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}
-            >
-              <VoiceLogo isActive={isSpeaking} size={36} />
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <Text
-                  numberOfLines={1}
-                  ellipsizeMode="tail"
-                  style={{ color: '#FFFFFF', fontSize: 19, fontWeight: '700' }}
-                >
-                  ProxChat
-                </Text>
-                <Text
-                  numberOfLines={1}
-                  ellipsizeMode="tail"
-                  style={{ color: '#9CA3AF', fontSize: 12, marginTop: 1 }}
-                >
-                  @{session.username}{isRelayOnly ? '' : isPro ? (lifetime ? ' • LIFETIME ›' : ' • PRO ›') : ' • FREE ›'}
-                </Text>
-              </View>
-            </TouchableOpacity>
-
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-    {(() => {
-    const isOff = meshState.manualOverride === 'off';
-    const isGold = meshState.manualOverride === 'gateway' || gwAutoActive;
-    const isGreen = !isOff && !isGold;
-    const bg = isGold ? '#451A03' : isGreen ? '#064E3B' : '#1E2430';
-    const bd = isGold ? '#F59E0B' : isGreen ? '#10B981' : '#323A4B';
-    const fg = isGold ? '#FCD34D' : isGreen ? '#6EE7B7' : '#6B7280';
-    return (
-      <Animated.View style={{ transform: [{ scale: gwAutoActive ? heartbeatScale : 1 }] }}>
-        <TouchableOpacity onPress={toggleGateway} onLongPress={forceMeshOff} accessibilityLabel="Toggle Mesh Gateway Mode" style={{ backgroundColor: bg, borderWidth: 1, borderColor: bd, paddingHorizontal: 9, paddingVertical: 8, borderRadius: 10, flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-          <WifiGatewayIcon active={!isOff} color={fg} />
-          <Text style={{ color: fg, fontSize: 11, fontWeight: '700' }}>GW</Text>
-        </TouchableOpacity>
-      </Animated.View>
-    );
-  })()}
-
-  {(() => {
-    const isOff = meshState.manualOverride === 'off';
-    const isGold = meshState.manualOverride === 'offline_p2p' || p2pAutoActive;
-    const isGreen = !isOff && !isGold;
-    const bg = isGold ? '#451A03' : isGreen ? '#064E3B' : '#1E2430';
-    const bd = isGold ? '#F59E0B' : isGreen ? '#10B981' : '#323A4B';
-    const fg = isGold ? '#FCD34D' : isGreen ? '#6EE7B7' : '#6B7280';
-    return (
-      <Animated.View style={{ transform: [{ scale: p2pAutoActive ? heartbeatScale : 1 }] }}>
-        <TouchableOpacity onPress={toggleOfflineP2p} onLongPress={forceMeshOff} accessibilityLabel="Toggle Offline P2P Mode" style={{ backgroundColor: bg, borderWidth: 1, borderColor: bd, paddingHorizontal: 9, paddingVertical: 8, borderRadius: 10, flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-          <OfflineP2pIcon active={!isOff} color={fg} />
-          <Text style={{ color: fg, fontSize: 11, fontWeight: '700' }}>P2P</Text>
-        </TouchableOpacity>
-      </Animated.View>
-    );
-  })()}
-  {isRelayOnly ? (
-    <TouchableOpacity
-      onPress={handleCloseRelay}
-      style={{
-        backgroundColor: '#3F161A',
-        borderWidth: 1,
-        borderColor: '#7F1D1D',
-        paddingHorizontal: 11,
-        paddingVertical: 8,
-        borderRadius: 10,
-      }}
-    >
-      <Text style={{ color: '#FCA5A5', fontSize: 12, fontWeight: '700' }}>Close Relay</Text>
-    </TouchableOpacity>
-  ) : (
-    <TouchableOpacity
-      onPress={handleLogout}
-      style={{
-        backgroundColor: '#3F161A',
-        borderWidth: 1,
-        borderColor: '#7F1D1D',
-        paddingHorizontal: 11,
-        paddingVertical: 8,
-        borderRadius: 10,
-      }}
-    >
-      <Text style={{ color: '#FCA5A5', fontSize: 12, fontWeight: '700' }}>Exit</Text>
-    </TouchableOpacity>
-  )}
-</View>
-</View>
-{isRelayOnly && (
-            <View style={{ backgroundColor: '#7C2D12', borderWidth: 1, borderColor: '#F97316', borderRadius: 10, paddingHorizontal: 14, paddingVertical: 8, alignItems: 'center' }}>
-              <Text style={{ color: '#FED7AA', fontSize: 13, fontWeight: '800', letterSpacing: 1 }}>
-                RELAY ONLY MODE — {session.username}
+        <View style={styles.header}>
+          <TouchableOpacity
+            disabled={isRelayOnly}
+            onPress={() => setShowAccount(true)}
+            accessibilityLabel="Open Account"
+            style={styles.brand}
+          >
+            <VoiceLogo isActive={isSpeaking} size={36} />
+            <View style={styles.brandText}>
+              <Text numberOfLines={1} style={styles.title}>ProxChat</Text>
+              <Text numberOfLines={1} style={styles.handle}>
+                @{session.username}{isRelayOnly ? '' : isPro ? (lifetime ? ' • LIFETIME ›' : ' • PRO ›') : ' • FREE ›'}
               </Text>
             </View>
-          )}
-          {tier === 'free' && (
-            <TouchableOpacity
-              onPress={() => setShowAccount(true)}
-              style={{ backgroundColor: '#000000', borderWidth: 1, borderColor: '#2563EB', borderRadius: 10, paddingVertical: 9, alignItems: 'center' }}
-            >
-              <Text style={{ color: '#93C5FD', fontSize: 13, fontWeight: '800' }}>Upgrade to Pro</Text>
+          </TouchableOpacity>
+
+          <View style={styles.pills}>
+            <Animated.View style={{ transform: [{ scale: gwAutoActive ? heartbeatScale : 1 }] }}>
+              <TouchableOpacity onPress={toggleGateway} onLongPress={forceMeshOff} accessibilityLabel="Toggle Mesh Gateway Mode" style={[styles.statusPill, { backgroundColor: gwTone.bg, borderColor: gwTone.border }]}>
+                <WifiGatewayIcon active={!meshOff} color={gwTone.fg} />
+                <Text style={[styles.statusPillText, { color: gwTone.fg }]}>GW</Text>
+              </TouchableOpacity>
+            </Animated.View>
+            <Animated.View style={{ transform: [{ scale: p2pAutoActive ? heartbeatScale : 1 }] }}>
+              <TouchableOpacity onPress={toggleOfflineP2p} onLongPress={forceMeshOff} accessibilityLabel="Toggle Offline P2P Mode" style={[styles.statusPill, { backgroundColor: p2pTone.bg, borderColor: p2pTone.border }]}>
+                <OfflineP2pIcon active={!meshOff} color={p2pTone.fg} />
+                <Text style={[styles.statusPillText, { color: p2pTone.fg }]}>P2P</Text>
+              </TouchableOpacity>
+            </Animated.View>
+            <TouchableOpacity onPress={isRelayOnly ? handleCloseRelay : handleLogout} style={[styles.statusPill, styles.exitPill]}>
+              <Text style={[styles.statusPillText, { color: colors.dangerText }]}>{isRelayOnly ? 'Close Relay' : 'Exit'}</Text>
             </TouchableOpacity>
-          )}
-          {tier === 'free' && wanRemaining !== null && (
-            <View style={{ backgroundColor: '#000000', borderWidth: 1, borderColor: wanRemaining > 0 ? '#3B82F6' : '#F59E0B', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 7 }}>
-              <Text numberOfLines={1} style={{ color: wanRemaining > 0 ? '#93C5FD' : '#FCD34D', fontSize: 12, fontWeight: '700' }}>
-                {wanRemaining > 0
-                  ? guestChannel
+          </View>
+        </View>
+
+        {isRelayOnly && (
+          <View style={[styles.banner, { borderColor: colors.warn, backgroundColor: colors.warnSoft }]}>
+            <Text style={[styles.bannerText, { color: colors.warnText }]}>RELAY ONLY MODE — {session.username}</Text>
+          </View>
+        )}
+        {tier === 'free' && (
+          <TouchableOpacity onPress={() => setShowAccount(true)} style={[styles.banner, { borderColor: colors.accent }]}>
+            <Text style={[styles.bannerText, { color: colors.accentText }]}>Upgrade to Pro</Text>
+          </TouchableOpacity>
+        )}
+        {tier === 'free' && wanRemaining !== null && (
+          <View style={[styles.banner, { borderColor: wanRemaining > 0 ? colors.accent : colors.warn }]}>
+            <Text numberOfLines={1} style={[styles.bannerText, { color: wanRemaining > 0 ? colors.accentText : colors.warnText }]}>
+              {wanRemaining > 0
+                ? guestChannel
                   ? `WAN: ${Math.ceil(wanRemaining / 60)}m left — in use on ${guestChannel}`
                   : `WAN: ${Math.ceil(wanRemaining / 60)}m left — for Pro channels heard nearby`
-                  : 'WAN: 0m left — BLE Only'}
-              </Text>
-            </View>
-          )}
-          {(carrier !== null || carrying.length > 0) && (
-            <View style={{ backgroundColor: '#000000', borderWidth: 1, borderColor: '#10B981', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 7 }}>
-              <Text numberOfLines={1} style={{ color: '#6EE7B7', fontSize: 12, fontWeight: '700' }}>
-                {carrier !== null ? `WAN via ${carrier}` : `Sharing WAN with ${carrying.join(', ')}`}
-              </Text>
-            </View>
-          )}
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <TouchableOpacity
-              onPress={() => setShowBrowser(true)}
-              accessibilityLabel="Open Server Browser"
-              style={{
-                flex: 1,
-                backgroundColor: '#1D4ED8',
-                borderWidth: 1,
-                borderColor: '#3B82F6',
-                paddingVertical: 10,
-                paddingHorizontal: 12,
-                borderRadius: 10,
-                alignItems: 'center',
-              }}
-            >
-              <Text numberOfLines={1} style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '700' }}>
-                Servers
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              onPress={() => setIsVadExpanded((prev) => !prev)}
-              accessibilityLabel="Toggle Audio and Microphone Settings"
-              style={{
-                backgroundColor: isVadExpanded ? '#14532D' : '#1E2430',
-                borderWidth: 1,
-                borderColor: isVadExpanded ? '#22C55E' : isSpeaking ? '#22C55E' : '#323A4B',
-                paddingVertical: 10,
-                paddingHorizontal: 14,
-                borderRadius: 10,
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-              }}
-            >
-              <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '700' }}>⚙ VOD</Text>
-              <View
-                style={{
-                  width: 7,
-                  height: 7,
-                  borderRadius: 3.5,
-                  backgroundColor: isSpeaking ? '#22C55E' : '#6B7280',
-                }}
-              />
-            </TouchableOpacity>
-
-            {channels.length > 0 && (
-              <TouchableOpacity
-                onPress={() => setIsMiniMode(true)}
-                style={{
-                  backgroundColor: 'rgba(24, 32, 46, 0.84)',
-                  borderWidth: 1,
-                  borderColor: '#323A4B',
-                  paddingVertical: 10,
-                  paddingHorizontal: 14,
-                  borderRadius: 10,
-                  alignItems: 'center',
-                }}
-              >
-                <Text numberOfLines={1} style={{ color: '#93C5FD', fontSize: 13, fontWeight: '700' }}>
-                  Mini HUD
-                </Text>
-              </TouchableOpacity>
-            )}
+                : 'WAN: 0m left — BLE Only'}
+            </Text>
           </View>
+        )}
+        {(carrier !== null || carrying.length > 0) && (
+          <View style={[styles.banner, { borderColor: colors.success }]}>
+            <Text numberOfLines={1} style={[styles.bannerText, { color: colors.successText }]}>
+              {carrier !== null ? `WAN via ${carrier}` : `Sharing WAN with ${carrying.join(', ')}`}
+            </Text>
+          </View>
+        )}
 
-          {activeMeshChannel !== '' && (
-            <TouchableOpacity
-              onPress={() => setShowBrowser(true)}
-              style={{ backgroundColor: '#000000', borderWidth: 1, borderColor: '#22C55E', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 7 }}
-            >
-              <Text numberOfLines={1} style={{ color: '#4ADE80', fontSize: 12, fontWeight: '700' }}>
-                {roomLabel(activeMeshChannel)}
-              </Text>
+        <View style={styles.deckRow}>
+          <TouchableOpacity onPress={() => setShowBrowser(true)} accessibilityLabel="Open Server Browser" style={[styles.control, styles.controlGrow, styles.controlPrimary]}>
+            <Text numberOfLines={1} style={styles.controlText}>Servers</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => setIsVadExpanded((prev) => !prev)}
+            accessibilityLabel="Toggle Audio and Microphone Settings"
+            style={[styles.control, (isVadExpanded || isSpeaking) && { borderColor: colors.success }, isVadExpanded && { backgroundColor: colors.successSoft }]}
+          >
+            <Text style={styles.controlText}>⚙ VOD</Text>
+            <View style={[styles.vadDot, isSpeaking && { backgroundColor: colors.success }]} />
+          </TouchableOpacity>
+          {channels.length > 0 && (
+            <TouchableOpacity onPress={() => setIsMiniMode(true)} style={styles.control}>
+              <Text numberOfLines={1} style={[styles.controlText, { color: colors.accentText }]}>Mini HUD</Text>
             </TouchableOpacity>
-          )}
-
-          {meshState.statusVisible && Boolean(meshState.statusText) && (
-  <View
-    style={{
-      backgroundColor: meshState.gatewayEnabled && meshState.isServerReachable ? '#064E3B' : '#292524',
-      borderWidth: 1,
-      borderColor: meshState.gatewayEnabled && meshState.isServerReachable ? '#10B981' : '#F59E0B',
-      borderRadius: 10,
-      paddingHorizontal: 12,
-      paddingVertical: 7,
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-    }}
-  >
-    <Text
-      numberOfLines={1}
-      style={{
-        color: meshState.gatewayEnabled && meshState.isServerReachable ? '#A7F3D0' : '#FDE68A',
-        fontSize: 11,
-        fontWeight: '600',
-        flex: 1,
-      }}
-    >
-      {meshState.statusText}
-    </Text>
-  </View>
-)}
-{isVadExpanded && (
-            <View style={{ marginHorizontal: -16 }}>
-              <VadControls
-                vadThreshold={vadThreshold}
-                setVadThreshold={setVadThreshold}
-                isSpeaking={isSpeaking}
-                noiseCancellation={noiseCancellation}
-                onToggleNoiseCancellation={() => setNoiseCancellation((prev) => !prev)}
-                audioRoute={audioRoute}
-                onToggleAudioRoute={toggleAudioRoute}
-              />
-            </View>
           )}
         </View>
-        <View style={{ backgroundColor: '#161922', borderRadius: 16, padding: 16, borderWidth: 1, borderColor: '#262C3A', gap: 14 }}>
-          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-            <Text style={{ color: '#9CA3AF', fontSize: 12, fontWeight: '700', letterSpacing: 0.5 }}>
+
+        {meshState.statusVisible && Boolean(meshState.statusText) && (
+          <View style={[styles.banner, statusGood
+            ? { borderColor: colors.success, backgroundColor: colors.successSoft }
+            : { borderColor: colors.warn, backgroundColor: colors.warnSoft }]}
+          >
+            <Text numberOfLines={1} style={[styles.bannerText, { color: statusGood ? colors.successText : colors.warnText }]}>
+              {meshState.statusText}
+            </Text>
+          </View>
+        )}
+        {isVadExpanded && (
+          <VadControls
+            vadThreshold={vadThreshold}
+            setVadThreshold={setVadThreshold}
+            isSpeaking={isSpeaking}
+            noiseCancellation={noiseCancellation}
+            onToggleNoiseCancellation={() => setNoiseCancellation((prev) => !prev)}
+            audioRoute={audioRoute}
+            onToggleAudioRoute={toggleAudioRoute}
+          />
+        )}
+
+        <View style={styles.panel}>
+          <View style={styles.panelHeader}>
+            <Text style={styles.sectionTitle}>
               {isPro ? `Channels Nearby / Joined (${visibleRooms.length})` : 'Channels Nearby / Joined'}
             </Text>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-              <TouchableOpacity onPress={fetchServerRooms}>
-                <Text style={{ color: '#60A5FA', fontSize: 12, fontWeight: '600' }}>Refresh</Text>
-              </TouchableOpacity>
-            </View>
+            <TouchableOpacity onPress={fetchServerRooms} hitSlop={8}>
+              <Text style={styles.link}>Refresh</Text>
+            </TouchableOpacity>
           </View>
 
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10 }}>
+          <View style={styles.rooms}>
             {visibleRooms.map((room) => {
-              const isJoined = joinedNames.has(room.name.toLowerCase());
+              const key = room.name.toLowerCase();
+              const isJoined = joinedNames.has(key);
+              const isFocused = focused?.name.toLowerCase() === key;
               return (
                 <TouchableOpacity
                   key={room.name}
-                  disabled={isJoined}
                   onPress={() => handleSelectServerRoom(room)}
-                  style={{
-                    backgroundColor: isJoined ? '#14532D' : '#222734',
-                    paddingHorizontal: 13,
-                    paddingVertical: 9,
-                    borderRadius: 10,
-                    borderWidth: 1,
-                    borderColor: isJoined ? '#22C55E' : room.hasPin ? '#F59E0B' : '#3B82F6',
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 7,
-                  }}
+                  accessibilityState={{ selected: isFocused }}
+                  style={[styles.room, room.hasPin && { borderColor: colors.warn }, isJoined && styles.roomJoined, isFocused && styles.roomFocused]}
                 >
-                  <Text style={{ color: '#FFFFFF', fontSize: 14, fontWeight: '600' }}>{room.name}</Text>
-                  <Text style={{ color: '#9CA3AF', fontSize: 12 }}>({roomCount(room)})</Text>
+                  <Text numberOfLines={1} style={styles.roomName}>{isJoined ? channelTitle(room.name) : room.name}</Text>
+                  <Text style={styles.roomCount}>({roomCount(room)})</Text>
                   {tier === 'free' && !isJoined && freeCountOn(room) >= MAX_FREE_PER_CHANNEL && (
-                    <Text style={{ color: '#FBBF24', fontSize: 10, fontWeight: '800' }}>FULL</Text>
+                    <Text style={[styles.tag, { color: colors.warnText }]}>FULL</Text>
                   )}
                   {isJoined ? (
-                    <Text style={{ color: '#4ADE80', fontSize: 10, fontWeight: '800' }}>JOINED</Text>
+                    <Text style={[styles.tag, { color: colors.successText }]}>JOINED</Text>
                   ) : room.hasPin ? (
-                    <Text style={{ color: '#FBBF24', fontSize: 10, fontWeight: '800' }}>PIN</Text>
+                    <Text style={[styles.tag, { color: colors.warnText }]}>PIN</Text>
                   ) : null}
                 </TouchableOpacity>
               );
@@ -931,16 +812,14 @@ export const HomeScreen: React.FC = () => {
           </View>
 
           {pinPrompt !== null && !joinedNames.has(pinPrompt.toLowerCase()) && (
-            <View style={{ backgroundColor: '#000000', borderWidth: 1, borderColor: '#F59E0B', borderRadius: 10, padding: 12, gap: 10 }}>
-              <Text numberOfLines={1} style={{ color: '#FCD34D', fontSize: 13, fontWeight: '700' }}>
-                PIN for {pinPrompt}
-              </Text>
-              <View style={{ flexDirection: 'row', gap: 10 }}>
+            <View style={styles.pinCard}>
+              <Text numberOfLines={1} style={[styles.bannerText, { color: colors.warnText }]}>PIN for {pinPrompt}</Text>
+              <View style={styles.deckRow}>
                 <TextInput
                   ref={pinInputRef}
-                  style={{ flex: 1, backgroundColor: '#000000', color: '#FFFFFF', paddingHorizontal: 14, paddingVertical: 11, borderRadius: 10, borderWidth: 1, borderColor: '#2A303E', fontSize: 15 }}
+                  style={styles.pinInput}
                   placeholder="PIN (4)"
-                  placeholderTextColor="#6B7280"
+                  placeholderTextColor={colors.textDim}
                   keyboardType="number-pad"
                   secureTextEntry
                   autoFocus
@@ -950,12 +829,12 @@ export const HomeScreen: React.FC = () => {
                 <TouchableOpacity
                   disabled={!promptPin.trim()}
                   onPress={() => enterChannel(pinPrompt, promptPin)}
-                  style={{ backgroundColor: promptPin.trim() ? '#2563EB' : '#252B37', paddingHorizontal: 18, borderRadius: 10, justifyContent: 'center' }}
+                  style={[styles.control, promptPin.trim() ? styles.controlPrimary : null]}
                 >
-                  <Text style={{ color: promptPin.trim() ? '#FFFFFF' : '#6B7280', fontSize: 15, fontWeight: '700' }}>Join</Text>
+                  <Text style={[styles.controlText, !promptPin.trim() && { color: colors.textDim }]}>Join</Text>
                 </TouchableOpacity>
-                <TouchableOpacity onPress={() => setPinPrompt(null)} style={{ justifyContent: 'center', paddingHorizontal: 4 }}>
-                  <Text style={{ color: '#9CA3AF', fontSize: 13, fontWeight: '600' }}>Cancel</Text>
+                <TouchableOpacity onPress={() => setPinPrompt(null)} style={styles.cancel}>
+                  <Text style={styles.handle}>Cancel</Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -963,20 +842,14 @@ export const HomeScreen: React.FC = () => {
         </View>
 
         {channels.length > 0 && (
-          <View style={{ flexDirection: 'row', gap: 12 }}>
-            <TouchableOpacity
-              onPress={toggleAllListening}
-              style={{ flex: 1, backgroundColor: isAllAudioMuted ? '#7F1D1D' : '#161922', borderWidth: 1.5, borderColor: isAllAudioMuted ? '#EF4444' : '#262C3A', paddingVertical: 15, borderRadius: 14, alignItems: 'center' }}
-            >
-              <Text style={{ color: isAllAudioMuted ? '#FCA5A5' : '#E5E7EB', fontSize: 14, fontWeight: '700' }}>
+          <View style={styles.deckRow}>
+            <TouchableOpacity onPress={toggleAllListening} style={[styles.control, styles.controlGrow, isAllAudioMuted && styles.controlDanger]}>
+              <Text style={[styles.controlText, isAllAudioMuted && { color: colors.dangerText }]}>
                 {isAllAudioMuted ? 'Unmute All' : 'Mute All'}
               </Text>
             </TouchableOpacity>
-            <TouchableOpacity
-              onPress={toggleAllBroadcasting}
-              style={{ flex: 1, backgroundColor: isAllMicsMuted ? '#7F1D1D' : '#14532D', borderWidth: 1.5, borderColor: isAllMicsMuted ? '#EF4444' : '#22C55E', paddingVertical: 15, borderRadius: 14, alignItems: 'center' }}
-            >
-              <Text style={{ color: isAllMicsMuted ? '#FCA5A5' : '#4ADE80', fontSize: 14, fontWeight: '700' }}>
+            <TouchableOpacity onPress={toggleAllBroadcasting} style={[styles.control, styles.controlGrow, isAllMicsMuted ? styles.controlDanger : styles.controlLive]}>
+              <Text style={[styles.controlText, { color: isAllMicsMuted ? colors.dangerText : colors.successText }]}>
                 {isAllMicsMuted ? 'Unmute Mic' : 'Mute Mic'}
               </Text>
             </TouchableOpacity>
@@ -984,15 +857,15 @@ export const HomeScreen: React.FC = () => {
         )}
 
         {channels.length > 0 && (
-          <View>
-            <Text style={{ color: '#9CA3AF', fontSize: 12, fontWeight: '700', letterSpacing: 0.5, marginBottom: 10 }}>
-              CONNECTED CHANNELS ({channels.length})
-            </Text>
+          <View style={styles.channelList}>
+            <Text style={styles.sectionTitle}>CONNECTED CHANNELS ({channels.length})</Text>
             {displayChannels.map((item) => (
               <ChannelCard
                 key={item.id}
-                channelName={item.name}
-                isConnected={true}
+                channelName={channelTitle(item.name)}
+                subtitle={channelPath(item.name)}
+                focused={focused?.name === item.name}
+                onFocus={() => setFocusedName(item.name)}
                 isListening={item.isListening}
                 isBroadcasting={!item.isMuted}
                 onToggleListen={() => toggleListen(item.name)}
@@ -1009,8 +882,6 @@ export const HomeScreen: React.FC = () => {
             ))}
           </View>
         )}
-
-
       </ScrollView>
     </SafeAreaView>
 
@@ -1033,6 +904,9 @@ export const HomeScreen: React.FC = () => {
       localRooms={visibleRooms.filter((r) => isLocalChannel(r.name)).map((r) => ({ name: r.name, hasPin: false, count: roomCount(r) }))}
       wanRemainingSec={wanRemaining}
       joinedRooms={channels.map((c) => c.name)}
+      focusedRoom={focused?.name ?? ''}
+      onFocus={setFocusedName}
+      onLeave={handleLeave}
       countOf={(name, serverCount) => roomCount({ name, numParticipants: serverCount, participants: [], hasPin: false })}
       cachedPin={memory.pinOf}
       onJoin={joinFromBrowser}
@@ -1051,10 +925,41 @@ export const HomeScreen: React.FC = () => {
   );
 };
 
-
-
-
-
-
-
-
+const styles = StyleSheet.create({
+  screen: { flex: 1, backgroundColor: 'transparent' },
+  content: { paddingTop: 46, paddingHorizontal: space.lg, paddingBottom: 36, gap: space.md },
+  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: space.sm },
+  brand: { flexDirection: 'row', alignItems: 'center', gap: space.sm, flex: 1, minWidth: 0 },
+  brandText: { flex: 1, minWidth: 0 },
+  title: { color: colors.text, fontSize: 19, fontWeight: '700' },
+  handle: { color: colors.textMuted, fontSize: 12, fontWeight: '600' },
+  pills: { flexDirection: 'row', alignItems: 'center', gap: space.xs },
+  statusPill: { height: size.compact, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: space.xs, paddingHorizontal: space.sm, borderRadius: radius.pill, borderWidth: 1 },
+  statusPillText: { fontSize: 11, fontWeight: '700' },
+  exitPill: { backgroundColor: colors.dangerSoft, borderColor: colors.dangerBorder },
+  banner: { borderWidth: hairline, borderRadius: radius.sm, backgroundColor: colors.surface1, paddingHorizontal: space.md, paddingVertical: space.sm, alignItems: 'center' },
+  bannerText: { fontSize: 12, fontWeight: '700', ...tabular },
+  deckRow: { flexDirection: 'row', alignItems: 'center', gap: space.sm },
+  control: { height: size.control, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: space.xs, paddingHorizontal: space.lg, borderRadius: radius.md, borderWidth: hairline, borderColor: colors.borderStrong, backgroundColor: colors.surface2 },
+  controlGrow: { flex: 1 },
+  controlPrimary: { backgroundColor: colors.accentFill, borderColor: colors.accent },
+  controlDanger: { backgroundColor: colors.dangerSoft, borderColor: colors.danger },
+  controlLive: { backgroundColor: colors.successSoft, borderColor: colors.success },
+  controlText: { color: colors.text, fontSize: 13, fontWeight: '700' },
+  vadDot: { width: 7, height: 7, borderRadius: radius.pill, backgroundColor: colors.textDim },
+  panel: { backgroundColor: colors.surface1, borderRadius: radius.lg, padding: space.md, borderWidth: hairline, borderColor: colors.borderStrong, gap: space.md },
+  panelHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  sectionTitle: { color: colors.textMuted, fontSize: 12, fontWeight: '700', letterSpacing: 0.5, ...tabular },
+  link: { color: colors.accentText, fontSize: 12, fontWeight: '600' },
+  rooms: { flexDirection: 'row', flexWrap: 'wrap', gap: space.sm },
+  room: { height: size.compact, maxWidth: '100%', flexDirection: 'row', alignItems: 'center', gap: space.xs, paddingHorizontal: space.md, borderRadius: radius.sm, borderWidth: 1, borderColor: colors.borderStrong, backgroundColor: colors.surface2 },
+  roomJoined: { backgroundColor: colors.successSoft, borderColor: colors.borderStrong },
+  roomFocused: { borderColor: colors.success },
+  roomName: { color: colors.text, fontSize: 13, fontWeight: '600', flexShrink: 1 },
+  roomCount: { color: colors.textMuted, fontSize: 12, ...tabular },
+  tag: { fontSize: 10, fontWeight: '800' },
+  pinCard: { borderWidth: hairline, borderColor: colors.warn, borderRadius: radius.md, padding: space.md, gap: space.sm },
+  pinInput: { flex: 1, height: size.control, backgroundColor: colors.surface1, color: colors.text, paddingHorizontal: space.md, borderRadius: radius.sm, borderWidth: 1, borderColor: colors.borderSubtle, fontSize: 15 },
+  cancel: { height: size.control, justifyContent: 'center', paddingHorizontal: space.xs },
+  channelList: { gap: space.sm },
+});

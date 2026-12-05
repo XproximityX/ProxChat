@@ -10,6 +10,7 @@ import {
   ScrollView,
   Keyboard,
   Share,
+  StyleSheet,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as LocalAuthentication from 'expo-local-authentication';
@@ -32,6 +33,7 @@ import { checkClock } from '../services/lease';
 import { verifyPinHash } from '../services/pinHash';
 import { deviceTag } from '../utils/identity';
 import { Session, utcDay } from '../types/session';
+import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
 
 const MAX_PIN_TRIES = 5;
 const PIN_PAUSE_MS = 30000;
@@ -44,44 +46,56 @@ interface LoginScreenProps {
   notice?: string;
 }
 
-const Field: React.FC<TextInputProps & { label: string }> = ({ label, ...props }) => (
-  <View style={{ marginBottom: 14 }}>
-    <Text style={{ color: '#9CA3AF', fontSize: 12, fontWeight: '600', marginBottom: 6 }}>{label}</Text>
-    <TextInput
-      style={{ backgroundColor: '#0F1115', color: '#FFFFFF', padding: 12, borderRadius: 8, borderWidth: 1, borderColor: '#2A2F3A' }}
-      placeholderTextColor="#6B7280"
-      autoCorrect={false}
-      {...props}
-    />
-  </View>
-);
+const Field: React.FC<TextInputProps & { label: string }> = ({ label, ...props }) => {
+  const [focused, setFocused] = useState(false);
+  return (
+    <View style={styles.field}>
+      <Text style={styles.label}>{label}</Text>
+      <TextInput
+        style={[styles.input, focused && styles.inputFocused]}
+        placeholderTextColor={colors.textDim}
+        autoCorrect={false}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        {...props}
+      />
+    </View>
+  );
+};
 
-const PrimaryButton: React.FC<{ label: string; disabled?: boolean; busy?: boolean; onPress: () => void }> = ({ label, disabled, busy, onPress }) => (
-  <TouchableOpacity disabled={disabled || busy} onPress={onPress} style={{ backgroundColor: disabled ? '#374151' : '#2563EB', paddingVertical: 15, borderRadius: 10, alignItems: 'center', marginBottom: 12 }}>
-    {busy ? <ActivityIndicator color="#FFFFFF" /> : <Text style={{ color: disabled ? '#9CA3AF' : '#FFFFFF', fontSize: 16, fontWeight: '700' }}>{label}</Text>}
+type ButtonProps = { label: string; disabled?: boolean; onPress: () => void };
+
+const PrimaryButton: React.FC<ButtonProps & { busy?: boolean }> = ({ label, disabled, busy, onPress }) => (
+  <TouchableOpacity disabled={disabled || busy} onPress={onPress} style={[styles.primary, disabled && styles.primaryDisabled]}>
+    {busy ? <ActivityIndicator color={colors.text} /> : <Text style={[styles.primaryText, disabled && { color: colors.textDim }]}>{label}</Text>}
   </TouchableOpacity>
 );
 
-const LinkButton: React.FC<{ label: string; disabled?: boolean; onPress: () => void }> = ({ label, disabled, onPress }) => (
-  <TouchableOpacity disabled={disabled} onPress={onPress} style={{ borderWidth: 1, borderColor: '#4B5563', paddingVertical: 12, borderRadius: 10, alignItems: 'center', marginBottom: 10 }}>
-    <Text style={{ color: '#9CA3AF', fontSize: 13, fontWeight: '600' }}>{label}</Text>
+const SecondaryButton: React.FC<ButtonProps> = ({ label, disabled, onPress }) => (
+  <TouchableOpacity disabled={disabled} onPress={onPress} style={styles.secondary}>
+    <Text numberOfLines={1} style={styles.secondaryText}>{label}</Text>
   </TouchableOpacity>
 );
 
-const Card: React.FC<{ title: string; subtitle: string; children: React.ReactNode }> = ({ title, subtitle, children }) => (
+const GhostButton: React.FC<ButtonProps> = ({ label, disabled, onPress }) => (
+  <TouchableOpacity disabled={disabled} onPress={onPress} style={styles.ghost}>
+    <Text style={styles.ghostText}>{label}</Text>
+  </TouchableOpacity>
+);
+
+/** Header and form directly on the canvas. */
+const Page: React.FC<{ title: string; subtitle: string; children: React.ReactNode }> = ({ title, subtitle, children }) => (
   <AnimatedWorkBandBg>
-    <SafeAreaView style={{ flex: 1, backgroundColor: 'transparent' }}>
-      <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', padding: 24 }} keyboardShouldPersistTaps="handled">
-        <View style={{ backgroundColor: 'rgba(15, 20, 30, 0.80)', borderRadius: 16, padding: 24, borderWidth: 1, borderColor: '#2A2F3A' }}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 14, marginBottom: 20 }}>
-            <VoiceLogo size={46} />
-            <View style={{ flex: 1 }}>
-              <Text style={{ color: '#FFFFFF', fontSize: 22, fontWeight: '700' }}>{title}</Text>
-              <Text style={{ color: '#9CA3AF', fontSize: 13, marginTop: 2 }}>{subtitle}</Text>
-            </View>
+    <SafeAreaView style={styles.screen}>
+      <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+        <View style={styles.header}>
+          <VoiceLogo size={46} />
+          <View style={{ flex: 1 }}>
+            <Text style={styles.title}>{title}</Text>
+            <Text style={styles.subtitle}>{subtitle}</Text>
           </View>
-          {children}
         </View>
+        {children}
       </ScrollView>
     </SafeAreaView>
   </AnimatedWorkBandBg>
@@ -227,9 +241,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice
     onLoginSuccess({ serverIp: 'local', username: relay, authToken: 'relay-only', tier: 'relay', wanRemainingSec: null, deviceTag: deviceTag(deviceId) });
   };
 
-  const relayButton = <LinkButton disabled={loading} label="Relay Only Mode (No Login)" onPress={handleRelayOnlyMode} />;
+  const relayButton = <GhostButton disabled={loading} label="Relay Only Mode (No Login)" onPress={handleRelayOnlyMode} />;
   const message = error || notice;
-  const errorText = message.length > 0 && <Text style={{ color: '#F87171', fontSize: 13, marginBottom: 14 }}>{message}</Text>;
+  const errorText = message.length > 0 && <Text style={styles.error}>{message}</Text>;
   const newPinValid = /^\d{4,6}$/.test(pin);
   const pinProps = { secureTextEntry: true, value: pin, onChangeText: (t: string) => { setPin(t); setError(''); } };
   // Older username accounts use their password as the PIN.
@@ -241,8 +255,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice
   if (initializing) {
     return (
       <AnimatedWorkBandBg>
-        <SafeAreaView style={{ flex: 1, backgroundColor: 'transparent', justifyContent: 'center', alignItems: 'center' }}>
-          <ActivityIndicator size="large" color="#3B82F6" />
+        <SafeAreaView style={[styles.screen, styles.center]}>
+          <ActivityIndicator size="large" color={colors.accent} />
         </SafeAreaView>
       </AnimatedWorkBandBg>
     );
@@ -252,73 +266,105 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess, notice
     const { account, recoveryKey: key } = created;
     const details = `ProxChat Account ID: ${account.lease.accountId}\nRecovery Key: ${key}`;
     return (
-      <Card title="Account Created" subtitle="Screenshot or copy this now">
+      <Page title="Account Created" subtitle="Screenshot or copy this now">
         {[['ACCOUNT ID', account.lease.accountId], ['RECOVERY KEY (SHOWN ONCE)', key]].map(([label, value]) => (
-          <View key={label} style={{ backgroundColor: '#000000', borderWidth: 1, borderColor: '#10B981', borderRadius: 10, padding: 14, marginBottom: 12 }}>
-            <Text style={{ color: '#9CA3AF', fontSize: 11, fontWeight: '700', marginBottom: 4 }}>{label}</Text>
-            <Text selectable style={{ color: '#FFFFFF', fontSize: 20, fontWeight: '800', letterSpacing: 1 }}>{value}</Text>
+          <View key={label} style={styles.keyBox}>
+            <Text style={styles.label}>{label}</Text>
+            <Text selectable style={styles.keyValue}>{value}</Text>
           </View>
         ))}
-        <Text style={{ color: '#FCD34D', fontSize: 13, marginBottom: 14 }}>
+        <Text style={styles.warning}>
           You need the Account ID to sign in, and the Recovery Key if you forget your PIN. The key cannot be shown again.
         </Text>
-        <LinkButton label="Copy / Share" onPress={() => { Share.share({ message: details }).catch(() => {}); }} />
+        <SecondaryButton label="Copy / Share" onPress={() => { Share.share({ message: details }).catch(() => {}); }} />
         <PrimaryButton label="I Saved It — Continue" onPress={() => { enter(account); }} />
-      </Card>
+      </Page>
     );
   }
 
   if (mode === 'unlock' && saved) {
     return (
-      <Card title="Unlock" subtitle={`@${saved.username} • ${saved.lease.accountId}`}>
+      <Page title="Unlock" subtitle={`@${saved.username} • ${saved.lease.accountId}`}>
         {errorText}
         {biometricsAvailable && !saved.revoked && (
           <PrimaryButton label="Unlock with Biometrics" disabled={loading} onPress={() => { triggerBiometricUnlock(saved); }} />
         )}
         <Field label="PIN" placeholder="••••" keyboardType={saved.textPin ? 'default' : 'number-pad'} {...pinProps} />
         <PrimaryButton label="Unlock" busy={loading} disabled={!pin} onPress={handleUnlock} />
-        <LinkButton disabled={loading} label="Forgot PIN? Recover Account" onPress={() => switchMode('recover')} />
-        <LinkButton disabled={loading} label="Switch Account / Clear Saved Login" onPress={handleSwitchAccount} />
+        <SecondaryButton disabled={loading} label="Forgot PIN? Recover Account" onPress={() => switchMode('recover')} />
+        <SecondaryButton disabled={loading} label="Switch Account / Clear Saved Login" onPress={handleSwitchAccount} />
         {relayButton}
-      </Card>
+      </Page>
     );
   }
 
   if (mode === 'create') {
     return (
-      <Card title="Create Account" subtitle="Free • Local Alpha & Bravo • 30 min WAN per day">
+      <Page title="Create Account" subtitle="Free • Local Alpha & Bravo • 30 min WAN per day">
         <Field label="CALLSIGN (OPTIONAL)" placeholder="Shown to others" autoCapitalize="none" maxLength={20} value={callsign} onChangeText={setCallsign} />
         <Field label="PIN (4–6 DIGITS)" placeholder="••••" keyboardType="number-pad" maxLength={6} {...pinProps} />
         {errorText}
         <PrimaryButton label="Create Account" busy={loading} disabled={!newPinValid} onPress={handleCreate} />
-        <LinkButton disabled={loading} label="I already have an account" onPress={() => switchMode('signin')} />
+        <SecondaryButton disabled={loading} label="I already have an account" onPress={() => switchMode('signin')} />
         {relayButton}
-      </Card>
+      </Page>
     );
   }
 
   if (mode === 'recover') {
     return (
-      <Card title="Recover Account" subtitle="Set a new PIN with your Recovery Key">
+      <Page title="Recover Account" subtitle="Set a new PIN with your Recovery Key">
         {idField}
         <Field label="RECOVERY KEY" placeholder="XXXX-XXXX-XXXX" autoCapitalize="characters" value={recoveryKey} onChangeText={setRecoveryKey} />
         <Field label="NEW PIN (4–6 DIGITS)" placeholder="••••" keyboardType="number-pad" maxLength={6} {...pinProps} />
         {errorText}
         <PrimaryButton label="Reset PIN & Sign In" busy={loading} disabled={!accountId.trim() || !recoveryKey.trim() || !newPinValid} onPress={handleRecover} />
-        <LinkButton disabled={loading} label="Back" onPress={() => switchMode(saved ? 'unlock' : 'signin')} />
-      </Card>
+        <SecondaryButton disabled={loading} label="Back" onPress={() => switchMode(saved ? 'unlock' : 'signin')} />
+      </Page>
     );
   }
 
   return (
-    <Card title="ProxChat" subtitle="Sign in once • works offline with your PIN">
+    <Page title="ProxChat" subtitle="Sign in once • works offline with your PIN">
       {idField}
       <Field label="PIN" placeholder="••••" keyboardType={legacyId ? 'default' : 'number-pad'} {...pinProps} />
       {errorText}
       <PrimaryButton label="Sign In" busy={loading} disabled={!accountId.trim() || pin.length < (legacyId ? 1 : 4)} onPress={handleSignIn} />
-      <LinkButton disabled={loading} label="Create Account" onPress={() => switchMode('create')} />
-      <LinkButton disabled={loading} label="Recover Account" onPress={() => switchMode('recover')} />
+      <View style={styles.pair}>
+        <View style={styles.half}>
+          <SecondaryButton disabled={loading} label="Create Account" onPress={() => switchMode('create')} />
+        </View>
+        <View style={styles.half}>
+          <SecondaryButton disabled={loading} label="Recover Account" onPress={() => switchMode('recover')} />
+        </View>
+      </View>
       {relayButton}
-    </Card>
+    </Page>
   );
 };
+
+const styles = StyleSheet.create({
+  screen: { flex: 1, backgroundColor: 'transparent' },
+  center: { justifyContent: 'center', alignItems: 'center' },
+  content: { flexGrow: 1, justifyContent: 'center', padding: space.xl, gap: space.md },
+  header: { flexDirection: 'row', alignItems: 'center', gap: space.md, marginBottom: space.md },
+  title: { color: colors.text, fontSize: 22, fontWeight: '700' },
+  subtitle: { color: colors.textMuted, fontSize: 13, marginTop: 2 },
+  field: { gap: space.xs },
+  label: { color: colors.textMuted, fontSize: 12, fontWeight: '600' },
+  input: { height: size.input, backgroundColor: colors.surface1, color: colors.text, paddingHorizontal: space.md, borderRadius: radius.sm, borderWidth: 1, borderColor: colors.borderSubtle, fontSize: 15 },
+  inputFocused: { borderColor: colors.accent },
+  error: { color: colors.dangerText, fontSize: 13 },
+  warning: { color: colors.warnText, fontSize: 13 },
+  primary: { height: size.input, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.accentFill },
+  primaryDisabled: { backgroundColor: colors.surface2 },
+  primaryText: { color: colors.text, fontSize: 16, fontWeight: '700' },
+  pair: { flexDirection: 'row', gap: space.sm },
+  half: { flex: 1 },
+  secondary: { height: size.control, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.sm, backgroundColor: colors.surface2, borderWidth: hairline, borderColor: colors.borderStrong },
+  secondaryText: { color: colors.textSecondary, fontSize: 13, fontWeight: '600' },
+  ghost: { height: size.control, alignItems: 'center', justifyContent: 'center', marginTop: space.sm },
+  ghostText: { color: colors.textDim, fontSize: 12, fontWeight: '600' },
+  keyBox: { backgroundColor: colors.surface1, borderWidth: hairline, borderColor: colors.success, borderRadius: radius.md, padding: space.md, gap: space.xs },
+  keyValue: { color: colors.text, fontSize: 20, fontWeight: '800', letterSpacing: 1, ...tabular },
+});

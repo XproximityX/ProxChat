@@ -1,5 +1,6 @@
 import React from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { colors, radius, tabular } from '../theme/tokens';
 
 interface VadControlsProps {
   vadThreshold: number;
@@ -100,16 +101,14 @@ export const VadControls: React.FC<VadControlsProps> = ({
 
 const styles = StyleSheet.create({
   container: {
-    backgroundColor: '#1A1D24',
-    marginHorizontal: 16,
-    marginTop: 4,
+    backgroundColor: colors.surface1,
     padding: 12,
-    borderRadius: 12,
+    borderRadius: radius.md,
     borderWidth: 1,
-    borderColor: '#2A2F3A',
+    borderColor: colors.borderSubtle,
   },
   containerSpeaking: {
-    borderColor: '#22C55E',
+    borderColor: colors.success,
   },
   topRow: {
     flexDirection: 'row',
@@ -125,32 +124,32 @@ const styles = StyleSheet.create({
   dot: {
     width: 8,
     height: 8,
-    borderRadius: 4,
-    backgroundColor: '#4B5563',
+    borderRadius: radius.sm,
+    backgroundColor: colors.borderStrong,
   },
   dotSpeaking: {
-    backgroundColor: '#22C55E',
+    backgroundColor: colors.success,
   },
   title: {
-    color: '#F3F4F6',
+    color: colors.text,
     fontSize: 13,
     fontWeight: '700',
   },
   statusBadge: {
-    color: '#9CA3AF',
-    backgroundColor: '#262B36',
+    color: colors.textMuted,
+    backgroundColor: colors.borderSubtle,
     fontSize: 10,
     fontWeight: '700',
     paddingHorizontal: 6,
     paddingVertical: 2,
-    borderRadius: 4,
+    borderRadius: radius.sm,
   },
   statusBadgeSpeaking: {
-    color: '#4ADE80',
-    backgroundColor: '#14532D',
+    color: colors.successText,
+    backgroundColor: colors.successSoft,
   },
   trimLabel: {
-    color: '#9CA3AF',
+    color: colors.textMuted,
     fontSize: 11,
     fontWeight: '700',
   },
@@ -163,26 +162,26 @@ const styles = StyleSheet.create({
   ncBtn: {
     paddingHorizontal: 10,
     paddingVertical: 5,
-    borderRadius: 6,
+    borderRadius: radius.sm,
     borderWidth: 1,
   },
   ncBtnOn: {
-    backgroundColor: '#1E3A8A',
-    borderColor: '#3B82F6',
+    backgroundColor: colors.accentSoft,
+    borderColor: colors.accent,
   },
   ncBtnOff: {
-    backgroundColor: '#262B36',
-    borderColor: '#4B5563',
+    backgroundColor: colors.borderSubtle,
+    borderColor: colors.borderStrong,
   },
   ncText: {
     fontSize: 11,
     fontWeight: '700',
   },
   ncTextOn: {
-    color: '#93C5FD',
+    color: colors.accentText,
   },
   ncTextOff: {
-    color: '#9CA3AF',
+    color: colors.textMuted,
   },
   sliderRow: {
     flexDirection: 'row',
@@ -193,13 +192,13 @@ const styles = StyleSheet.create({
   stepBtn: {
     width: 30,
     height: 28,
-    borderRadius: 6,
-    backgroundColor: '#262B36',
+    borderRadius: radius.sm,
+    backgroundColor: colors.borderSubtle,
     alignItems: 'center',
     justifyContent: 'center',
   },
   stepText: {
-    color: '#FFFFFF',
+    color: colors.text,
     fontSize: 16,
     fontWeight: '700',
   },
@@ -212,17 +211,18 @@ const styles = StyleSheet.create({
   barTrack: {
     flex: 1,
     height: 6,
-    backgroundColor: '#0F1115',
+    backgroundColor: colors.bg,
     borderRadius: 3,
     overflow: 'hidden',
   },
   barFill: {
     height: '100%',
-    backgroundColor: '#3B82F6',
+    backgroundColor: colors.accent,
     borderRadius: 3,
   },
   valueText: {
-    color: '#D1D5DB',
+    ...tabular,
+    color: colors.textSecondary,
     fontSize: 12,
     fontWeight: '600',
     width: 36,
@@ -235,23 +235,23 @@ const styles = StyleSheet.create({
   presetBtn: {
     flex: 1,
     paddingVertical: 5,
-    borderRadius: 6,
-    backgroundColor: '#111318',
+    borderRadius: radius.sm,
+    backgroundColor: colors.surface1,
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#262B36',
+    borderColor: colors.borderSubtle,
   },
   presetBtnActive: {
-    backgroundColor: '#1E293B',
-    borderColor: '#3B82F6',
+    backgroundColor: colors.surface2,
+    borderColor: colors.accent,
   },
   presetText: {
-    color: '#9CA3AF',
+    color: colors.textMuted,
     fontSize: 11,
     fontWeight: '600',
   },
   presetTextActive: {
-    color: '#60A5FA',
+    color: colors.accentText,
     fontWeight: '700',
   },
 });

@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Modal, Platform, SafeAreaView, ScrollView, StatusBar, Text, TouchableOpacity, View } from 'react-native';
+import { Modal, Platform, SafeAreaView, ScrollView, StatusBar, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { StoredAccount, getDevice, readAccount } from '../services/account';
 import { isLifetime, leaseMaxDevices, leaseTier, perpetualOf, verifyLease } from '../services/lease';
 import { purchaseMonthly } from '../services/storePurchase';
+import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
 
 interface Props {
   visible: boolean;
@@ -12,14 +13,12 @@ interface Props {
 
 const STORE_NAME = Platform.OS === 'ios' ? 'App Store' : 'Google Play';
 
-const Row: React.FC<{ label: string; value: string }> = ({ label, value }) => (
-  <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 12, paddingVertical: 8 }}>
-    <Text style={{ color: '#9CA3AF', fontSize: 13 }}>{label}</Text>
-    <Text selectable style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '700', flexShrink: 1, textAlign: 'right' }}>{value}</Text>
+const Row: React.FC<{ label: string; value: string; first?: boolean }> = ({ label, value, first }) => (
+  <View style={[styles.row, !first && styles.divider]}>
+    <Text style={styles.rowLabel}>{label}</Text>
+    <Text selectable style={styles.rowValue}>{value}</Text>
   </View>
 );
-
-const box = { backgroundColor: '#000000', borderWidth: 1, borderColor: '#2A2F3A', borderRadius: 12, padding: 14, gap: 10 };
 
 export const AccountModal: React.FC<Props> = ({ visible, tier, onClose }) => {
   const [account, setAccount] = useState<StoredAccount | null>(null);
@@ -54,20 +53,17 @@ export const AccountModal: React.FC<Props> = ({ visible, tier, onClose }) => {
 
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
-      <SafeAreaView style={{ flex: 1, backgroundColor: '#000000' }}>
-        <ScrollView
-          keyboardShouldPersistTaps="handled"
-          contentContainerStyle={{ padding: 20, gap: 14, paddingTop: (Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) : 0) + 20 }}
-        >
-          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-            <Text style={{ color: '#FFFFFF', fontSize: 20, fontWeight: '800' }}>Account</Text>
-            <TouchableOpacity onPress={onClose} accessibilityLabel="Close Account">
-              <Text style={{ color: '#60A5FA', fontSize: 15, fontWeight: '700' }}>Done</Text>
+      <SafeAreaView style={styles.screen}>
+        <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
+          <View style={styles.header}>
+            <Text style={styles.title}>Account</Text>
+            <TouchableOpacity onPress={onClose} accessibilityLabel="Close Account" hitSlop={8}>
+              <Text style={styles.done}>Done</Text>
             </TouchableOpacity>
           </View>
 
-          <View style={box}>
-            <Row label="Account ID" value={lease?.accountId ?? '—'} />
+          <View style={styles.box}>
+            <Row first label="Account ID" value={lease?.accountId ?? '—'} />
             <Row label="Plan" value={plan} />
             <Row label="Device slot" value={slot > 0 && trusted ? `Device ${slot} of ${maxDevices}` : '—'} />
             <Row label="Slots in use" value={trusted ? `${trusted.allowedDeviceIds.length} of ${maxDevices}` : '—'} />
@@ -80,28 +76,48 @@ export const AccountModal: React.FC<Props> = ({ visible, tier, onClose }) => {
               />
             )}
             {lease && !trusted && (
-              <Text style={{ color: '#FCD34D', fontSize: 12 }}>Connect to the internet once to verify this account.</Text>
+              <View style={[styles.row, styles.divider]}>
+                <Text style={styles.notice}>Connect to the internet once to verify this account.</Text>
+              </View>
             )}
           </View>
 
           {!pro && !showUpgrade && (
-            <TouchableOpacity onPress={() => setShowUpgrade(true)} style={{ backgroundColor: '#2563EB', paddingVertical: 15, borderRadius: 10, alignItems: 'center' }}>
-              <Text style={{ color: '#FFFFFF', fontSize: 16, fontWeight: '700' }}>Upgrade to T2 PRO</Text>
+            <TouchableOpacity onPress={() => setShowUpgrade(true)} style={styles.primary}>
+              <Text style={styles.primaryText}>Upgrade to T2 PRO</Text>
             </TouchableOpacity>
           )}
 
           {!pro && showUpgrade && (
-            <View style={box}>
-              <Text style={{ color: '#FFFFFF', fontSize: 15, fontWeight: '700' }}>T2 PRO • 1 device</Text>
-              <TouchableOpacity onPress={subscribe} style={{ backgroundColor: '#2563EB', paddingVertical: 14, borderRadius: 10, alignItems: 'center' }}>
-                <Text style={{ color: '#FFFFFF', fontSize: 15, fontWeight: '700' }}>Subscribe with {STORE_NAME}</Text>
+            <View style={[styles.box, styles.upgrade]}>
+              <Text style={styles.upgradeTitle}>T2 PRO • 1 device</Text>
+              <TouchableOpacity onPress={subscribe} style={styles.primary}>
+                <Text style={styles.primaryText}>Subscribe with {STORE_NAME}</Text>
               </TouchableOpacity>
             </View>
           )}
 
-          {message !== '' && <Text style={{ color: '#FCD34D', fontSize: 13 }}>{message}</Text>}
+          {message !== '' && <Text style={styles.notice}>{message}</Text>}
         </ScrollView>
       </SafeAreaView>
     </Modal>
   );
 };
+
+const styles = StyleSheet.create({
+  screen: { flex: 1, backgroundColor: colors.bg },
+  content: { padding: space.lg, gap: space.lg, paddingTop: (Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) : 0) + space.lg },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  title: { color: colors.text, fontSize: 20, fontWeight: '800' },
+  done: { color: colors.accentText, fontSize: 15, fontWeight: '700' },
+  box: { backgroundColor: colors.surface1, borderWidth: hairline, borderColor: colors.borderStrong, borderRadius: radius.md, paddingHorizontal: space.lg, paddingVertical: space.xs },
+  row: { flexDirection: 'row', justifyContent: 'space-between', gap: space.md, paddingVertical: space.md },
+  divider: { borderTopWidth: hairline, borderTopColor: colors.borderStrong },
+  rowLabel: { color: colors.textMuted, fontSize: 13 },
+  rowValue: { color: colors.text, fontSize: 13, fontWeight: '700', flexShrink: 1, textAlign: 'right', ...tabular },
+  notice: { color: colors.warnText, fontSize: 13 },
+  upgrade: { paddingVertical: space.lg, gap: space.md },
+  upgradeTitle: { color: colors.text, fontSize: 15, fontWeight: '700' },
+  primary: { height: size.input, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.accentFill },
+  primaryText: { color: colors.text, fontSize: 15, fontWeight: '700' },
+});

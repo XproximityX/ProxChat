@@ -1,9 +1,13 @@
 import React from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
 
 interface ChannelCardProps {
   channelName: string;
-  isConnected: boolean;
+  /** Region, category and sub-categories of the channel. */
+  subtitle: string;
+  focused: boolean;
+  onFocus: () => void;
   isListening: boolean;
   isBroadcasting: boolean;
   onToggleListen: () => void;
@@ -21,7 +25,9 @@ interface ChannelCardProps {
 
 export const ChannelCard: React.FC<ChannelCardProps> = ({
   channelName,
-  isConnected,
+  subtitle,
+  focused,
+  onFocus,
   isListening,
   isBroadcasting,
   onToggleListen,
@@ -40,42 +46,34 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
   const mutedTalk = !isListening && speakingParticipants.some((p) => p !== selfName);
 
   return (
-    <View style={[styles.card, someoneSpeaking && styles.cardSpeaking, mutedTalk && styles.cardMutedTalk]}>
+    <View style={[styles.card, focused && styles.cardFocused, someoneSpeaking && styles.cardSpeaking, mutedTalk && styles.cardMutedTalk]}>
       <View style={styles.headerRow}>
-        <View style={styles.titleBlock}>
-          <View style={styles.titleLine}>
-            <View style={[styles.statusDot, someoneSpeaking ? styles.dotSpeaking : isConnected ? styles.dotConnected : styles.dotOffline, mutedTalk && styles.dotMutedTalk]} />
+        <TouchableOpacity onPress={onFocus} style={styles.titleBlock} accessibilityLabel={`Focus ${channelName}`} accessibilityState={{ selected: focused }}>
+          <View style={[styles.statusDot, someoneSpeaking && styles.dotSpeaking, mutedTalk && styles.dotMutedTalk]} />
+          <View style={styles.titleText}>
             <Text style={styles.channelName} numberOfLines={1}>{channelName}</Text>
-            {someoneSpeaking && (
-              <View style={[styles.speakingBadge, mutedTalk && styles.badgeMutedTalk]}>
-                <Text style={[styles.speakingBadgeText, mutedTalk && styles.badgeTextMutedTalk]}>LIVE</Text>
-              </View>
-            )}
+            <Text style={[styles.subLine, focused && styles.subLineFocused, someoneSpeaking && styles.subLineSpeaking, mutedTalk && styles.subLineMutedTalk]} numberOfLines={1}>
+              {someoneSpeaking ? `Speaking: ${speakingParticipants.join(', ')}` : subtitle}
+            </Text>
           </View>
-          <Text style={styles.subLine} numberOfLines={1}>
-            {someoneSpeaking
-              ? `Speaking: ${speakingParticipants.join(', ')}`
-              : `${participants.length} member${participants.length === 1 ? '' : 's'}`}
-          </Text>
-        </View>
+        </TouchableOpacity>
 
-        <View style={styles.headerActions}>
-          <TouchableOpacity onPress={toggleParticipants} style={styles.infoBtn}>
-            <Text style={styles.infoBtnText}>{showParticipants ? 'Hide' : `Users (${participants.length})`}</Text>
-          </TouchableOpacity>
-          <TouchableOpacity onPress={onLeave} style={styles.leaveBtn}>
-            <Text style={styles.leaveBtnText}>Leave</Text>
-          </TouchableOpacity>
-        </View>
+        <TouchableOpacity onPress={toggleParticipants} style={[styles.pill, showParticipants && styles.pillOn]} accessibilityState={{ expanded: showParticipants }}>
+          <Text style={styles.pillText}>Users ({participants.length})</Text>
+        </TouchableOpacity>
+        <TouchableOpacity onPress={onLeave} style={[styles.pill, styles.leavePill]} accessibilityLabel={`Leave ${channelName}`}>
+          <Text style={styles.leaveText}>Leave</Text>
+        </TouchableOpacity>
       </View>
 
       <View style={styles.controlsRow}>
         <TouchableOpacity
           onPress={onToggleListen}
-          style={[styles.controlBtn, isListening ? styles.listenActive : styles.controlMuted]}
+          style={[styles.controlBtn, isListening && styles.listenActive]}
+          accessibilityState={{ selected: isListening }}
         >
-          <Text style={[styles.controlLabel, isListening ? styles.listenText : styles.mutedText]}>
-            {isListening ? 'Audio On' : 'Audio Muted'}
+          <Text style={[styles.controlLabel, isListening && styles.listenText]}>
+            {isListening ? 'Speaker' : 'Speaker Off'}
           </Text>
         </TouchableOpacity>
 
@@ -85,10 +83,10 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
           delayLongPress={250}
           onPressOut={onTalkEnd}
           accessibilityHint="Tap to toggle the mic, or hold to talk"
-          style={[styles.controlBtn, isBroadcasting ? styles.micActive : styles.controlMuted]}
+          style={[styles.controlBtn, styles.micBtn, isBroadcasting && styles.micActive]}
         >
-          <Text style={[styles.controlLabel, isBroadcasting ? styles.micText : styles.mutedText]}>
-            {isBroadcasting ? 'Mic Live' : 'Mic Muted · Hold to Talk'}
+          <Text style={[styles.controlLabel, isBroadcasting && styles.micText]}>
+            {isBroadcasting ? 'Mic Live' : 'Hold to Talk'}
           </Text>
         </TouchableOpacity>
       </View>
@@ -102,7 +100,7 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
               {participants.map((member) => {
                 const isTalker = speakingParticipants.includes(member);
                 return (
-                  <View key={member} style={[styles.memberChip, isTalker && styles.memberChipSpeaking, isTalker && mutedTalk && styles.badgeMutedTalk]}>
+                  <View key={member} style={[styles.memberChip, isTalker && styles.memberChipSpeaking, isTalker && mutedTalk && styles.chipMutedTalk]}>
                     <View style={[styles.chipDot, isTalker && styles.chipDotSpeaking, isTalker && mutedTalk && styles.dotMutedTalk]} />
                     <Text style={[styles.memberName, isTalker && styles.memberNameSpeaking]}>{member}</Text>
                   </View>
@@ -118,198 +116,75 @@ export const ChannelCard: React.FC<ChannelCardProps> = ({
 
 const styles = StyleSheet.create({
   card: {
-    backgroundColor: '#161922',
-    marginBottom: 14,
-    padding: 18,
-    borderRadius: 16,
-    borderWidth: 1.5,
-    borderColor: '#262C3A',
-  },
-  cardSpeaking: {
-    borderColor: '#22C55E',
-    backgroundColor: '#112219',
-  },
-  cardMutedTalk: {
-    borderColor: '#007AFF',
-    backgroundColor: '#000000',
-  },
-  dotMutedTalk: {
-    backgroundColor: '#007AFF',
-  },
-  badgeMutedTalk: {
-    backgroundColor: '#000000',
-    borderColor: '#007AFF',
-  },
-  badgeTextMutedTalk: {
-    color: '#007AFF',
-  },
-  headerRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 16,
-  },
-  titleBlock: {
-    flex: 1,
-    marginRight: 10,
-  },
-  titleLine: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 9,
-  },
-  statusDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-  },
-  dotConnected: {
-    backgroundColor: '#3B82F6',
-  },
-  dotSpeaking: {
-    backgroundColor: '#22C55E',
-  },
-  dotOffline: {
-    backgroundColor: '#6B7280',
-  },
-  channelName: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '700',
-    flexShrink: 1,
-  },
-  speakingBadge: {
-    backgroundColor: '#14532D',
+    backgroundColor: colors.surface1,
+    padding: space.md,
+    gap: space.sm,
+    borderRadius: radius.md,
     borderWidth: 1,
-    borderColor: '#22C55E',
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 6,
+    borderColor: colors.borderSubtle,
   },
-  speakingBadgeText: {
-    color: '#4ADE80',
-    fontSize: 10,
-    fontWeight: '800',
+  cardFocused: { borderColor: colors.borderStrong, backgroundColor: colors.surface2 },
+  cardSpeaking: { borderColor: colors.success, backgroundColor: colors.successSoft },
+  cardMutedTalk: { borderColor: colors.mutedTalk, backgroundColor: colors.bg },
+  headerRow: { flexDirection: 'row', alignItems: 'center', gap: space.sm },
+  titleBlock: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: space.sm },
+  titleText: { flex: 1, minWidth: 0 },
+  statusDot: { width: 8, height: 8, borderRadius: radius.pill, backgroundColor: colors.accent },
+  dotSpeaking: { backgroundColor: colors.success },
+  dotMutedTalk: { backgroundColor: colors.mutedTalk },
+  channelName: { color: colors.text, fontSize: 15, fontWeight: '700' },
+  subLine: { color: colors.textDim, fontSize: 11, marginTop: 1 },
+  subLineFocused: { color: colors.accentText },
+  subLineSpeaking: { color: colors.successText },
+  subLineMutedTalk: { color: colors.mutedTalk },
+  pill: {
+    height: 28,
+    justifyContent: 'center',
+    paddingHorizontal: space.sm,
+    borderRadius: radius.pill,
+    borderWidth: hairline,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.surface2,
   },
-  subLine: {
-    color: '#9CA3AF',
-    fontSize: 13,
-    marginTop: 4,
-    marginLeft: 19,
-  },
-  headerActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  infoBtn: {
-    backgroundColor: '#222734',
-    paddingHorizontal: 11,
-    paddingVertical: 8,
-    borderRadius: 9,
-    borderWidth: 1,
-    borderColor: '#323A4B',
-  },
-  infoBtnText: {
-    color: '#D1D5DB',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  leaveBtn: {
-    backgroundColor: '#3F161A',
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 9,
-    borderWidth: 1,
-    borderColor: '#7F1D1D',
-  },
-  leaveBtnText: {
-    color: '#FCA5A5',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  controlsRow: {
-    flexDirection: 'row',
-    gap: 12,
-  },
+  pillOn: { borderColor: colors.accent },
+  pillText: { color: colors.textSecondary, fontSize: 11, fontWeight: '600', ...tabular },
+  leavePill: { borderColor: colors.dangerBorder, backgroundColor: colors.dangerSoft },
+  leaveText: { color: colors.dangerText, fontSize: 11, fontWeight: '700' },
+  controlsRow: { flexDirection: 'row', gap: space.sm },
   controlBtn: {
     flex: 1,
-    paddingVertical: 14,
-    borderRadius: 12,
+    height: size.compact,
+    borderRadius: radius.sm,
     alignItems: 'center',
-    borderWidth: 1,
+    justifyContent: 'center',
+    borderWidth: hairline,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.surface2,
   },
-  listenActive: {
-    backgroundColor: '#172554',
-    borderColor: '#3B82F6',
-  },
-  micActive: {
-    backgroundColor: '#14532D',
-    borderColor: '#22C55E',
-  },
-  controlMuted: {
-    backgroundColor: '#1F242E',
-    borderColor: '#333A48',
-  },
-  controlLabel: {
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  listenText: {
-    color: '#93C5FD',
-  },
-  micText: {
-    color: '#4ADE80',
-  },
-  mutedText: {
-    color: '#9CA3AF',
-  },
-  membersBox: {
-    marginTop: 14,
-    paddingTop: 12,
-    borderTopWidth: 1,
-    borderTopColor: '#262C3A',
-  },
-  emptyMembers: {
-    color: '#6B7280',
-    fontSize: 13,
-  },
-  chipsWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
+  micBtn: { flex: 1.6 },
+  listenActive: { backgroundColor: colors.accentSoft, borderColor: colors.accent },
+  micActive: { backgroundColor: colors.successSoft, borderColor: colors.success },
+  controlLabel: { color: colors.textMuted, fontSize: 13, fontWeight: '700' },
+  listenText: { color: colors.accentText },
+  micText: { color: colors.successText },
+  membersBox: { paddingTop: space.sm, borderTopWidth: hairline, borderTopColor: colors.borderStrong },
+  emptyMembers: { color: colors.textDim, fontSize: 12 },
+  chipsWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: space.xs },
   memberChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
-    backgroundColor: '#222734',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 999,
-    borderWidth: 1,
-    borderColor: '#323A4B',
+    gap: space.xs,
+    backgroundColor: colors.surface2,
+    paddingHorizontal: space.sm,
+    paddingVertical: space.xs,
+    borderRadius: radius.pill,
+    borderWidth: hairline,
+    borderColor: colors.borderStrong,
   },
-  memberChipSpeaking: {
-    backgroundColor: '#14532D',
-    borderColor: '#22C55E',
-  },
-  chipDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 3.5,
-    backgroundColor: '#6B7280',
-  },
-  chipDotSpeaking: {
-    backgroundColor: '#4ADE80',
-  },
-  memberName: {
-    color: '#E5E7EB',
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  memberNameSpeaking: {
-    color: '#FFFFFF',
-    fontWeight: '700',
-  },
+  memberChipSpeaking: { backgroundColor: colors.successSoft, borderColor: colors.success },
+  chipMutedTalk: { backgroundColor: colors.bg, borderColor: colors.mutedTalk },
+  chipDot: { width: 6, height: 6, borderRadius: radius.pill, backgroundColor: colors.textDim },
+  chipDotSpeaking: { backgroundColor: colors.successText },
+  memberName: { color: colors.textSecondary, fontSize: 12, fontWeight: '600' },
+  memberNameSpeaking: { color: colors.text, fontWeight: '700' },
 });

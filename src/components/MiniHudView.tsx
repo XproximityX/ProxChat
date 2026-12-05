@@ -2,6 +2,7 @@ import React from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet } from 'react-native';
 import { ChannelState } from '../types/channel';
 import { VoiceLogo } from './VoiceLogo';
+import { colors, radius, tabular } from '../theme/tokens';
 
 interface MiniHudViewProps {
   username: string;
@@ -123,7 +124,7 @@ export const MiniHudView: React.FC<MiniHudViewProps> = ({
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#000000',
+    backgroundColor: colors.bg,
     paddingTop: 48,
     paddingHorizontal: 16,
     paddingBottom: 24,
@@ -141,24 +142,25 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   title: {
-    color: '#FFFFFF',
+    color: colors.text,
     fontSize: 16,
     fontWeight: '700',
   },
   subtitle: {
-    color: '#9CA3AF',
+    ...tabular,
+    color: colors.textMuted,
     fontSize: 12,
   },
   expandBtn: {
-    backgroundColor: '#1E293B',
+    backgroundColor: colors.surface2,
     borderWidth: 1,
-    borderColor: '#334155',
+    borderColor: colors.borderStrong,
     paddingHorizontal: 12,
     paddingVertical: 8,
-    borderRadius: 8,
+    borderRadius: radius.sm,
   },
   expandText: {
-    color: '#E2E8F0',
+    color: colors.textSecondary,
     fontSize: 12,
     fontWeight: '700',
   },
@@ -169,35 +171,35 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   emptyBox: {
-    backgroundColor: '#14171F',
+    backgroundColor: colors.surface1,
     padding: 24,
-    borderRadius: 12,
+    borderRadius: radius.md,
     alignItems: 'center',
   },
   emptyText: {
-    color: '#6B7280',
+    color: colors.textDim,
     fontSize: 14,
   },
   miniCard: {
-    backgroundColor: '#151821',
-    borderRadius: 12,
+    backgroundColor: colors.surface1,
+    borderRadius: radius.md,
     padding: 14,
     borderWidth: 2,
-    borderColor: '#262B36',
+    borderColor: colors.borderSubtle,
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
   },
   miniCardSpeaking: {
-    borderColor: '#22C55E',
-    backgroundColor: '#0F2419',
+    borderColor: colors.success,
+    backgroundColor: colors.successSoft,
   },
   miniCardMutedTalk: {
-    borderColor: '#007AFF',
-    backgroundColor: '#000000',
+    borderColor: colors.mutedTalk,
+    backgroundColor: colors.bg,
   },
   dotMutedTalk: {
-    backgroundColor: '#007AFF',
+    backgroundColor: colors.mutedTalk,
   },
   miniCardLeft: {
     flexDirection: 'row',
@@ -210,34 +212,35 @@ const styles = StyleSheet.create({
     width: 10,
     height: 10,
     borderRadius: 5,
-    backgroundColor: '#4B5563',
+    backgroundColor: colors.borderStrong,
   },
   dotSpeaking: {
-    backgroundColor: '#22C55E',
+    backgroundColor: colors.success,
   },
   channelName: {
-    color: '#FFFFFF',
+    ...tabular,
+    color: colors.text,
     fontSize: 16,
     fontWeight: '700',
   },
   speakersLine: {
-    color: '#9CA3AF',
+    color: colors.textMuted,
     fontSize: 12,
     marginTop: 2,
   },
   micPill: {
     paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: 8,
+    borderRadius: radius.sm,
   },
   micPillLive: {
-    backgroundColor: '#14532D',
+    backgroundColor: colors.successSoft,
   },
   micPillMuted: {
-    backgroundColor: '#374151',
+    backgroundColor: colors.borderStrong,
   },
   micPillText: {
-    color: '#FFFFFF',
+    color: colors.text,
     fontSize: 11,
     fontWeight: '700',
   },
@@ -247,12 +250,12 @@ const styles = StyleSheet.create({
   },
   bigBtn: {
     paddingVertical: 20,
-    borderRadius: 14,
+    borderRadius: radius.md,
     alignItems: 'center',
     borderWidth: 1.5,
   },
   bigBtnText: {
-    color: '#FFFFFF',
+    color: colors.text,
     fontSize: 18,
     fontWeight: '800',
     letterSpacing: 0.6,
@@ -264,29 +267,29 @@ const styles = StyleSheet.create({
   halfBtn: {
     flex: 1,
     paddingVertical: 16,
-    borderRadius: 12,
+    borderRadius: radius.md,
     alignItems: 'center',
     borderWidth: 1,
   },
   halfBtnText: {
-    color: '#FFFFFF',
+    color: colors.text,
     fontSize: 14,
     fontWeight: '700',
   },
   btnSuccess: {
-    backgroundColor: '#15803D',
-    borderColor: '#22C55E',
+    backgroundColor: colors.successSoft,
+    borderColor: colors.success,
   },
   btnDanger: {
-    backgroundColor: '#991B1B',
-    borderColor: '#EF4444',
+    backgroundColor: colors.dangerSoft,
+    borderColor: colors.danger,
   },
   btnPrimary: {
-    backgroundColor: '#1D4ED8',
-    borderColor: '#3B82F6',
+    backgroundColor: colors.accentFill,
+    borderColor: colors.accent,
   },
   btnNeutral: {
-    backgroundColor: '#1E293B',
-    borderColor: '#334155',
+    backgroundColor: colors.surface2,
+    borderColor: colors.borderStrong,
   },
 });
