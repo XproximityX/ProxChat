@@ -61,6 +61,8 @@ interface Membership {
   blocked: boolean;
   /** Server refusals that can clear up by themselves (channel full, minutes used up) are retried after this time. */
   retryAt: number;
+  /** Why the last LiveKit connect failed ('' once connected): each new reason is logged once, not every retry. */
+  failure: string;
 }
 
 class TokenError extends Error {
@@ -113,7 +115,14 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
   const micSyncing = useRef<Set<Room>>(new Set());
   const micDirty = useRef<Set<Room>>(new Set());
   const micToggledAt = useRef<WeakMap<Room, number>>(new WeakMap());
-  const [micHandoff] = useState(() => new MicHandoff(setWebRtcCapture, () => rooms.current.values()));
+  const [micHandoff] = useState(
+    () =>
+      new MicHandoff(
+        setWebRtcCapture,
+        () => rooms.current.values(),
+        err => console.warn(`Mic handoff: ${err.message}`),
+      ),
+  );
   const syncMicOwner = useCallback(() => {
     micHandoff.sync().catch((err: Error) => console.error(`Mic owner: ${err.message}`));
   }, [micHandoff]);
@@ -304,10 +313,18 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
         }
         rooms.current.set(name, created);
         remoteSpeakers.current.set(name, new Set());
+        member.failure = '';
         refresh();
         syncMic(name);
       } catch (err) {
         room?.disconnect().catch(() => {});
+        // The channel stays joined over the mesh and the recovery timer retries: without this line an unreachable
+        // LiveKit (e.g. its proxy answering 502) only showed as a one-user channel with no WAN audio.
+        const reason = err instanceof Error ? err.message : String(err);
+        if (member.failure !== reason) {
+          member.failure = reason;
+          console.warn(`LiveKit ${name}: ${reason}`);
+        }
         throw err;
       } finally {
         member.connecting = false;
@@ -360,7 +377,14 @@ export const useMultiChannelLiveKit = ({ config }: HookProps) => {
         return refuse(`You are already in ${MAX_CUSTOM_CHANNELS} custom channels.`);
       }
 
-      const member: Membership = { pin: custom ? rawPin.trim() : '', connecting: false, verified: false, blocked: false, retryAt: 0 };
+      const member: Membership = {
+        pin: custom ? rawPin.trim() : '',
+        connecting: false,
+        verified: false,
+        blocked: false,
+        retryAt: 0,
+        failure: '',
+      };
       memberships.current.set(name, member);
       const reject = (message: string, title?: string): JoinResult => {
         if (memberships.current.get(name) === member) memberships.current.delete(name);

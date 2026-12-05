@@ -107,11 +107,13 @@ export async function holdAudioSession(holder: 'channels' | 'mesh'): Promise<voi
   try {
     await configureRoute(currentRoute);
     await AudioSession.startAudioSession();
-    await selectRoute(currentRoute);
   } catch (err) {
     holders.delete(holder);
     console.error(`Audio: session start: ${(err as Error).message}`);
+    return;
   }
+  // The session runs from here on: an output that cannot be selected must not drop the hold, or it is never stopped.
+  await selectRoute(currentRoute).catch((err: Error) => console.error(`Audio: route ${currentRoute}: ${err.message}`));
 }
 
 export async function releaseAudioSession(holder: 'channels' | 'mesh'): Promise<void> {

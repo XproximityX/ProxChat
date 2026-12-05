@@ -2,8 +2,9 @@
  * Audio routing verification for WAN (LiveKit) and BLE mesh voice.
  *
  * Drives the app's own decision modules (src/audio/*: mic handoff, remote playback gate, mesh target, VOX) through
- * five device configurations. Around them it models what the app cannot run in Node:
- *   - LiveKit: rooms, publications and their mute state, shared through one fake server.
+ * six device configurations. Around them it models what the app cannot run in Node:
+ *   - LiveKit: rooms, participants, publications and their mute state, shared through one fake server that can be
+ *     unreachable (connect fails; the channel stays joined and the recovery tick retries).
  *   - WebRTC's audio device module per platform: iOS (AudioEngine ADM, RestartEngine mute mode) holds a mic input only
  *     while a room's mic is enabled; Android (JavaAudioDeviceModule) records while any mic track is published.
  *   - The native mesh's mic arbitration, as implemented in plugins/native/MeshNearbyModule.swift (reconcileAudio,
@@ -94,17 +95,22 @@ class FakeRoom {
     this.channel = channel;
     this.localParticipant = new FakeLocalParticipant(this);
   }
+  /** Every other participant connected to this room; a mic publication only once they published one. */
   get remoteParticipants() {
     const out = new Map<string, { identity: string; audioTrackPublications: Map<string, FakePublication> }>();
     for (const other of this.device.world.devices) {
       const room = other.rooms.get(this.channel);
-      if (other === this.device || !room || room.state !== 'connected' || !room.localParticipant.published) continue;
-      let pub = this.pubs.get(other.name);
-      if (!pub) {
-        pub = new FakePublication(room);
-        this.pubs.set(other.name, pub);
+      if (other === this.device || !room || room.state !== 'connected') continue;
+      const pubs = new Map<string, FakePublication>();
+      if (room.localParticipant.published) {
+        let pub = this.pubs.get(other.name);
+        if (!pub) {
+          pub = new FakePublication(room);
+          this.pubs.set(other.name, pub);
+        }
+        pubs.set('mic', pub);
       }
-      out.set(other.name, { identity: other.name, audioTrackPublications: new Map([['mic', pub]]) });
+      out.set(other.name, { identity: other.name, audioTrackPublications: pubs });
     }
     return out;
   }
@@ -115,9 +121,17 @@ class FakeRoom {
 
 // ───────────── Native mesh mic arbitration (model of plugins/native) ─────────────
 
+/**
+ * How the native mesh answers setWebRtcCapture. 'confirms': as implemented. 'stalls': the flag is set but the
+ * confirmation never comes (Kotlin capture thread stuck in AudioRecord.read). 'throws': the call rejects before
+ * anything is set (a native build without the method).
+ */
+type HandoffAnswer = 'confirms' | 'stalls' | 'throws';
+
 class MeshModel {
   readonly device: Device;
   readonly isGateway: boolean;
+  readonly answer: HandoffAnswer;
   hasLinks: boolean;
   activeChannel = '';
   micLive = false;
@@ -126,10 +140,11 @@ class MeshModel {
   ownInput = false;
   /** The mesh sends WebRTC's captured samples (onWebRtcMic / AudioRecordSamplesDispatcher). */
   sharesWebRtc = false;
-  constructor(device: Device, isGateway: boolean, hasLinks: boolean) {
+  constructor(device: Device, isGateway: boolean, hasLinks: boolean, answer: HandoffAnswer) {
     this.device = device;
     this.isGateway = isGateway;
     this.hasLinks = hasLinks;
+    this.answer = answer;
   }
   setActiveMeshChannel(channel: string, tx: boolean) {
     this.activeChannel = channel;
@@ -138,9 +153,11 @@ class MeshModel {
   }
   /** Swift: flag, reconcile on audioQueue, then resolve. Kotlin: flag, resolve once its AudioRecord is closed. */
   async setWebRtcCapture(on: boolean) {
+    if (this.answer === 'throws') throw new Error('MeshNearbyModule.setWebRtcCapture is not a function');
     this.webRtcCapture = on;
     await settle();
     this.reconcile();
+    if (on && this.answer === 'stalls') await new Promise<never>(() => {});
   }
   get demand() {
     const audience = isLocal(this.activeChannel) || !this.isGateway || this.hasLinks;
@@ -171,7 +188,11 @@ interface DeviceSpec {
   ble: boolean;
   /** Pro account with WAN: a gateway on the mesh. */
   gateway?: boolean;
+  handoff?: HandoffAnswer;
 }
+
+/** Short in the model so stalled confirmations do not slow the run; the app uses HANDOFF_CONFIRM_MS. */
+const MODEL_CONFIRM_MS = 30;
 
 class Device {
   readonly name: string;
@@ -185,6 +206,8 @@ class Device {
   speaking = false;
   wanAudible: string[] = [];
   readonly conflicts: string[] = [];
+  /** What the mic handoff reported (a confirmation that failed or never came). */
+  readonly handoffReports: string[] = [];
   /** Channels whose LiveKit room is not up yet (WAN outage while joined): carried over BLE meanwhile. */
   private readonly pendingRooms = new Set<string>();
 
@@ -193,10 +216,12 @@ class Device {
     this.name = spec.name;
     this.platform = spec.platform;
     // Without BLE hardware startMeshNode rejects: no mesh node, no capture thread, no engine.
-    this.mesh = spec.ble ? new MeshModel(this, spec.gateway ?? true, false) : null;
+    this.mesh = spec.ble ? new MeshModel(this, spec.gateway ?? true, false, spec.handoff ?? 'confirms') : null;
     this.handoff = new MicHandoff(
       (on) => (this.mesh ? this.mesh.setWebRtcCapture(on) : Promise.resolve()),
       () => this.rooms.values(),
+      (err) => this.handoffReports.push(err.message),
+      MODEL_CONFIRM_MS,
     );
   }
 
@@ -229,7 +254,7 @@ class Device {
     const target = meshTarget(this.channels, this.focusedName);
     this.mesh?.setActiveMeshChannel(target.activeChannel, target.micLive);
   }
-  /** useMultiChannelLiveKit.syncMic for one room, with the same handoff calls. */
+  /** useMultiChannelLiveKit.syncMic for one room, with the same handoff calls (syncMicOwner is not awaited there). */
   private async syncMic(name: string) {
     const room = this.rooms.get(name);
     const ch = this.channel(name);
@@ -237,14 +262,16 @@ class Device {
     try {
       await this.handoff.setRoomMic(room, !ch.isMuted, OPTIONS);
     } finally {
-      await this.handoff.sync();
+      this.handoff.sync().catch((err: Error) => this.handoffReports.push(`sync: ${err.message}`));
+      await settle();
     }
   }
+  /** joinChannel: always joined; the LiveKit room only if connectRoom succeeds, else the channel waits for recovery. */
   async join(name: string, opts: { wanDown?: boolean } = {}) {
     this.channels.push({ name, isMuted: true, isListening: true });
     this.focusedName = name;
     if (!isLocal(name)) {
-      if (opts.wanDown) this.pendingRooms.add(name);
+      if (opts.wanDown || !this.world.liveKitUp) this.pendingRooms.add(name);
       else this.rooms.set(name, new FakeRoom(this, name));
     }
     this.pushMeshTarget();
@@ -252,10 +279,19 @@ class Device {
   }
   /** The recovery timer reconnects a channel whose room was down: connectRoom, then syncMic. */
   async connectPending(name: string) {
+    if (!this.world.liveKitUp) throw new Error(`${this.name}: LiveKit unreachable`);
     this.pendingRooms.delete(name);
     this.rooms.set(name, new FakeRoom(this, name));
     await this.syncMic(name);
     await this.world.refresh();
+  }
+  /** One recovery tick: every channel without a room tries connectRoom. */
+  async recover() {
+    for (const name of Array.from(this.pendingRooms)) await this.connectPending(name).catch(() => {});
+  }
+  /** syncMembers: this device plus the room's remote participants (the channel card's count). */
+  memberCount(name: string) {
+    return 1 + (this.rooms.get(name)?.remoteParticipants.size ?? 0);
   }
   async setMuted(name: string, isMuted: boolean) {
     this.channels = this.channels.map((c) => (c.name === name ? { ...c, isMuted } : c));
@@ -319,6 +355,8 @@ class Device {
 
 class World {
   readonly devices: Device[] = [];
+  /** The SFU behind wss://…/livekit answers; false models Caddy's 502 while only the token server runs. */
+  liveKitUp = true;
   /** Device pairs within BLE range of each other. */
   private readonly bleLinks = new Set<string>();
   add(spec: DeviceSpec) {
@@ -624,8 +662,70 @@ async function config5() {
   return s.result;
 }
 
+async function config6() {
+  console.log('\n[6] Emulators over WAN only (virtual BLE, no links) with failing native handoff + iOS hardware, WAN Test');
+  const s = scenario('Emulators WAN-only, native handoff stalls/throws');
+  const world = new World();
+  // Emulators have a (virtual) BLE stack, so a mesh node runs, but nothing reaches them over it: WAN is the only path.
+  const emuA = world.add({ name: 'EmuA', platform: 'android', ble: true, handoff: 'stalls' });
+  const emuB = world.add({ name: 'EmuB', platform: 'android', ble: true, handoff: 'throws' });
+  const ios = world.add({ name: 'iPhone', platform: 'ios', ble: true });
+  const all = [emuA, emuB, ios];
+
+  // LiveKit unreachable (proxy 502, token server up): joined in the UI, alone in the channel, nothing heard.
+  world.liveKitUp = false;
+  for (const d of all) await d.join(WAN);
+  s.check(all.every((d) => d.channel(WAN) !== undefined && d.memberCount(WAN) === 1), 'LiveKit down: joined, but each device counts only itself');
+  await emuA.pttDown(WAN);
+  emuA.speaking = true;
+  s.expectHears(world, ios, emuA, WAN, 'none', 'LiveKit down');
+  s.expectHears(world, emuB, emuA, WAN, 'none', 'LiveKit down');
+  emuA.speaking = false;
+  await emuA.pttUp(WAN);
+
+  // LiveKit back: the recovery tick connects every room; counts come from the room before anyone publishes.
+  world.liveKitUp = true;
+  for (const d of all) await d.recover();
+  s.check(all.every((d) => d.rooms.get(WAN)?.state === 'connected'), 'recovery: room.connect() succeeds on every device');
+  s.check(all.every((d) => d.memberCount(WAN) === 3), 'every device counts all 3 participants (none has published yet)');
+
+  // Emulator A: the mesh never confirms. The LiveKit mic opens at the deadline and carries live audio.
+  await emuA.pttDown(WAN);
+  emuA.speaking = true;
+  s.check(emuA.rooms.get(WAN)?.localParticipant.isMicrophoneEnabled === true, 'EmuA: stalled handoff still opens the LiveKit mic');
+  s.check(emuA.handoffReports.some((r) => r.includes('did not release')), 'EmuA: the missing confirmation is reported');
+  s.check(emuA.mesh?.ownInput === false, 'EmuA: the mesh yielded its input on the flag alone');
+  s.check(emuA.vox(), 'EmuA: VOX detection triggers from WebRTC capture');
+  s.expectHears(world, ios, emuA, WAN, 'wan', 'EmuA PTT');
+  s.expectHears(world, emuB, emuA, WAN, 'wan', 'EmuA PTT');
+  emuA.speaking = false;
+  await emuA.pttUp(WAN);
+
+  // Emulator B: the native call rejects. Same outcome.
+  await emuB.pttDown(WAN);
+  emuB.speaking = true;
+  s.check(emuB.rooms.get(WAN)?.localParticipant.isMicrophoneEnabled === true, 'EmuB: rejected handoff still opens the LiveKit mic');
+  s.check(emuB.handoffReports.some((r) => r.includes('not a function')), 'EmuB: the rejection is reported');
+  s.expectHears(world, ios, emuB, WAN, 'wan', 'EmuB PTT');
+  s.expectHears(world, emuA, emuB, WAN, 'wan', 'EmuB PTT');
+  emuB.speaking = false;
+  await emuB.pttUp(WAN);
+
+  // Hardware talks: both emulators play it.
+  await ios.pttDown(WAN);
+  ios.speaking = true;
+  s.expectHears(world, emuA, ios, WAN, 'wan', 'iPhone PTT');
+  s.expectHears(world, emuB, ios, WAN, 'wan', 'iPhone PTT');
+  s.check(ios.handoffReports.length === 0, 'iPhone: its handoff confirms as before (nothing reported)');
+  ios.speaking = false;
+  await ios.pttUp(WAN);
+  s.check(all.every((d) => d.memberCount(WAN) === 3), 'counts stay at 3 after everyone published');
+  s.noConflicts(...all);
+  return s.result;
+}
+
 const results: Result[] = [];
-for (const run of [config1, config2, config3, config4, config5]) results.push(await run());
+for (const run of [config1, config2, config3, config4, config5, config6]) results.push(await run());
 
 console.log('\nSummary');
 for (const r of results) {

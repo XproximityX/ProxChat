@@ -9,6 +9,10 @@
  * The mesh is told before a LiveKit mic opens, and the call resolves only once its own input is closed. It is told
  * again (by `sync`) after a mic closed or a room went away.
  *
+ * Both natives set their flag the moment they are called and yield the input on their next capture cycle; only the
+ * confirmation waits. A confirmation that never comes (a capture thread stuck in a read, a rejected native call) is
+ * reported and the LiveKit mic opens at the deadline: waiting for it forever kept that room's mic closed for good.
+ *
  * Pure module (no React Native imports): scripts/verify-audio-routing.ts drives it directly.
  */
 
@@ -29,15 +33,27 @@ export interface MicCaptureOptions {
 /** Native side of the handoff: resolves once the mesh no longer holds its own input (when `on`). */
 export type SetWebRtcCapture = (on: boolean) => Promise<void>;
 
+/** Longest wait for the mesh to confirm that its own input is closed. iOS confirms after one audio-queue hop. */
+export const HANDOFF_CONFIRM_MS = 2000;
+
 export class MicHandoff {
   /** Rooms between "mesh told" and "LiveKit mic enabled": `sync` must not hand the mic back meanwhile. */
   private opening = 0;
   private readonly native: SetWebRtcCapture;
   private readonly rooms: () => Iterable<MicRoom>;
+  private readonly report: (err: Error) => void;
+  private readonly confirmMs: number;
 
-  constructor(native: SetWebRtcCapture, rooms: () => Iterable<MicRoom>) {
+  constructor(
+    native: SetWebRtcCapture,
+    rooms: () => Iterable<MicRoom>,
+    report: (err: Error) => void,
+    confirmMs: number = HANDOFF_CONFIRM_MS,
+  ) {
     this.native = native;
     this.rooms = rooms;
+    this.report = report;
+    this.confirmMs = confirmMs;
   }
 
   /** True while WebRTC holds (or is about to hold) the hardware microphone. */
@@ -57,10 +73,25 @@ export class MicHandoff {
     }
     this.opening++;
     try {
-      await this.native(true);
+      await this.meshReleased();
       await room.localParticipant.setMicrophoneEnabled(true, options);
     } finally {
       this.opening--;
+    }
+  }
+
+  /** Tells the mesh WebRTC takes the mic; settles on its confirmation, its failure or the deadline. */
+  private async meshReleased(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`mesh did not release its input within ${this.confirmMs} ms`)), this.confirmMs);
+    });
+    try {
+      await Promise.race([this.native(true), deadline]);
+    } catch (err) {
+      this.report(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      clearTimeout(timer);
     }
   }
 
