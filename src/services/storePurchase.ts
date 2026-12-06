@@ -14,9 +14,9 @@ import { isLease, parsePerpetualKey } from './lease';
 export const STORE_BUILD = process.env.EXPO_PUBLIC_STORE_BUILD !== 'false';
 
 export const STORE_PRODUCTS = [
-  { id: 'proxchat_t2_monthly', title: 'T2 PRO Monthly', note: 'Renews every month until cancelled', subscription: true },
-  { id: 'proxchat_t2_annual', title: 'T2 PRO Annual', note: 'Renews every year until cancelled', subscription: true },
-  { id: 'proxchat_t3_lifetime', title: 'T3 LIFETIME', note: 'One payment, no expiry', subscription: false },
+  { id: 'proxchat.pro.monthly', title: 'T2 PRO Monthly', note: 'Renews every month until cancelled', subscription: true },
+  { id: 'proxchat.pro.annual', title: 'T2 PRO Annual', note: 'Renews every year until cancelled', subscription: true },
+  { id: 'proxchat.pro.lifetime', title: 'T3 LIFETIME', note: 'One payment, no expiry', subscription: false },
 ] as const;
 
 export type ProductId = (typeof STORE_PRODUCTS)[number]['id'];
@@ -186,7 +186,7 @@ export async function buy(id: ProductId): Promise<string> {
   try {
     if (Platform.OS === 'android' && product.subscription) {
       // Play would bill a second subscription beside the first.
-      const other = (await ownedPurchases(store)).find((p) => p.productId !== id && p.productId.startsWith('proxchat_t2_'));
+      const other = (await ownedPurchases(store)).find((p) => p.productId !== id && STORE_PRODUCTS.some((s) => s.id === p.productId && s.subscription));
       if (other) return 'You already have a T2 PRO subscription. Cancel it in Google Play before choosing another period.';
     }
     const offerToken = offerTokens.get(id);
@@ -211,7 +211,7 @@ export async function restorePurchases(): Promise<string> {
     const owned = await ownedPurchases(store);
     if (owned.length === 0) return 'No earlier purchases were found for this store account.';
     // Lifetime last, so that its message is the one shown.
-    owned.sort((a, b) => Number(a.productId === 'proxchat_t3_lifetime') - Number(b.productId === 'proxchat_t3_lifetime'));
+    owned.sort((a, b) => Number(a.productId === 'proxchat.pro.lifetime') - Number(b.productId === 'proxchat.pro.lifetime'));
     let message = '';
     for (const purchase of owned) message = await verify(purchase);
     return message;

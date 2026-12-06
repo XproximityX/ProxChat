@@ -11,9 +11,9 @@ const PRIVACY_URL = 'https://proxnode.co.nz/privacy';
 const TERMS_URL = 'https://proxnode.co.nz/terms';
 
 const BORDER: Record<ProductId, string> = {
-  proxchat_t2_monthly: '#3B82F6',
-  proxchat_t2_annual: '#22C55E',
-  proxchat_t3_lifetime: colors.gold,
+  'proxchat.pro.monthly': '#3B82F6',
+  'proxchat.pro.annual': '#22C55E',
+  'proxchat.pro.lifetime': colors.gold,
 };
 
 interface Props {
