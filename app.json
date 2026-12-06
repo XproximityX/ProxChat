@@ -1,74 +1,89 @@
-﻿{
-    "expo":  {
-                 "name":  "ProxChat",
-                 "slug":  "client",
-                 "ios":  {
-                             "infoPlist":  {
-                                               "NSMicrophoneUsageDescription":  "LiveKit voice chat requires microphone access.",
-                                               "UIBackgroundModes":  [
-                                                                         "audio",
-                                                                         "voip",
-                                                                         "bluetooth-central",
-                                                                         "bluetooth-peripheral"
-                                                                     ],
-                                               "ITSAppUsesNonExemptEncryption":  false,
-                                               "NSBluetoothAlwaysUsageDescription":  "ProxChat uses Bluetooth Low Energy to discover nearby mesh gateways and relay voice channels.",
-                                               "NSBluetoothPeripheralUsageDescription":  "ProxChat uses Bluetooth Low Energy to advertise mesh gateway and peer presence.",
-                                               "NSLocalNetworkUsageDescription":  "ProxChat connects directly to nearby iPhones over peer-to-peer Wi-Fi to extend mesh voice range.",
-                                               "NSBonjourServices":  [
-                                                                         "_workband-mesh._tcp",
-                                                                         "_workband-mesh._udp"
-                                                                     ]
-                                           },
-                             "bundleIdentifier":  "com.xproximity.client",
-                             "entitlements":  {
-
-                                              }
-                         },
-                 "android":  {
-                                 "permissions":  [
-                                                     "android.permission.RECORD_AUDIO",
-                                                     "android.permission.FOREGROUND_SERVICE",
-                                                     "android.permission.FOREGROUND_SERVICE_MICROPHONE",
-                                                     "android.permission.WAKE_LOCK",
-                                                     "android.permission.BLUETOOTH_CONNECT",
-                                                     "android.permission.POST_NOTIFICATIONS",
-                                                     "android.permission.USE_FULL_SCREEN_INTENT",
-                                                     "android.permission.USE_BIOMETRIC",
-                                                     "android.permission.USE_FINGERPRINT",
-                                                     "android.permission.ACCESS_FINE_LOCATION",
-                                                     "android.permission.ACCESS_COARSE_LOCATION",
-                                                     "android.permission.BLUETOOTH_SCAN",
-                                                     "android.permission.BLUETOOTH_ADVERTISE",
-                                                     "com.android.vending.BILLING"
-                                                 ],
-                                 "blockedPermissions":  [
-                                                     "android.permission.NEARBY_WIFI_DEVICES"
-                                                 ],
-                                 "package":  "com.xproximity.client"
-                             },
-                 "plugins":  [
-                                 "@livekit/react-native-expo-plugin",
-                                 "./plugins/withLockScreenComms",
-                                 "expo-secure-store",
-                                 "expo-local-authentication",
-                                 [
-                                     "expo-build-properties",
-                                     {
-                                         "android":  {
-                                                         "usesCleartextTraffic":  true,
-                                                         "extraProguardRules":  "-keep class androidx.work.** { *; }\n-keep class * extends androidx.room.RoomDatabase { *; }\n-keep @androidx.room.Entity class * { *; }",
-                                                         "enableShrinkResourcesInReleaseBuilds":  false,
-                                                         "enableMinifyInReleaseBuilds":  false
-                                                     }
-                                     }
-                                 ],
-                                "expo-iap"
-                             ],
-                 "extra":  {
-                               "eas":  {
-                                           "projectId":  "a550b557-db5c-4792-a98b-13da5e2fd0d1"
-                                       }
-                           }
-             }
+{
+  "expo": {
+    "name": "ProxChat",
+    "slug": "client",
+    "ios": {
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "LiveKit voice chat requires microphone access.",
+        "UIBackgroundModes": [
+          "audio",
+          "voip",
+          "bluetooth-central",
+          "bluetooth-peripheral"
+        ],
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSBluetoothAlwaysUsageDescription": "ProxChat uses Bluetooth Low Energy to discover nearby mesh gateways and relay voice channels.",
+        "NSBluetoothPeripheralUsageDescription": "ProxChat uses Bluetooth Low Energy to advertise mesh gateway and peer presence.",
+        "NSLocalNetworkUsageDescription": "ProxChat connects directly to nearby iPhones over peer-to-peer Wi-Fi to extend mesh voice range.",
+        "NSBonjourServices": [
+          "_workband-mesh._tcp",
+          "_workband-mesh._udp"
+        ]
+      },
+      "bundleIdentifier": "com.xproximity.client",
+      "entitlements": {}
+    },
+    "android": {
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+        "android.permission.WAKE_LOCK",
+        "android.permission.BLUETOOTH_CONNECT",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.USE_FULL_SCREEN_INTENT",
+        "android.permission.USE_BIOMETRIC",
+        "android.permission.USE_FINGERPRINT",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.BLUETOOTH_SCAN",
+        "android.permission.BLUETOOTH_ADVERTISE",
+        "com.android.vending.BILLING"
+      ],
+      "blockedPermissions": [
+        "android.permission.NEARBY_WIFI_DEVICES"
+      ],
+      "package": "com.xproximity.client",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#000000"
+      }
+    },
+    "plugins": [
+      "@livekit/react-native-expo-plugin",
+      "./plugins/withLockScreenComms",
+      "expo-secure-store",
+      "expo-local-authentication",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true,
+            "extraProguardRules": "-keep class androidx.work.** { *; }\n-keep class * extends androidx.room.RoomDatabase { *; }\n-keep @androidx.room.Entity class * { *; }",
+            "enableShrinkResourcesInReleaseBuilds": false,
+            "enableMinifyInReleaseBuilds": false
+          }
+        }
+      ],
+      "expo-iap",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 260,
+          "resizeMode": "contain",
+          "backgroundColor": "#000000"
+        }
+      ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "a550b557-db5c-4792-a98b-13da5e2fd0d1"
+      }
+    },
+    "icon": "./assets/icon.png",
+    "web": {
+      "favicon": "./assets/favicon.png"
+    }
+  }
 }

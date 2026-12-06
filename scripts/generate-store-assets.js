@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * App Store Connect and Play Console images, written to ../StoreAssets (outside the repository).
+ * App Store Connect and Play Console images, written to ../StoreAssets (outside the repository),
+ * and the app icon, splash and favicon, written to assets/.
  * Renders HTML in an installed Chrome or Edge over the DevTools protocol: no packages needed (Node 22+).
  * A screenshot in StoreAssets/raw replaces the drawn mockup of its screen.
  */
@@ -12,6 +13,7 @@ const { spawn } = require('child_process');
 
 const OUT = path.resolve(__dirname, '..', '..', 'StoreAssets');
 const RAW = path.join(OUT, 'raw');
+const ASSETS = path.resolve(__dirname, '..', 'assets');
 const GOLD = '#D4AF37';
 
 const SLIDES = [
@@ -251,7 +253,16 @@ const feature = () => page(`<svg width="1024" height="500" style="position:absol
       <div style="color:${GOLD};font-size:22px;font-weight:600;white-space:nowrap">Off-Grid BLE Mesh • Relay Gateways • Global Push-to-Talk</div>
     </div></div>`);
 
-const storeIcon = () => page(`<div style="width:512px;height:512px;display:flex;align-items:center;justify-content:center">${emblem(472)}</div>`);
+/** The emblem centred on a black square canvas. */
+const iconPage = (canvas, size) => page(`<div style="width:${canvas}px;height:${canvas}px;display:flex;align-items:center;justify-content:center">${emblem(size)}</div>`);
+
+// Android masks the adaptive icon and splash to a circle, so those two keep the emblem well inside it.
+const APP_ICONS = [
+  { file: 'icon.png', canvas: 1024, size: 944 },
+  { file: 'adaptive-icon.png', canvas: 1024, size: 580 },
+  { file: 'splash-icon.png', canvas: 1024, size: 600 },
+  { file: 'favicon.png', canvas: 48, size: 48 },
+];
 
 // ---------------------------------------------------------------- PNG
 
@@ -383,27 +394,28 @@ async function main() {
     { file: 'ios/iap-review-1290x2796.png', w: 1290, h: 2796, html: iapReview() },
     { file: 'google-play-feature-graphic-1024x500.png', w: 1024, h: 500, html: feature() },
     // Play asks for a 32-bit icon; everything else must have no alpha channel.
-    { file: 'store-icon-512x512.png', w: 512, h: 512, html: storeIcon(), channels: 4 },
+    { file: 'store-icon-512x512.png', w: 512, h: 512, html: iconPage(512, 472), channels: 4 },
+    ...APP_ICONS.map(({ file, canvas, size }) => ({ dir: ASSETS, file, w: canvas, h: canvas, html: iconPage(canvas, size) })),
   ];
 
   const browser = await startBrowser();
   let failed = 0;
   try {
     for (const job of jobs) {
-      const file = path.join(OUT, job.file);
+      const file = path.join(job.dir ?? OUT, job.file);
       fs.writeFileSync(file, reencode(await browser.shoot(job.html, job.w, job.h), job.channels ?? 3));
       const png = fs.readFileSync(file);
       const size = `${png.readUInt32BE(16)}x${png.readUInt32BE(20)}`;
       const ok = size === `${job.w}x${job.h}`;
       if (!ok) failed++;
-      console.log(`${ok ? 'OK  ' : 'FAIL'} ${size.padEnd(10)} ${png[25] === 6 ? 'RGBA' : 'RGB '} ${job.file}`);
+      console.log(`${ok ? 'OK  ' : 'FAIL'} ${size.padEnd(10)} ${png[25] === 6 ? 'RGBA' : 'RGB '} ${job.dir ? 'assets/' : ''}${job.file}`);
     }
   } finally {
     await browser.close();
   }
 
   const mocked = SLIDES.filter((s) => !rawImage(s.raw)).map((s) => s.raw[0]);
-  console.log(`\n${jobs.length - failed}/${jobs.length} images at their target size in ${OUT}`);
+  console.log(`\n${jobs.length - failed}/${jobs.length} images at their target size in ${OUT} and ${ASSETS}`);
   if (mocked.length) console.log(`Drawn mockups used (no screenshot in raw/): ${mocked.join(', ')}`);
   if (failed) process.exitCode = 1;
 }
