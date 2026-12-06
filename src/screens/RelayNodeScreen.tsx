@@ -19,7 +19,6 @@ import { useHeartbeat } from '../hooks/useHeartbeat';
 import type { MeshPeer } from '../mesh/MeshRelayManager';
 import { MAX_RELAY_PROXIES } from '../mesh/WanBridge';
 import { RelayEvent, RelayPeer, useRelayStats } from '../mesh/useRelayStats';
-import { PROXNODE_HOST } from '../config/serverEndpoints';
 import { roomLabel } from '../services/servers';
 import { callsignOf, sameNode, splitNode } from '../utils/identity';
 import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
@@ -47,9 +46,9 @@ const SIM_PEERS: RelayPeer[] = ([
 const SIM_BRIDGED = SIM_PEERS.map((p) => callsignOf(p.name));
 
 /** The Mesh Radar's preview: peers spread over local and server channels, and two idle relays. */
-const SIM_CHANNELS = ['Alpha', 'Alpha', 'Bravo', '', 'Bravo', 'ProxNode/Demo', 'ProxNode/Demo', ''];
+const SIM_CHANNELS = ['Alpha', 'Alpha', 'Bravo', '', 'Bravo', 'ProxChat/Demo', 'ProxChat/Demo', ''];
 const SIM_RADAR_PEERS: RelayPeer[] = SIM_PEERS.map((p, i) => ({ ...p, channel: SIM_CHANNELS[i] }));
-const isSimulatedRoom = (name: string) => name.startsWith('ProxNode/');
+const isSimulatedRoom = (name: string) => name.startsWith('ProxChat/');
 
 export interface RadarRoom {
   name: string;
@@ -387,9 +386,9 @@ export const RelayNodeScreen: React.FC<RelayNodeScreenProps> = ({
 
             {gatewayOnline && (
               <View style={[styles.gateway, { left: gateway.x - 80, top: gateway.y - 22 }]}>
-                <Text style={styles.gatewayText}>PROXNODE GW</Text>
+                <Text style={styles.gatewayText}>PROXCHAT GW</Text>
                 <Text numberOfLines={1} style={styles.nodeMeta}>
-                  {bridged.length > 0 ? `carrying ${bridged.join(', ')}` : PROXNODE_HOST}
+                  {bridged.length > 0 ? `carrying ${bridged.join(', ')}` : 'ProxChat'}
                 </Text>
               </View>
             )}

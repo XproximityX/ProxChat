@@ -37,6 +37,7 @@ import { checkClock } from '../services/lease';
 import { verifyPinHash } from '../services/pinHash';
 import { deviceTag } from '../utils/identity';
 import { Session, utcDay } from '../types/session';
+import { LegalLinks } from '../components/LegalLinks';
 import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
 
 const MAX_PIN_TRIES = 5;
@@ -94,6 +95,7 @@ const Page: React.FC<{ title: string; subtitle: string; children: React.ReactNod
           </View>
         </View>
         {children}
+        <LegalLinks />
       </ScrollView>
     </KeyboardAvoidingView>
   </SafeAreaView>

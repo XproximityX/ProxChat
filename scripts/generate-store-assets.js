@@ -130,7 +130,7 @@ function relay() {
         <text x="${cx}" y="${cy + 98}" class="ring">1-HOP BLE</text><text x="${cx}" y="${cy + 156}" class="ring">2-HOP MESH</text>
         <line x1="${cx}" y1="${cy}" x2="${cx}" y2="26" stroke="#22C55E" stroke-width="2"/>${links}
       </svg>
-      ${box(cx, 26, 160, 44, 'border:1px solid #22C55E;border-radius:8px', '<b style="color:#22C55E;font-size:12px">PROXNODE GW</b><span class="meta">WAN uplink</span>')}
+      ${box(cx, 26, 160, 44, 'border:1px solid #22C55E;border-radius:8px', '<b style="color:#22C55E;font-size:12px">PROXCHAT GW</b><span class="meta">WAN uplink</span>')}
       ${box(cx, cy, 96, 96, `border:2px solid ${GOLD};border-radius:50%;box-shadow:0 0 24px rgba(212,175,55,.55)`, `<b style="color:${GOLD};font-size:11px">THIS RELAY</b><b style="font-size:11px">Relay-4821</b><b style="font-size:8px;color:#22C55E">RELAY ACTIVE</b>`)}
       ${peers.map((p) => box(p.x, p.y, 72, 44, 'border:1px solid #06B6D4;border-radius:8px', `<b style="font-size:11px">${p.name}</b><span class="meta">${p.hops}H • ${p.channel}</span>`)).join('')}
     </div>

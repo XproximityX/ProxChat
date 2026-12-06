@@ -2,13 +2,11 @@
 import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, Linking, Platform, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { API_BASE_URL } from '../config/serverEndpoints';
+import { PRIVACY_URL, TERMS_URL, UPGRADE_URL } from '../config/webLinks';
 import { getDevice, readAccount, renewLease } from '../services/account';
 import { isLease } from '../services/lease';
 import { ProductId, STORE_BUILD, STORE_PRODUCTS, buy, loadPrices, restorePurchases, watchStore } from '../services/storePurchase';
 import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
-
-const PRIVACY_URL = 'https://proxnode.co.nz/privacy';
-const TERMS_URL = 'https://proxnode.co.nz/terms';
 
 const BORDER: Record<ProductId, string> = {
   'proxchat.pro.monthly': '#3B82F6',
@@ -115,8 +113,8 @@ export const UpgradePanel: React.FC<Props> = ({ lifetime, onChanged }) => {
 
       {!STORE_BUILD && !lifetime && (
         <>
-          <Text style={styles.link} accessibilityRole="link" onPress={() => Linking.openURL(`${API_BASE_URL}/upgrade`)}>
-            Upgrade on proxnode.co.nz
+          <Text style={styles.link} accessibilityRole="link" onPress={() => Linking.openURL(UPGRADE_URL)}>
+            Upgrade on proxchat.co.nz
           </Text>
           <View style={styles.voucher}>
             <TextInput

@@ -3,6 +3,7 @@ import { ActivityIndicator, Alert, Modal, Platform, SafeAreaView, ScrollView, St
 import { StoredAccount, getDevice, readAccount } from '../services/account';
 import { isLifetime, leaseMaxDevices, leaseTier, perpetualOf, verifyLease } from '../services/lease';
 import { UpgradePanel } from '../components/UpgradePanel';
+import { LegalLinks } from '../components/LegalLinks';
 import { colors, hairline, radius, size, space, tabular } from '../theme/tokens';
 
 interface Props {
@@ -135,6 +136,8 @@ export const AccountModal: React.FC<Props> = ({ visible, tier, onClose, onDelete
             <Text style={styles.hint}>Permanently erases your Account ID, your server and your cloud access.</Text>
             {deleteError !== '' && <Text style={styles.notice}>{deleteError}</Text>}
           </View>
+
+          <LegalLinks />
         </ScrollView>
       </SafeAreaView>
     </Modal>
