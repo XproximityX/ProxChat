@@ -3,6 +3,7 @@
     "name": "ProxChat",
     "slug": "client",
     "ios": {
+      "supportsTablet": false,
       "infoPlist": {
         "NSMicrophoneUsageDescription": "LiveKit voice chat requires microphone access.",
         "UIBackgroundModes": [

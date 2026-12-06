@@ -1,6 +1,6 @@
 {
   "cli": {
-    "version": ">= 27.11.0",
+    "version": ">= 14.0.0",
     "appVersionSource": "remote"
   },
   "build": {
@@ -10,12 +10,21 @@
     },
     "preview": {
       "distribution": "internal",
+      "env": {
+        "EXPO_PUBLIC_STORE_BUILD": "true",
+        "EXPO_PUBLIC_SERVER_URL": "https://proxnode.co.nz"
+      },
       "android": {
         "buildType": "apk"
       }
     },
     "production": {
-      "autoIncrement": true
+      "distribution": "store",
+      "autoIncrement": true,
+      "env": {
+        "EXPO_PUBLIC_STORE_BUILD": "true",
+        "EXPO_PUBLIC_SERVER_URL": "https://proxnode.co.nz"
+      }
     },
     "simulator": {
       "distribution": "internal",
@@ -25,6 +34,10 @@
     }
   },
   "submit": {
-    "production": {}
+    "production": {
+      "ios": {
+        "appleId": "xproximity@gmail.com"
+      }
+    }
   }
 }
