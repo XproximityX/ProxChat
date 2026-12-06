@@ -5,7 +5,8 @@
     "ios": {
       "supportsTablet": false,
       "infoPlist": {
-        "NSMicrophoneUsageDescription": "LiveKit voice chat requires microphone access.",
+        "NSMicrophoneUsageDescription": "ProxChat uses the microphone so others in your channel can hear you during voice chat.",
+        "NSCameraUsageDescription": "ProxChat does not record video, but underlying real-time voice libraries require camera permission metadata.",
         "UIBackgroundModes": [
           "audio",
           "voip",
